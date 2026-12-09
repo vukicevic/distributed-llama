@@ -16,6 +16,59 @@
 
 #define BUFFER_ALIGNMENT 64
 
+#if defined(__linux__)
+#include <mutex>
+#include <cstdlib>
+struct ThpArena {
+    std::mutex mu;
+    std::vector<std::pair<void *, NnSize>> slabs;
+    NnByte *cur = nullptr;
+    NnSize rem = 0;
+    bool enabled;
+    ThpArena() {
+        const char *e = std::getenv("DLLAMA_NO_THP");
+        enabled = !(e != nullptr && e[0] == '1');
+    }
+    NnByte *alloc(NnSize size) {
+        if (!enabled || size == 0) return nullptr;
+        const NnSize aligned = (size + BUFFER_ALIGNMENT - 1u) & ~((NnSize)BUFFER_ALIGNMENT - 1u);
+        std::lock_guard<std::mutex> lock(mu);
+        if (aligned > rem) {
+            const NnSize hp = (NnSize)2u << 20;
+            const NnSize slabMin = (NnSize)16u << 20;
+            const NnSize rawSize = ((std::max(aligned, slabMin) + hp - 1u) & ~(hp - 1u));
+            // Over-allocate by 2 MB so the usable base is guaranteed 2 MB aligned for THP
+            void *p = mmap(nullptr, rawSize + hp, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (p == MAP_FAILED) return nullptr;
+            uintptr_t addr = (uintptr_t)p;
+            uintptr_t alignedAddr = (addr + hp - 1u) & ~(hp - 1u);
+            if (alignedAddr > addr) munmap(p, alignedAddr - addr);
+            uintptr_t tail = (addr + rawSize + hp) - (alignedAddr + rawSize);
+            if (tail > 0) munmap((void *)(alignedAddr + rawSize), tail);
+            void *base = (void *)alignedAddr;
+            madvise(base, rawSize, MADV_HUGEPAGE);
+            slabs.push_back(std::make_pair(base, rawSize));
+            cur = (NnByte *)base;
+            rem = rawSize;
+        }
+        NnByte *out = cur;
+        cur += aligned;
+        rem -= aligned;
+        return out;
+    }
+    bool owns(const void *ptr) {
+        std::lock_guard<std::mutex> lock(mu);
+        uintptr_t a = (uintptr_t)ptr;
+        for (const auto &sl : slabs) {
+            uintptr_t b = (uintptr_t)sl.first;
+            if (a >= b && a < b + sl.second) return true;
+        }
+        return false;
+    }
+};
+static ThpArena gThpArena;
+#endif
+
 static NnByte *allocAlignedBuffer(NnSize size) {
     NnByte *buffer;
 #ifdef _WIN32
@@ -23,6 +76,10 @@ static NnByte *allocAlignedBuffer(NnSize size) {
     if (buffer == NULL)
         throw std::runtime_error("_aligned_malloc failed");
 #else
+#if defined(__linux__)
+    if (NnByte *p = gThpArena.alloc(size))
+        return p;
+#endif
     if (posix_memalign((void **)&buffer, BUFFER_ALIGNMENT, size) != 0)
         throw std::runtime_error("posix_memalign failed");
     mlock(buffer, size);
@@ -34,6 +91,9 @@ static void releaseAlignedBuffer(NnByte *buffer) {
 #ifdef _WIN32
     _aligned_free(buffer);
 #else
+#if defined(__linux__)
+    if (gThpArena.owns(buffer)) return;
+#endif
     free(buffer);
 #endif
 }
