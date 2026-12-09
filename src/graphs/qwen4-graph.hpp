@@ -52,6 +52,9 @@ enum Qwen4LlmHeaderKey {
 
 #define QWEN4_ARCH 0xABCF01
 #define QWEN4_DEFAULT_SEQ_LEN 4096u
+// Recurrent state is kept for this many positions back, so a speculative batch of up to
+// QWEN4_REPLAY_DEPTH - 1 rejected draft tokens can be replayed.
+#define QWEN4_REPLAY_DEPTH 9u
 
 struct Qwen4LlmHeader : public LlmHeader {
     int values[QWEN4_N_HEADER_KEYS];
@@ -124,6 +127,10 @@ struct Qwen4Graph : public LlmGraph {
     NnSize3D moeGateSize;
     NnSize3D sharedGateSize;
     NnSize3D qkRmsNormSize;
+    bool hasMtp; // the MTP draft block is built as program 1
 };
+
+// The draft block is built when the caller asked for draft tokens and the file has one (DLLAMA_MTP=0 turns it off).
+bool qwen4HasMtp(const LlmHeader *header);
 
 #endif

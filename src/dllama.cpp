@@ -8,6 +8,7 @@
 #include "graphs/graph.hpp"
 #include "tokenizer.hpp"
 #include "app.hpp"
+#include "graphs/qwen4-graph.hpp"
 #include <stdexcept>
 #include <cmath>
 #include <string>
@@ -81,11 +82,15 @@ static void inference(AppInferenceContext *context) {
         throw std::runtime_error("DLLAMA_ARGMAX_LOGITS=1 requires --temperature 0");
     if (logitsArgmaxEnabled() && context->args->specDraft == 0u)
         context->args->specDraft = 0u; // plain greedy path below also uses the compact argmax
-    if (context->args->specDraft > 0u &&
-        (context->header->magic == LLM_MAGIC_QWEN35 || context->header->magic == LLM_MAGIC_QWEN4)) {
+    if (context->args->specDraft > 0u && context->header->magic == LLM_MAGIC_QWEN35) {
         // a rejected draft would leave the linear attention state (and conv histories) advanced
         printf("⚠️ Speculative drafting is off: the recurrent state of this model cannot be rolled back\n");
         context->args->specDraft = 0u;
+    }
+    if (context->header->magic == LLM_MAGIC_QWEN4 && context->args->specDraft > QWEN4_REPLAY_DEPTH - 1u) {
+        // the Qwen4 graph keeps its recurrent state for QWEN4_REPLAY_DEPTH positions back
+        context->args->specDraft = QWEN4_REPLAY_DEPTH - 1u;
+        printf("⚠️ Speculative drafting limited to %u tokens for this model\n", context->args->specDraft);
     }
     if ((context->args->specDraft > 0u || logitsArgmaxEnabled()) && context->args->temperature == 0.0f) {
         // Prompt-lookup speculative decoding (greedy): propose the tokens that followed the latest earlier
@@ -93,29 +98,53 @@ static void inference(AppInferenceContext *context) {
         const NnUint vocab = context->header->vocabSize;
         std::vector<int> hist(inputTokens, inputTokens + nInputTokens); // hist[i] = token at position i
         NnUint nForwards = 0u, nDrafted = 0u, nAccepted = 0u;
+        // the model's own draft block (Qwen4 MTP), used when the prompt lookup finds nothing
+        NnUint mtpDraft = 0u, nMtpDrafted = 0u, nMtpAccepted = 0u;
+        if (context->header->magic == LLM_MAGIC_QWEN4 && qwen4HasMtp(context->header)) {
+            const char *env = std::getenv("DLLAMA_MTP_DRAFT");
+            mtpDraft = env != nullptr ? (NnUint)std::atoi(env) : context->args->specDraft;
+            mtpDraft = std::min(mtpDraft, context->args->specDraft);
+        }
         std::vector<int> draft;
         const bool compactLogits = logitsArgmaxEnabled() && context->network != nullptr;
         const NnUint nNodes = context->network != nullptr ? context->network->nSockets + 1u : 1u;
+        float argmaxMargin = 0.0f; // best logit minus second best of the last argmax() call
         auto argmax = [&](NnUint row) {
             const float *l = context->inference->outputPipe + (NnSize)row * vocab;
-            if (compactLogits) {
-                // workers sent (best value, global index) at the start of their slices
-                const NnUint sliceLen = vocab / nNodes;
-                NnUint best = 0u;
-                for (NnUint i = 1u; i < sliceLen; i++)
-                    if (l[i] > l[best]) best = i;
-                float bestValue = l[best];
-                for (NnUint w = 1u; w < nNodes; w++) {
-                    const float v = l[w * sliceLen], idx = l[w * sliceLen + 1u];
-                    if (v > bestValue) { bestValue = v; best = (NnUint)idx; }
-                }
-                return (int)best;
-            }
+            // workers sent (best value, global index, second best value) at the start of their slices
+            const NnUint scanLen = compactLogits ? vocab / nNodes : vocab;
             NnUint best = 0u;
-            for (NnUint i = 1u; i < vocab; i++)
-                if (l[i] > l[best]) best = i;
+            float second = -1e30f;
+            for (NnUint i = 1u; i < scanLen; i++) {
+                if (l[i] > l[best]) {
+                    second = l[best];
+                    best = i;
+                } else if (l[i] > second) {
+                    second = l[i];
+                }
+            }
+            float bestValue = l[best];
+            if (compactLogits) {
+                for (NnUint w = 1u; w < nNodes; w++) {
+                    const float v = l[w * scanLen], idx = l[w * scanLen + 1u], s2 = l[w * scanLen + 2u];
+                    if (v > bestValue) {
+                        second = std::max(bestValue, std::max(second, s2));
+                        bestValue = v;
+                        best = (NnUint)idx;
+                    } else {
+                        second = std::max(second, v);
+                    }
+                }
+            }
+            argmaxMargin = bestValue - second;
             return (int)best;
         };
+        // a draft token is kept only when the draft block is this sure of it (logit gap to the runner-up)
+        const float mtpMinMargin = std::getenv("DLLAMA_MTP_MARGIN") ? (float)std::atof(std::getenv("DLLAMA_MTP_MARGIN")) : 1.5f;
+        std::vector<float> draftMargins;
+        // time per forward by number of rows, and per draft step
+        unsigned long long batchTime[9] = {0}, draftStepTime = 0u;
+        NnUint batchCount[9] = {0}, nDraftSteps = 0u;
         while (pos < maxPos) {
             draft.clear();
             const NnUint maxDraft = std::min(std::min(context->args->specDraft, context->args->nBatches - 1u),
@@ -134,6 +163,38 @@ static void inference(AppInferenceContext *context) {
                         draft.push_back(hist[j]);
                     break;
                 }
+            }
+            NnUint draftExecTime = 0u, draftSyncTime = 0u;
+            bool fromMtp = false;
+            draftMargins.clear();
+            if (mtpDraft > 0u && maxDraft > 0u) {
+                // Step i runs at position pos + i: it reads the residual of the position before and token i.
+                // A lookup draft is kept only if the draft block predicts the same first token.
+                const std::vector<int> lookup(draft);
+                draft.clear();
+                int draftInput = token;
+                context->inference->setProgram(1u);
+                context->inference->setBatchSize(1u);
+                for (NnUint i = 0; i < std::min(mtpDraft, maxDraft); i++) {
+                    context->inference->setPosition(pos + i);
+                    context->inference->setToken(0, draftInput);
+                    context->inference->forward();
+                    draftExecTime += context->executor->getTotalTime(STEP_EXECUTE_OP);
+                    draftSyncTime += context->executor->getTotalTime(STEP_SYNC_NODES);
+                    nDraftSteps++;
+                    draftInput = argmax(0u);
+                    if (i == 0u && !lookup.empty() && lookup[0] == draftInput) {
+                        draft = lookup;
+                        break;
+                    }
+                    if (argmaxMargin < mtpMinMargin)
+                        break;
+                    draft.push_back(draftInput);
+                    draftMargins.push_back(argmaxMargin);
+                }
+                context->inference->setProgram(0u);
+                fromMtp = draft.size() == draftMargins.size();
+                if (fromMtp) nMtpDrafted += draft.size();
             }
             const NnUint batch = 1u + (NnUint)draft.size();
             context->inference->setBatchSize(batch);
@@ -185,6 +246,10 @@ static void inference(AppInferenceContext *context) {
                 break;
             }
             nAccepted += a;
+            if (fromMtp) nMtpAccepted += a;
+            if (fromMtp && std::getenv("DLLAMA_SPEC_DEBUG"))
+                for (NnUint i = 0; i < draft.size() && i <= a; i++)
+                    printf("[mtp] step %u margin %.2f %s\n", i, draftMargins[i], i < a ? "ok" : "miss");
             for (NnUint i = 0; i < a; i++)
                 hist.push_back(draft[i]);
             hist.push_back(next);
@@ -195,6 +260,11 @@ static void inference(AppInferenceContext *context) {
                 context->network->getStats(&sentBytes, &recvBytes);
             NnUint predTime = context->executor->getTotalTime(STEP_EXECUTE_OP);
             NnUint syncTime = context->executor->getTotalTime(STEP_SYNC_NODES);
+            batchTime[std::min(batch, 8u)] += predTime + syncTime;
+            batchCount[std::min(batch, 8u)]++;
+            draftStepTime += draftExecTime + draftSyncTime;
+            predTime += draftExecTime;
+            syncTime += draftSyncTime;
             printf("🔶 Pred%5u ms Sync%5u ms | Sent%6zu kB Recv%6zu kB | %s\n",
                 predTime / 1000, syncTime / 1000, sentBytes / 1024, recvBytes / 1024, text.c_str());
             fflush(stdout);
@@ -204,6 +274,15 @@ static void inference(AppInferenceContext *context) {
         printf("\nSpeculative: %u forwards, %u drafted, %u accepted (%.1f%%), %.2f tokens per forward\n",
             nForwards, nDrafted, nAccepted, nDrafted ? 100.0 * nAccepted / nDrafted : 0.0,
             nForwards ? (double)(pos - (nInputTokens - 1)) / nForwards : 0.0);
+        if (mtpDraft > 0u)
+            printf("Draft block: %u drafted, %u accepted (%.1f%%), %u steps of %.1f ms\n",
+                nMtpDrafted, nMtpAccepted, nMtpDrafted ? 100.0 * nMtpAccepted / nMtpDrafted : 0.0,
+                nDraftSteps, nDraftSteps ? draftStepTime / 1000.0 / nDraftSteps : 0.0);
+        printf("Forwards by rows:");
+        for (NnUint b = 1u; b < 9u; b++)
+            if (batchCount[b] > 0u)
+                printf(" %u: %u x %.1f ms,", b, batchCount[b], batchTime[b] / 1000.0 / batchCount[b]);
+        printf("\n");
     }
     for (; pos < maxPos; pos++) {
         context->inference->setPosition(pos);

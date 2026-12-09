@@ -101,6 +101,9 @@ const char *opCodeToString(NnOpCode code) {
     if (code == OP_NGRAM_EMBED) return "NGRAM_EMBED";
     if (code == OP_PLE_GATE) return "PLE_GATE";
     if (code == OP_DILATED_CONV1D) return "DILATED_CONV1D";
+    if (code == OP_HC_HISTORY) return "HC_HISTORY";
+    if (code == OP_HC_PAIR) return "HC_PAIR";
+    if (code == OP_HC_STACK) return "HC_STACK";
     throw std::invalid_argument("Unknown op code: " + std::to_string(code));
 }
 

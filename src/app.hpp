@@ -50,6 +50,7 @@ public:
 typedef struct {
     NnUint position;
     NnUint batchSize; // 0 = stop signal
+    NnUint program;   // 0 = the model, 1 = its draft block
 } LlmControlPacket;
 
 class RootLlmInference {
@@ -68,6 +69,7 @@ public:
     void setBatchSize(NnUint batchSize);
     void setPosition(NnUint position);
     void setToken(NnUint batchIndex, NnUint token);
+    void setProgram(NnUint program);
     void forward();
     void finish();
 };
@@ -75,6 +77,7 @@ public:
 class WorkerLlmInference {
 public:
     bool isFinished;
+    NnUint program;
 private:
     float *positionPipe;
     NnNetExecution *execution;

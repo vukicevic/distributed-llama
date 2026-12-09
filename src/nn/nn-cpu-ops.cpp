@@ -294,21 +294,22 @@ static void partialRope_F32(
 
 static void causalConv1d_F32(
     float *output, const float *input, float *state, const float *weight,
-    NnUint nChannels, NnUint kernelSize, NnUint position, bool applySilu,
+    NnUint nChannels, NnUint kernelSize, NnUint ringSize, NnUint position, bool applySilu,
     NnUint nThreads, NnUint threadIndex) {
-    assert(kernelSize > 0u);
+    assert(kernelSize > 0u && ringSize >= kernelSize);
+    // The ring keeps the inputs of the last ringSize positions, by position. A ring longer than the kernel lets
+    // positions be replayed: the inputs before the replayed range are still there.
     SPLIT_THREADS(channelStart, channelEnd, nChannels, nThreads, threadIndex);
     for (NnUint channel = channelStart; channel < channelEnd; channel++) {
-        float *channelState = &state[channel * kernelSize];
+        float *channelState = &state[channel * ringSize];
         const float *channelWeight = &weight[channel * kernelSize];
-        if (position == 0u)
-            std::memset(channelState, 0, kernelSize * sizeof(float));
-        channelState[position % kernelSize] = input[channel];
+        channelState[position % ringSize] = input[channel];
 
         float value = 0.0f;
         for (NnUint kernelIndex = 0u; kernelIndex < kernelSize; kernelIndex++) {
-            const NnUint stateIndex = (position + 1u + kernelIndex) % kernelSize;
-            value += channelWeight[kernelIndex] * channelState[stateIndex];
+            const NnUint lag = kernelSize - 1u - kernelIndex;
+            if (position >= lag) // positions before the start of the sequence read as zero
+                value += channelWeight[kernelIndex] * channelState[(position - lag) % ringSize];
         }
         output[channel] = applySilu ? value * sigmoid_F32(value) : value;
     }
@@ -319,11 +320,14 @@ static void gatedDeltaNet_F32(
     const float *a, const float *b, float *state,
     const float *aLog, const float *dtBias,
     NnUint nKeyHeads, NnUint nValueHeads, NnUint keyHeadDim, NnUint valueHeadDim,
-    bool resetState, NnUint nThreads, NnUint threadIndex) {
+    NnUint position, NnUint nStateSlots, NnUint nThreads, NnUint threadIndex) {
     assert(nKeyHeads > 0u && nValueHeads >= nKeyHeads);
     assert(nValueHeads % nKeyHeads == 0u);
+    assert(valueHeadDim <= 1024u);
     const NnUint keyRepeat = nValueHeads / nKeyHeads;
     const float queryScale = 1.0f / sqrtf((float)keyHeadDim);
+    const NnSize stateSize = (NnSize)keyHeadDim * valueHeadDim;
+    const NnSize headSize = nStateSlots == 0u ? stateSize : (NnSize)nStateSlots * stateSize + valueHeadDim;
     SPLIT_THREADS(headStart, headEnd, nValueHeads, nThreads, threadIndex);
 
     for (NnUint valueHead = headStart; valueHead < headEnd; valueHead++) {
@@ -331,11 +335,31 @@ static void gatedDeltaNet_F32(
         const float *q = &query[keyHead * keyHeadDim];
         const float *k = &key[keyHead * keyHeadDim];
         const float *v = &value[valueHead * valueHeadDim];
-        float *headState = &state[valueHead * keyHeadDim * valueHeadDim];
+        float *headState = &state[valueHead * headSize];
         float *headOutput = &output[valueHead * valueHeadDim];
 
-        if (resetState)
-            std::memset(headState, 0, keyHeadDim * valueHeadDim * sizeof(float));
+        // Source state (after position - 1) and destination state (after this position).
+        const float *source = nullptr;
+        float *target = headState;
+        if (nStateSlots == 0u) {
+            if (position == 0u)
+                std::memset(headState, 0, stateSize * sizeof(float));
+            source = headState;
+        } else {
+            // slotTable[s] = 1 + the position whose state slot s holds, 0 = empty
+            float *slotTable = &headState[(NnSize)nStateSlots * stateSize];
+            NnUint sourceSlot = nStateSlots;
+            for (NnUint slot = 0u; slot < nStateSlots && position > 0u; slot++)
+                if (slotTable[slot] == (float)position) sourceSlot = slot;
+            const NnUint targetSlot = sourceSlot == nStateSlots ? 0u : (sourceSlot + 1u) % nStateSlots;
+            // states of this or later positions come from a branch that is being replaced
+            for (NnUint slot = 0u; slot < nStateSlots; slot++)
+                if (slot != sourceSlot && slotTable[slot] > (float)position) slotTable[slot] = 0.0f;
+            slotTable[targetSlot] = (float)position + 1.0f;
+            if (sourceSlot != nStateSlots)
+                source = &headState[(NnSize)sourceSlot * stateSize];
+            target = &headState[(NnSize)targetSlot * stateSize];
+        }
 
         float qSquared = 0.0f;
         float kSquared = 0.0f;
@@ -349,20 +373,18 @@ static void gatedDeltaNet_F32(
         const float g = -expf(aLog[valueHead]) * softplus_F32(a[valueHead] + dtBias[valueHead]);
         const float decay = expf(g);
 
-        // The state is [key][value]. Every loop below runs along a state row (contiguous, no reduction),
-        // so the compiler vectorizes it: decay + read, then write + query.
-        assert(valueHeadDim <= 1024u);
+        // The state is [key][value]. Every loop runs along a state row (contiguous, no reduction), so the
+        // compiler vectorizes it: read the decayed state, then write the new state and query it.
         float memory[1024];
         float delta[1024];
         for (NnUint valueIndex = 0u; valueIndex < valueHeadDim; valueIndex++)
             memory[valueIndex] = 0.0f;
-        for (NnUint keyIndex = 0u; keyIndex < keyHeadDim; keyIndex++) {
-            float *__restrict__ stateRow = &headState[keyIndex * valueHeadDim];
-            const float kn = k[keyIndex] * kScale;
-            for (NnUint valueIndex = 0u; valueIndex < valueHeadDim; valueIndex++) {
-                const float decayed = stateRow[valueIndex] * decay;
-                stateRow[valueIndex] = decayed;
-                memory[valueIndex] += decayed * kn;
+        if (source != nullptr) {
+            for (NnUint keyIndex = 0u; keyIndex < keyHeadDim; keyIndex++) {
+                const float *sourceRow = &source[keyIndex * valueHeadDim];
+                const float kn = k[keyIndex] * kScale * decay;
+                for (NnUint valueIndex = 0u; valueIndex < valueHeadDim; valueIndex++)
+                    memory[valueIndex] += sourceRow[valueIndex] * kn;
             }
         }
         for (NnUint valueIndex = 0u; valueIndex < valueHeadDim; valueIndex++) {
@@ -370,13 +392,22 @@ static void gatedDeltaNet_F32(
             headOutput[valueIndex] = 0.0f;
         }
         for (NnUint keyIndex = 0u; keyIndex < keyHeadDim; keyIndex++) {
-            float *__restrict__ stateRow = &headState[keyIndex * valueHeadDim];
+            float *targetRow = &target[keyIndex * valueHeadDim];
             const float kn = k[keyIndex] * kScale;
             const float qn = q[keyIndex] * qScale;
-            for (NnUint valueIndex = 0u; valueIndex < valueHeadDim; valueIndex++) {
-                const float updated = stateRow[valueIndex] + kn * delta[valueIndex];
-                stateRow[valueIndex] = updated;
-                headOutput[valueIndex] += updated * qn;
+            if (source != nullptr) {
+                const float *sourceRow = &source[keyIndex * valueHeadDim];
+                for (NnUint valueIndex = 0u; valueIndex < valueHeadDim; valueIndex++) {
+                    const float updated = sourceRow[valueIndex] * decay + kn * delta[valueIndex];
+                    targetRow[valueIndex] = updated;
+                    headOutput[valueIndex] += updated * qn;
+                }
+            } else {
+                for (NnUint valueIndex = 0u; valueIndex < valueHeadDim; valueIndex++) {
+                    const float updated = kn * delta[valueIndex];
+                    targetRow[valueIndex] = updated;
+                    headOutput[valueIndex] += updated * qn;
+                }
             }
         }
     }
@@ -2314,7 +2345,7 @@ static void initCausalConv1dForward(NnCpuOpContext *context) {
     ASSERT_EQ(context->weightSize.y, context->inputSize.x);
     ASSERT_EQ(context->weightSize.z, 1u);
     ASSERT_EQ(stateConfig->size.floatType, F_32);
-    ASSERT_EQ(stateConfig->size.x, config->kernelSize);
+    assert(stateConfig->size.x >= config->kernelSize);
     ASSERT_EQ(stateConfig->size.y, context->inputSize.x);
     ASSERT_EQ(stateConfig->size.z, 1u);
 }
@@ -2325,6 +2356,7 @@ static void causalConv1dForward_F32_F32_F32(
     const float *positions = (float *)context->pipes[config->positionPipeIndex];
     float *state = (float *)context->buffers[config->stateBufferIndex];
     const float *weight = (float *)context->weight;
+    const NnUint ringSize = context->bufferConfigs[config->stateBufferIndex].size.x;
 
     for (NnUint batchIndex = 0u; batchIndex < batchSize; batchIndex++) {
         const NnUint position = floatToUintInRange(
@@ -2333,7 +2365,7 @@ static void causalConv1dForward_F32_F32_F32(
         causalConv1d_F32(
             (float *)context->output[batchIndex],
             (float *)context->input[batchIndex],
-            state, weight, context->inputSize.x, config->kernelSize, position,
+            state, weight, context->inputSize.x, config->kernelSize, ringSize, position,
             config->applySilu == 1u, nThreads, threadIndex);
     }
 }
@@ -2361,8 +2393,9 @@ static void initGatedDeltaNetForward(NnCpuOpContext *context) {
     ASSERT_EQ(context->weightSize.y, 2u);
     ASSERT_EQ(stateConfig->size.floatType, F_32);
     ASSERT_EQ(stateConfig->size.x, config->valueHeadDim);
-    ASSERT_EQ(stateConfig->size.y, config->keyHeadDim);
+    ASSERT_EQ(stateConfig->size.y, (config->nStateSlots == 0u ? config->keyHeadDim : config->nStateSlots * config->keyHeadDim + 1u));
     ASSERT_EQ(stateConfig->size.z, config->nValueHeads);
+    assert(config->nStateSlots != 1u && config->nStateSlots <= config->valueHeadDim);
 }
 
 static void gatedDeltaNetForward_F32_F32_F32(
@@ -2393,7 +2426,7 @@ static void gatedDeltaNetForward_F32_F32_F32(
             state, aLog, dtBias,
             config->nKeyHeads, config->nValueHeads,
             config->keyHeadDim, config->valueHeadDim,
-            position == 0u, nThreads, threadIndex);
+            position, config->nStateSlots, nThreads, threadIndex);
     }
 }
 
@@ -2784,7 +2817,7 @@ static void initDilatedConv1dForward(NnCpuOpContext *context) {
     ASSERT_EQ(context->weightSize.floatType, F_32);
     ASSERT_EQ(context->weightSize.x, config->kernelSize);
     ASSERT_EQ(context->weightSize.y, context->inputSize.x);
-    ASSERT_EQ(stateConfig->size.x, (config->kernelSize - 1u) * config->dilation + 1u);
+    assert(stateConfig->size.x >= (config->kernelSize - 1u) * config->dilation + 1u);
     ASSERT_EQ(stateConfig->size.y, context->inputSize.x);
 }
 
@@ -2795,7 +2828,7 @@ static void dilatedConv1dForward_F32_F32_F32(NnUint nThreads, NnUint threadIndex
     const float *positions = (float *)context->pipes[config->positionPipeIndex];
     float *state = (float *)context->buffers[config->stateBufferIndex];
     const float *weight = (float *)context->weight;
-    const NnUint ring = (config->kernelSize - 1u) * config->dilation + 1u;
+    const NnUint ring = context->bufferConfigs[config->stateBufferIndex].size.x; // longer than the reach: replay
     SPLIT_THREADS(start, end, context->inputSize.x, nThreads, threadIndex);
     for (NnUint batchIndex = 0u; batchIndex < batchSize; batchIndex++) {
         const NnUint position = floatToUintInRange(
@@ -2817,7 +2850,85 @@ static void dilatedConv1dForward_F32_F32_F32(NnUint nThreads, NnUint threadIndex
     }
 }
 
+// Wide residuals of the last positions, by position (see NN_HC_HISTORY_*). Batch rows are consecutive positions.
+static void hcHistoryForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
+    if (threadIndex != 0u) return;
+    const NnHcHistoryOpConfig *config = (NnHcHistoryOpConfig *)context->opConfig;
+    const float *positions = (float *)context->pipes[config->positionPipeIndex];
+    float *ring = (float *)context->buffers[config->ringBufferIndex];
+    const NnUint nSlots = context->bufferConfigs[config->ringBufferIndex].size.y;
+    const NnUint width = context->outputSize.x;
+    const NnSize nBytes = width * sizeof(float);
+    if (config->mode != NN_HC_HISTORY_STORE) {
+        for (NnUint b = 0u; b < batchSize; b++) {
+            const NnUint position = (NnUint)positions[b];
+            float *output = (float *)context->output[b];
+            if (position == 0u)
+                std::memset(output, 0, nBytes);
+            else if (b == 0u || config->mode == NN_HC_HISTORY_LOAD)
+                std::memcpy(output, &ring[(NnSize)((position - 1u) % nSlots) * width], nBytes);
+            else
+                std::memcpy(output, context->input[b - 1u], nBytes);
+        }
+    }
+    if (config->mode != NN_HC_HISTORY_LOAD) {
+        for (NnUint b = 0u; b < batchSize; b++)
+            std::memcpy(&ring[(NnSize)((NnUint)positions[b] % nSlots) * width], context->input[b], nBytes);
+    }
+}
+
+static void initHcHistoryForward(NnCpuOpContext *context) {
+    const NnHcHistoryOpConfig *config = (NnHcHistoryOpConfig *)context->opConfig;
+    ASSERT_EQ(context->inputSize.x, context->outputSize.x);
+    ASSERT_EQ(context->bufferConfigs[config->ringBufferIndex].size.x, context->inputSize.x);
+    assert(config->mode <= NN_HC_HISTORY_STORE);
+}
+
+// out[stream][batch] = [input[batch], streams[batch][stream]]
+static void hcPairForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
+    if (threadIndex != 0u) return;
+    const NnHcPairOpConfig *config = (NnHcPairOpConfig *)context->opConfig;
+    const NnUint dim = context->inputSize.x;
+    const float *streams = (float *)context->buffers[config->streamsBufferIndex];
+    const NnUint streamsWidth = config->nStreams * dim;
+    for (NnUint b = 0u; b < batchSize; b++) {
+        for (NnUint c = 0u; c < config->nStreams; c++) {
+            float *output = (float *)context->output[c * context->outputSize.y + b];
+            std::memcpy(output, context->input[b], dim * sizeof(float));
+            std::memcpy(&output[dim], &streams[(NnSize)b * streamsWidth + c * dim], dim * sizeof(float));
+        }
+    }
+}
+
+static void initHcPairForward(NnCpuOpContext *context) {
+    const NnHcPairOpConfig *config = (NnHcPairOpConfig *)context->opConfig;
+    ASSERT_EQ(context->outputSize.x, 2u * context->inputSize.x);
+    ASSERT_EQ(context->outputSize.z, config->nStreams);
+    ASSERT_EQ(context->bufferConfigs[config->streamsBufferIndex].size.x, config->nStreams * context->inputSize.x);
+}
+
+// out[batch] = [input[stream 0][batch], input[stream 1][batch], ...]
+static void hcStackForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
+    if (threadIndex != 0u) return;
+    const NnHcStackOpConfig *config = (NnHcStackOpConfig *)context->opConfig;
+    const NnUint dim = context->inputSize.x;
+    for (NnUint b = 0u; b < batchSize; b++) {
+        float *output = (float *)context->output[b];
+        for (NnUint c = 0u; c < config->nStreams; c++)
+            std::memcpy(&output[c * dim], context->input[c * context->inputSize.y + b], dim * sizeof(float));
+    }
+}
+
+static void initHcStackForward(NnCpuOpContext *context) {
+    const NnHcStackOpConfig *config = (NnHcStackOpConfig *)context->opConfig;
+    ASSERT_EQ(context->outputSize.x, config->nStreams * context->inputSize.x);
+    ASSERT_EQ(context->inputSize.z, config->nStreams);
+}
+
 NnCpuOpForwardInit getCpuOpForwardInit(NnOpCode code, NnOpQuantType quantType) {
+    if (code == OP_HC_HISTORY) return initHcHistoryForward;
+    if (code == OP_HC_PAIR) return initHcPairForward;
+    if (code == OP_HC_STACK) return initHcStackForward;
     if (code == OP_HC_NORM) return initHcNormForward;
     if (code == OP_HC_MIX) return initHcMixForward;
     if (code == OP_HC_COMBINE) return initHcCombineForward;
@@ -2860,6 +2971,9 @@ NnCpuOpForwardInit getCpuOpForwardInit(NnOpCode code, NnOpQuantType quantType) {
 }
 
 NnCpuOpForward getCpuOpForward(NnOpCode code, NnOpQuantType quantType) {
+    if (code == OP_HC_HISTORY && quantType == F32_F32_F32) return hcHistoryForward_F32_F32;
+    if (code == OP_HC_PAIR && quantType == F32_F32_F32) return hcPairForward_F32_F32;
+    if (code == OP_HC_STACK && quantType == F32_F32_F32) return hcStackForward_F32_F32;
     if (code == OP_HC_NORM && quantType == F32_F32_F32) return hcNormForward_F32_F32_F32;
     if (code == OP_HC_MIX && quantType == F32_F32_F32) return hcMixForward_F32_F32;
     if (code == OP_HC_COMBINE && quantType == F32_F32_F32) return hcCombineForward_F32_F32;

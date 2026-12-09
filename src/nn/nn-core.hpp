@@ -101,6 +101,9 @@ enum NnOpCode {
     OP_NGRAM_EMBED,
     OP_PLE_GATE,
     OP_DILATED_CONV1D,
+    OP_HC_HISTORY,
+    OP_HC_PAIR,
+    OP_HC_STACK,
 };
 
 enum NnOpQuantType {
@@ -115,7 +118,7 @@ enum NnOpQuantType {
     Q80_F32_F32,
 };
 
-#define N_OP_CODES (OP_DILATED_CONV1D + 1)
+#define N_OP_CODES (OP_HC_STACK + 1)
 #define N_OP_QUANTS (Q80_F32_F32 + 1)
 
 enum NnPointerSource {
@@ -228,6 +231,9 @@ typedef struct {
     NnBufferConfig *buffers;
     NnUint nSegments;
     NnSegmentConfig *segments;
+    // 0: one program, all segments. Otherwise segments [0, nMainSegments) are program 0 and
+    // segment 0 followed by segments [nMainSegments, nSegments) are program 1.
+    NnUint nMainSegments;
 } NnNodeConfig;
 
 // op configs
@@ -358,6 +364,9 @@ typedef struct {
     NnUint nValueHeads;
     NnUint keyHeadDim;
     NnUint valueHeadDim;
+    // 0: one state, updated in place. >= 2: that many states per head, found by position, so that positions can be
+    // replayed (speculative decoding). The state buffer then has nStateSlots * keyHeadDim + 1 rows per head.
+    NnUint nStateSlots;
 } NnGatedDeltaNetOpConfig;
 
 #define NN_HC_MAX_STREAMS 8
@@ -414,6 +423,25 @@ typedef struct {
     NnUint dilation;
     NnUint applySilu;
 } NnDilatedConv1DOpConfig;
+
+#define NN_HC_HISTORY_SHIFT 0u // out[b] = wide residual of the previous position, then keep in[b] for its position
+#define NN_HC_HISTORY_LOAD 1u  // out[b] = wide residual kept for the previous position
+#define NN_HC_HISTORY_STORE 2u // keep in[b] for its position
+
+typedef struct {
+    NnUint ringBufferIndex;
+    NnUint positionPipeIndex;
+    NnUint mode;
+} NnHcHistoryOpConfig;
+
+typedef struct {
+    NnUint streamsBufferIndex;
+    NnUint nStreams;
+} NnHcPairOpConfig;
+
+typedef struct {
+    NnUint nStreams;
+} NnHcStackOpConfig;
 
 // utility functions
 

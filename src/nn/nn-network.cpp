@@ -709,7 +709,8 @@ static inline unsigned long long syncNowNs() {
 }
 
 // DLLAMA_ARGMAX_LOGITS=1 (greedy only, set on every node): for the logits gather (worker -> root), each worker
-// sends only its slice's best (value, global index) in the first 8 bytes of its slice instead of the whole slice.
+// sends only its slice's best (value, global index) and second best value, in the first 12 bytes of its slice,
+// instead of the whole slice. The second best lets the root tell how sure a prediction is.
 bool logitsArgmaxEnabled() {
     static const bool enabled = [] { const char *v = std::getenv("DLLAMA_ARGMAX_LOGITS"); return v != nullptr && v[0] == '1'; }();
     return enabled;
@@ -732,13 +733,21 @@ static void syncNodeSlices(bool onlyFromWorkerToRoot, NnNetwork *network, NnUint
         float *slice = (float *)&buffer[sliceBytes * nodeIndex];
         const NnSize n = sliceBytes / sizeof(float);
         NnSize best = 0;
-        for (NnSize i = 1; i < n; i++)
-            if (slice[i] > slice[best]) best = i;
+        float second = -1e30f;
+        for (NnSize i = 1; i < n; i++) {
+            if (slice[i] > slice[best]) {
+                second = slice[best];
+                best = i;
+            } else if (slice[i] > second) {
+                second = slice[i];
+            }
+        }
         const float value = slice[best];
         slice[0] = value;
         slice[1] = (float)(n * nodeIndex + best);
+        slice[2] = second;
     }
-    const NnSize sendBytes = compact ? 2u * sizeof(float) : sliceBytes;
+    const NnSize sendBytes = compact ? 3u * sizeof(float) : sliceBytes;
 
     if (!onlyFromWorkerToRoot || isWorker) {
         NnByte *mySliceData = &buffer[sliceBytes * nodeIndex];
@@ -913,6 +922,7 @@ void NnRootConfigWriter::writeNode(NnUint socketIndex, NnNodeConfig *config) {
     network->write(socketIndex, &config->nodeIndex, sizeof(config->nodeIndex));
     network->write(socketIndex, &config->nBuffers, sizeof(config->nBuffers));
     network->write(socketIndex, &config->nSegments, sizeof(config->nSegments));
+    network->write(socketIndex, &config->nMainSegments, sizeof(config->nMainSegments));
 
     for (NnUint bufferIndex = 0; bufferIndex < config->nBuffers; bufferIndex++) {
         NnBufferConfig *bufferConfig = &config->buffers[bufferIndex];
@@ -1001,6 +1011,7 @@ NnNodeConfig NnWorkerConfigReader::readNode() {
     NnUint nSegments;
     network->read(ROOT_SOCKET_INDEX, &nBuffers, sizeof(nBuffers));
     network->read(ROOT_SOCKET_INDEX, &nSegments, sizeof(nSegments));
+    network->read(ROOT_SOCKET_INDEX, &config.nMainSegments, sizeof(config.nMainSegments));
 
     if (nBuffers > 0) {
         config.buffers = new NnBufferConfig[nBuffers]();

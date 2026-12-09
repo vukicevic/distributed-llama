@@ -203,6 +203,11 @@ RootLlmInference::RootLlmInference(LlmGraph *graph, NnNetExecution *execution, N
     this->execution = execution;
     this->executor = executor;
     this->network = network; // May be nullptr!
+    std::memset(&controlPacket, 0, sizeof(controlPacket));
+}
+
+void RootLlmInference::setProgram(NnUint program) {
+    controlPacket.program = program;
 }
 
 void RootLlmInference::setBatchSize(NnUint batchSize) {
@@ -227,7 +232,7 @@ void RootLlmInference::setToken(NnUint batchIndex, NnUint token) {
 void RootLlmInference::forward() {
     if (network != nullptr) 
         network->writeAll(&controlPacket, sizeof(LlmControlPacket));
-    executor->forward();
+    executor->forward(controlPacket.program);
 }
 
 void RootLlmInference::finish() {
@@ -239,6 +244,7 @@ void RootLlmInference::finish() {
 
 WorkerLlmInference::WorkerLlmInference(NnNetExecution *execution, NnNetwork *network) {
     this->isFinished = false;
+    this->program = 0u;
     this->execution = execution;
     this->network = network;
     this->positionPipe = (float *)execution->pipes[0];
@@ -256,6 +262,7 @@ bool WorkerLlmInference::tryReadControlPacket() {
     for (NnUint i = 0; i < controlPacket.batchSize; i++)
         positionPipe[i] = (float)(controlPacket.position + i);
     execution->setBatchSize(controlPacket.batchSize);
+    program = controlPacket.program;
     return true;
 }
 
@@ -281,6 +288,7 @@ void runInferenceApp(AppCliArgs *args, void (*handler)(AppInferenceContext *cont
 
     Sampler sampler(tokenizer.vocabSize, args->temperature, args->topp, args->seed);
 
+    header->specDraft = args->specDraft;
     std::unique_ptr<LlmGraph> graph = model.buildGraph(header.get(), nNodes, args->nBatches);
 
     NnNodeConfig *rootNodeConfig = &graph->nodeConfigs[0];
@@ -360,6 +368,8 @@ void runWorkerApp(AppCliArgs *args) {
             // DLLAMA_WORKER_STATS=1: print average compute/sync time per single-token forward every 32 tokens.
             const char *statsEnv = std::getenv("DLLAMA_WORKER_STATS");
             const bool workerStats = statsEnv != nullptr && statsEnv[0] == '1';
+            // DLLAMA_WORKER_STATS_BATCH=n: time the forwards of n rows (speculative verification) instead of single ones
+            const NnUint statsBatch = std::getenv("DLLAMA_WORKER_STATS_BATCH") ? (NnUint)std::atoi(std::getenv("DLLAMA_WORKER_STATS_BATCH")) : 1u;
             NnExecutor executor(&netConfig, &nodeConfig, &devices, &execution, &synchronizer, workerStats);
             NnUint statsN = 0u;
             unsigned long long statsExec = 0u, statsSync = 0u;
@@ -392,8 +402,8 @@ void runWorkerApp(AppCliArgs *args) {
                     isTurboEnabled = true;
                     printf("🚁 Network is in non-blocking mode\n");
                 }
-                executor.forward();
-                if (workerStats && execution.batchSize == 1u) {
+                executor.forward(inference.program);
+                if (workerStats && execution.batchSize == statsBatch && inference.program == 0u) {
                     statsExec += executor.getTotalTime(STEP_EXECUTE_OP);
                     statsSync += executor.getTotalTime(STEP_SYNC_NODES);
                     if (++statsN == 32u) {

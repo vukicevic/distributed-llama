@@ -77,6 +77,10 @@ typedef struct {
 typedef struct {
     NnUint nThreads;
     NnUint nSteps;
+    // the running program: steps until stepEnd, with one jump
+    NnUint stepEnd;
+    NnUint jumpFrom;
+    NnUint jumpTo;
     NnExecutorStep *steps;
     NnNodeSynchronizer *synchronizer;
     NnUint batchSize;
@@ -119,11 +123,14 @@ private:
     std::vector<NnExecutorStep> steps;
     NnExecutorThread *threads;
     NnExecutorContext context;
+    NnUint startEndStep;
+    NnUint mainEndStep;
 public:
     NnExecutor(NnNetConfig *netConfig, NnNodeConfig *nodeConfig, std::vector<NnExecutorDevice> *device, NnNetExecution *netExecution, NnNodeSynchronizer *synchronizer, bool benchmark);
     ~NnExecutor();
     void loadWeight(const char *name, NnUint opIndex, NnSize offset, NnSize nBytes, NnByte *weight);
-    void forward();
+    // program 1 (a draft block, see NnNodeConfig::nMainSegments) exists only in some graphs
+    void forward(NnUint program = 0u);
     NnUint getTotalTime(NnExecutorStepType type);
     // Prints wall time per op name accumulated since the last call (us per forward), then resets.
     void printStepTimes(NnUint nForwards);

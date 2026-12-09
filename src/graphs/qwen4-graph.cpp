@@ -16,7 +16,11 @@
 //
 // Split between nodes: attention heads, experts' hidden units and the shared expert are sliced as in the
 // other graphs. More nodes than KV heads is allowed: nodes then share KV heads. The wide residual and both mixers of a layer run on every node in full, so a layer still
-// needs only two syncs. The sparse attention indexer and the MTP block are not used.
+// needs only two syncs. The sparse attention indexer is not used.
+//
+// MTP draft block (program 1, built when draft tokens are requested): one more full-attention layer that reads
+// the wide residual of the previous position and the embedding of the current token, and predicts the token
+// after it. Its K and V are also written at the end of every model forward, so its cache is always complete.
 
 #define BUF(i) pointerBatchConfig(SRC_BUFFER, i)
 #define PIPE(i) pointerBatchConfig(SRC_PIPE, i)
@@ -158,6 +162,13 @@ void Qwen4LlmModel::printHeader(const LlmHeader *baseHeader) const {
     printf("💡 RopeTheta: %.0f\n", h->ropeTheta);
 }
 
+bool qwen4HasMtp(const LlmHeader *header) {
+    const Qwen4LlmHeader *h = static_cast<const Qwen4LlmHeader *>(header);
+    const char *env = std::getenv("DLLAMA_MTP");
+    return h->magic == LLM_MAGIC_QWEN4 && h->specDraft > 0u && h->values[QWEN4_N_MTP_LAYERS] == 1 &&
+        !(env != nullptr && env[0] == '0');
+}
+
 struct Qwen4MixBuffers {
     NnUint res;      // hcCount * dim, the wide residual
     NnUint xn;       // normalized streams
@@ -212,6 +223,7 @@ std::unique_ptr<LlmGraph> Qwen4LlmModel::buildGraph(
     Qwen4Graph &n = *graph;
     const NnFloatType wt = h->weightType;
     n.header = h;
+    n.hasMtp = qwen4HasMtp(h);
     n.tokenEmbeddingSize = size2D(F_32, h->vocabSize, h->dim);
     n.pleTableSize = sizeRows(F_Q40, h->pleNRows, h->pleHeadDim);
     n.pleKeySize = size2D(wt, h->pleDim, hcDim);
@@ -325,53 +337,9 @@ std::unique_ptr<LlmGraph> Qwen4LlmModel::buildGraph(
         start.addSync(n.plePipeIndex, SYNC_WITH_ROOT);
         nodeBuilder.addSegment(start.build());
 
-        for (NnUint layerIndex = 0; layerIndex < h->nLayers; layerIndex++) {
-            NnSegmentConfigBuilder mixer;
-            if (layerIndex == 0) {
-                mixer.addOp(OP_HC_COMBINE, "block_hc_init", layerIndex, PIPE(n.xPipeIndex), BUF(mb.res),
-                    size0(), NnHcCombineOpConfig{0u, h->hcCount, 0.0f, 1u});
-            } else {
-                mixer.addOp(OP_HC_COMBINE, "block_hc_combine_ff", layerIndex - 1u, PIPE(zqPipeIndex), BUF(mb.res),
-                    size0(), NnHcCombineOpConfig{ffInjectBufferIndex, h->hcCount, injectScale, 0u});
-            }
-
-            if (layerIndex == h->pleLayer) {
-                const NnUint pleQBufferIndex = nodeBuilder.addBuffer("q_ple", size2D(h->syncType, nBatches, h->pleDim));
-                const NnUint pleKeyBufferIndex = nodeBuilder.addBuffer("ple_key", size2D(F_32, nBatches, hcDim));
-                const NnUint pleQueryBufferIndex = nodeBuilder.addBuffer("ple_query", size2D(F_32, nBatches, hcDim));
-                const NnUint pleValueBufferIndex = nodeBuilder.addBuffer("ple_value", size2D(F_32, nBatches, h->dim));
-                const NnUint pleGatedBufferIndex = nodeBuilder.addBuffer("ple_gated", size2D(F_32, nBatches, hcDim));
-                const NnUint pleNormBufferIndex = nodeBuilder.addBuffer("ple_norm", size2D(F_32, nBatches, hcDim));
-                const NnUint pleConvBufferIndex = nodeBuilder.addBuffer("ple_conv_out", size2D(F_32, nBatches, hcDim));
-                const NnUint pleConvStateBufferIndex = nodeBuilder.addBuffer("ple_conv_state",
-                    size2D(F_32, hcDim, (h->pleConvKernel - 1u) * h->pleNgramSize + 1u), true);
-                const NnHcNormOpConfig norm{h->hcCount, h->normEpsilon};
-                mixer.addOp(OP_CAST, "ple_cast", layerIndex, PIPE(n.plePipeIndex), BUF(pleQBufferIndex),
-                    size0(), NnCastOpCodeConfig{});
-                mixer.addOp(OP_MATMUL, "ple_key", layerIndex, BUF(pleQBufferIndex), BUF(pleKeyBufferIndex),
-                    n.pleKeySize, plain);
-                mixer.addOp(OP_MATMUL, "ple_value", layerIndex, BUF(pleQBufferIndex), BUF(pleValueBufferIndex),
-                    n.pleValueSize, plain);
-                mixer.addOp(OP_HC_NORM, "ple_norm_key", layerIndex, BUF(pleKeyBufferIndex), BUF(pleKeyBufferIndex),
-                    n.hcNormSize, norm);
-                mixer.addOp(OP_HC_NORM, "ple_norm_query", layerIndex, BUF(mb.res), BUF(pleQueryBufferIndex),
-                    n.hcNormSize, norm);
-                mixer.addOp(OP_PLE_GATE, "ple_gate", layerIndex, BUF(pleKeyBufferIndex), BUF(pleGatedBufferIndex),
-                    size0(), NnPleGateOpConfig{pleQueryBufferIndex, pleValueBufferIndex, h->hcCount});
-                mixer.addOp(OP_HC_NORM, "ple_norm_conv", layerIndex, BUF(pleGatedBufferIndex), BUF(pleNormBufferIndex),
-                    n.hcNormSize, norm);
-                mixer.addOp(OP_DILATED_CONV1D, "ple_conv", layerIndex, BUF(pleNormBufferIndex), BUF(pleConvBufferIndex),
-                    n.pleConvSize, NnDilatedConv1DOpConfig{pleConvStateBufferIndex, n.positionPipeIndex,
-                        h->pleConvKernel, h->pleNgramSize, 1u});
-                mixer.addOp(OP_MERGE_ADD, "ple_add_gated", layerIndex, BUF(pleGatedBufferIndex), BUF(mb.res),
-                    size0(), NnMergeAddOpCodeConfig{});
-                mixer.addOp(OP_MERGE_ADD, "ple_add_conv", layerIndex, BUF(pleConvBufferIndex), BUF(mb.res),
-                    size0(), NnMergeAddOpCodeConfig{});
-            }
-
-            addHcMix(mixer, h, n, mb, "block_hc_att", layerIndex, true, attInjectBufferIndex);
-
-            if (isFullAttentionLayer(h, layerIndex)) {
+        // Full attention of one layer. With kvOnly only K and V of the batch rows are computed and cached.
+        const auto addFullAtt = [&](NnSegmentConfigBuilder &mixer, NnUint layerIndex,
+                NnUint &keyCacheBufferIndex, NnUint &valueCacheBufferIndex, bool kvOnly) {
                 const NnRopeSlice ropeSlice = sliceRope(
                     ROPE_FALCON, h->qDim, h->kvDim, h->nKvHeads, nNodes,
                     h->seqLen, h->headDim, h->ropeTheta, nodeIndex, nKvNodes);
@@ -381,38 +349,49 @@ std::unique_ptr<LlmGraph> Qwen4LlmModel::buildGraph(
                 const NnUint gateBufferIndex = nodeBuilder.addBuffer("full_gate", size2D(F_32, nBatches, n.gateSlice.d0));
                 const NnUint attentionOutputBufferIndex = nodeBuilder.addBuffer("full_output", size2D(F_32, nBatches, n.qSlice.d0));
                 const NnUint attentionOutputQBufferIndex = nodeBuilder.addBuffer("q_full_output", size2D(h->syncType, nBatches, n.qSlice.d0));
-                const NnUint keyCacheBufferIndex = nodeBuilder.addBuffer("full_k_cache", kvCacheSlice.keySize);
-                const NnUint valueCacheBufferIndex = nodeBuilder.addBuffer("full_v_cache", kvCacheSlice.valueSize);
+                if (keyCacheBufferIndex == UINT_MAX) {
+                    keyCacheBufferIndex = nodeBuilder.addBuffer("full_k_cache", kvCacheSlice.keySize);
+                    valueCacheBufferIndex = nodeBuilder.addBuffer("full_v_cache", kvCacheSlice.valueSize);
+                }
                 const NnUint ropeCacheBufferIndex = nodeBuilder.addBuffer("partial_rope_cache", ropeSlice.cacheSize);
                 const NnUint attentionBufferIndex = nodeBuilder.addBuffer("full_att", multiHeadAttSlice.attSize);
                 const NnUint localQHeads = h->nHeads / nNodes;
                 const NnUint localKvHeads = h->nKvHeads / nKvNodes;
 
+                if (!kvOnly) {
+
                 mixer.addOp(OP_MATMUL, "block_matmul_q", layerIndex, BUF(yqBufferIndex), BUF(qBufferIndex),
                     size2D(wt, n.qSlice.n, n.qSlice.d0), plain);
                 mixer.addOp(OP_MATMUL, "block_matmul_gate", layerIndex, BUF(yqBufferIndex), BUF(gateBufferIndex),
                     size2D(wt, n.gateSlice.n, n.gateSlice.d0), plain);
+                }
                 mixer.addOp(OP_MATMUL, "block_matmul_k", layerIndex, BUF(yqBufferIndex), BUF(kTempBufferIndex),
                     size2D(wt, n.kSlice.n, n.kSlice.d0), plain);
                 mixer.addOp(OP_MATMUL, "block_matmul_v", layerIndex, BUF(yqBufferIndex), BUF(vTempBufferIndex),
                     size2D(wt, n.vSlice.n, n.vSlice.d0), plain);
+                if (!kvOnly) {
                 // the converter folded the norm weights to (1 + w), so these are plain RMS norms
                 mixer.addOp(OP_INV_RMS, "block_norm_pre_q", layerIndex, BUF(qBufferIndex), BUF(invRmsBufferIndex),
                     size0(), NnInvRmsOpConfig{h->normEpsilon, localQHeads});
                 mixer.addOp(OP_RMS_NORM, "block_norm_q", layerIndex, BUF(qBufferIndex), BUF(qBufferIndex),
                     n.qkRmsNormSize, NnRmsNormOpConfig{invRmsBufferIndex, localQHeads});
+                }
                 mixer.addOp(OP_INV_RMS, "block_norm_pre_k", layerIndex, BUF(kTempBufferIndex), BUF(invRmsBufferIndex),
                     size0(), NnInvRmsOpConfig{h->normEpsilon, localKvHeads});
                 mixer.addOp(OP_RMS_NORM, "block_norm_k", layerIndex, BUF(kTempBufferIndex), BUF(kTempBufferIndex),
                     n.qkRmsNormSize, NnRmsNormOpConfig{invRmsBufferIndex, localKvHeads});
+                if (!kvOnly) {
                 mixer.addOp(OP_PARTIAL_ROPE, "block_partial_rope_q", layerIndex, BUF(qBufferIndex), BUF(qBufferIndex),
                     size0(), NnPartialRopeOpConfig{1, n.positionPipeIndex, ropeCacheBufferIndex, h->rotaryDim, ropeSlice});
+                }
                 mixer.addOp(OP_PARTIAL_ROPE, "block_partial_rope_k", layerIndex, BUF(kTempBufferIndex), BUF(kTempBufferIndex),
                     size0(), NnPartialRopeOpConfig{0, n.positionPipeIndex, ropeCacheBufferIndex, h->rotaryDim, ropeSlice});
                 mixer.addOp(OP_SHIFT, "block_shift_k", layerIndex, BUF(kTempBufferIndex),
                     pointerRawConfig(SRC_BUFFER, keyCacheBufferIndex), size0(), NnShiftOpCodeConfig{n.positionPipeIndex});
                 mixer.addOp(OP_SHIFT, "block_shift_v", layerIndex, BUF(vTempBufferIndex),
                     pointerRawConfig(SRC_BUFFER, valueCacheBufferIndex), size0(), NnShiftOpCodeConfig{n.positionPipeIndex});
+                if (kvOnly)
+                    return;
                 mixer.addOp(OP_MULTIHEAD_ATT, "block_multihead_att", layerIndex,
                     BUF(attentionOutputBufferIndex), BUF(attentionOutputBufferIndex), size0(),
                     NnMultiHeadAttOpConfig{multiHeadAttSlice.nHeads, multiHeadAttSlice.nHeads0,
@@ -427,80 +406,10 @@ std::unique_ptr<LlmGraph> Qwen4LlmModel::buildGraph(
                 mixer.addOp(OP_MATMUL, "block_matmul_wo", layerIndex,
                     BUF(attentionOutputQBufferIndex), BUF(outputSliceBufferIndex),
                     size2D(wt, n.woSlice.n0, n.woSlice.d), plain);
-            } else {
-                const NnUint qBufferIndex = nodeBuilder.addBuffer("linear_q", size2D(F_32, nBatches, n.linearQSlice.d0));
-                const NnUint kBufferIndex = nodeBuilder.addBuffer("linear_k", size2D(F_32, nBatches, n.linearKSlice.d0));
-                const NnUint vBufferIndex = nodeBuilder.addBuffer("linear_v", size2D(F_32, nBatches, n.linearVSlice.d0));
-                const NnUint zBufferIndex = nodeBuilder.addBuffer("linear_z", size2D(F_32, nBatches, n.linearZSlice.d0));
-                const NnUint aBufferIndex = nodeBuilder.addBuffer("linear_a", size2D(F_32, nBatches, n.linearASlice.d0));
-                const NnUint bBufferIndex = nodeBuilder.addBuffer("linear_b", size2D(F_32, nBatches, n.linearBSlice.d0));
-                const NnUint qConvStateBufferIndex = nodeBuilder.addBuffer(
-                    "linear_q_conv_state", size2D(F_32, n.linearQSlice.d0, h->linearConvKernelDim), true);
-                const NnUint kConvStateBufferIndex = nodeBuilder.addBuffer(
-                    "linear_k_conv_state", size2D(F_32, n.linearKSlice.d0, h->linearConvKernelDim), true);
-                const NnUint vConvStateBufferIndex = nodeBuilder.addBuffer(
-                    "linear_v_conv_state", size2D(F_32, n.linearVSlice.d0, h->linearConvKernelDim), true);
-                const NnUint recurrentStateBufferIndex = nodeBuilder.addBuffer(
-                    "linear_recurrent_state", size3D(F_32, localLinearValueHeads,
-                        h->linearKeyHeadDim, h->linearValueHeadDim), true);
-                const NnUint coreOutputBufferIndex = nodeBuilder.addBuffer(
-                    "linear_core_output", size2D(F_32, nBatches, n.linearVSlice.d0));
-                const NnUint coreOutputQBufferIndex = nodeBuilder.addBuffer(
-                    "q_linear_core_output", size2D(h->syncType, nBatches, n.linearVSlice.d0));
+        };
 
-                mixer.addOp(OP_MATMUL, "block_linear_matmul_q", layerIndex, BUF(yqBufferIndex), BUF(qBufferIndex),
-                    size2D(wt, n.linearQSlice.n, n.linearQSlice.d0), plain);
-                mixer.addOp(OP_MATMUL, "block_linear_matmul_k", layerIndex, BUF(yqBufferIndex), BUF(kBufferIndex),
-                    size2D(wt, n.linearKSlice.n, n.linearKSlice.d0), plain);
-                mixer.addOp(OP_MATMUL, "block_linear_matmul_v", layerIndex, BUF(yqBufferIndex), BUF(vBufferIndex),
-                    size2D(wt, n.linearVSlice.n, n.linearVSlice.d0), plain);
-                mixer.addOp(OP_MATMUL, "block_linear_matmul_z", layerIndex, BUF(yqBufferIndex), BUF(zBufferIndex),
-                    size2D(wt, n.linearZSlice.n, n.linearZSlice.d0), plain);
-                mixer.addOp(OP_MATMUL, "block_linear_matmul_a", layerIndex, BUF(yqBufferIndex), BUF(aBufferIndex),
-                    size2D(wt, n.linearASlice.n, n.linearASlice.d0), plain);
-                mixer.addOp(OP_MATMUL, "block_linear_matmul_b", layerIndex, BUF(yqBufferIndex), BUF(bBufferIndex),
-                    size2D(wt, n.linearBSlice.n, n.linearBSlice.d0), plain);
-                mixer.addOp(OP_CAUSAL_CONV1D, "block_linear_conv_q", layerIndex, BUF(qBufferIndex), BUF(qBufferIndex),
-                    size2D(F_32, n.linearQSlice.d0, h->linearConvKernelDim),
-                    NnCausalConv1DOpConfig{qConvStateBufferIndex, n.positionPipeIndex, h->linearConvKernelDim, 1});
-                mixer.addOp(OP_CAUSAL_CONV1D, "block_linear_conv_k", layerIndex, BUF(kBufferIndex), BUF(kBufferIndex),
-                    size2D(F_32, n.linearKSlice.d0, h->linearConvKernelDim),
-                    NnCausalConv1DOpConfig{kConvStateBufferIndex, n.positionPipeIndex, h->linearConvKernelDim, 1});
-                mixer.addOp(OP_CAUSAL_CONV1D, "block_linear_conv_v", layerIndex, BUF(vBufferIndex), BUF(vBufferIndex),
-                    size2D(F_32, n.linearVSlice.d0, h->linearConvKernelDim),
-                    NnCausalConv1DOpConfig{vConvStateBufferIndex, n.positionPipeIndex, h->linearConvKernelDim, 1});
-                mixer.addOp(OP_GATED_DELTA_NET, "block_linear_delta", layerIndex, BUF(qBufferIndex), BUF(coreOutputBufferIndex),
-                    size2D(F_32, 2, localLinearValueHeads),
-                    NnGatedDeltaNetOpConfig{kBufferIndex, vBufferIndex, aBufferIndex, bBufferIndex,
-                        recurrentStateBufferIndex, n.positionPipeIndex, localLinearKeyHeads,
-                        localLinearValueHeads, h->linearKeyHeadDim, h->linearValueHeadDim});
-                mixer.addOp(OP_INV_RMS, "block_linear_norm_pre", layerIndex,
-                    BUF(coreOutputBufferIndex), BUF(invRmsBufferIndex), size0(),
-                    NnInvRmsOpConfig{h->normEpsilon, localLinearValueHeads});
-                mixer.addOp(OP_RMS_NORM, "block_linear_norm", layerIndex,
-                    BUF(coreOutputBufferIndex), BUF(coreOutputBufferIndex),
-                    size1D(F_32, h->linearValueHeadDim),
-                    NnRmsNormOpConfig{invRmsBufferIndex, localLinearValueHeads});
-                // unlike Qwen3.5 the output gate is a sigmoid, not SiLU
-                mixer.addOp(OP_SIGMOID_MUL, "block_linear_z_gate", layerIndex,
-                    BUF(coreOutputBufferIndex), BUF(coreOutputBufferIndex), size0(),
-                    NnSigmoidMulOpConfig{zBufferIndex});
-                mixer.addOp(OP_CAST, "block_cast_linear_output", layerIndex,
-                    BUF(coreOutputBufferIndex), BUF(coreOutputQBufferIndex), size0(), NnCastOpCodeConfig{});
-                mixer.addOp(OP_MATMUL, "block_matmul_wo", layerIndex,
-                    BUF(coreOutputQBufferIndex), BUF(outputSliceBufferIndex),
-                    size2D(wt, n.linearOutSlice.n0, n.linearOutSlice.d), plain);
-            }
-            mixer.addOp(OP_CAST, "block_cast_mixer_output", layerIndex, BUF(outputSliceBufferIndex),
-                pointerBatchedSliceConfig(SRC_PIPE, zqPipeIndex), size0(), NnCastOpCodeConfig{});
-            mixer.addSync(zqPipeIndex, SYNC_NODE_SLICES);
-            nodeBuilder.addSegment(mixer.build());
-
-            NnSegmentConfigBuilder ff;
-            ff.addOp(OP_HC_COMBINE, "block_hc_combine_att", layerIndex, PIPE(zqPipeIndex), BUF(mb.res),
-                size0(), NnHcCombineOpConfig{attInjectBufferIndex, h->hcCount, injectScale, 0u});
-            addHcMix(ff, h, n, mb, "block_hc_ff", layerIndex, true, ffInjectBufferIndex);
-
+        // Shared expert and routed experts of one layer: y -> its slice of the layer output
+        const auto addFfOps = [&](NnSegmentConfigBuilder &ff, NnUint layerIndex) {
             // shared expert, scaled by its own sigmoid gate
             ff.addOp(OP_MATMUL, "block_shared_matmul_w1", layerIndex, BUF(yqBufferIndex), BUF(sharedDBufferIndex),
                 size2D(wt, n.shared1Slice.n, n.shared1Slice.d0), plain);
@@ -545,6 +454,132 @@ std::unique_ptr<LlmGraph> Qwen4LlmModel::buildGraph(
                 size0(), NnMergeAddOpCodeConfig{});
             ff.addOp(OP_CAST, "block_cast_d3", layerIndex, BUF(yBufferIndex),
                 pointerBatchedSliceConfig(SRC_PIPE, zqPipeIndex), size0(), NnCastOpCodeConfig{});
+        };
+
+        for (NnUint layerIndex = 0; layerIndex < h->nLayers; layerIndex++) {
+            NnSegmentConfigBuilder mixer;
+            if (layerIndex == 0) {
+                mixer.addOp(OP_HC_COMBINE, "block_hc_init", layerIndex, PIPE(n.xPipeIndex), BUF(mb.res),
+                    size0(), NnHcCombineOpConfig{0u, h->hcCount, 0.0f, 1u});
+            } else {
+                mixer.addOp(OP_HC_COMBINE, "block_hc_combine_ff", layerIndex - 1u, PIPE(zqPipeIndex), BUF(mb.res),
+                    size0(), NnHcCombineOpConfig{ffInjectBufferIndex, h->hcCount, injectScale, 0u});
+            }
+
+            if (layerIndex == h->pleLayer) {
+                const NnUint pleQBufferIndex = nodeBuilder.addBuffer("q_ple", size2D(h->syncType, nBatches, h->pleDim));
+                const NnUint pleKeyBufferIndex = nodeBuilder.addBuffer("ple_key", size2D(F_32, nBatches, hcDim));
+                const NnUint pleQueryBufferIndex = nodeBuilder.addBuffer("ple_query", size2D(F_32, nBatches, hcDim));
+                const NnUint pleValueBufferIndex = nodeBuilder.addBuffer("ple_value", size2D(F_32, nBatches, h->dim));
+                const NnUint pleGatedBufferIndex = nodeBuilder.addBuffer("ple_gated", size2D(F_32, nBatches, hcDim));
+                const NnUint pleNormBufferIndex = nodeBuilder.addBuffer("ple_norm", size2D(F_32, nBatches, hcDim));
+                const NnUint pleConvBufferIndex = nodeBuilder.addBuffer("ple_conv_out", size2D(F_32, nBatches, hcDim));
+                const NnUint pleConvStateBufferIndex = nodeBuilder.addBuffer("ple_conv_state",
+                    size2D(F_32, hcDim, (h->pleConvKernel - 1u) * h->pleNgramSize + 1u + QWEN4_REPLAY_DEPTH), true);
+                const NnHcNormOpConfig norm{h->hcCount, h->normEpsilon};
+                mixer.addOp(OP_CAST, "ple_cast", layerIndex, PIPE(n.plePipeIndex), BUF(pleQBufferIndex),
+                    size0(), NnCastOpCodeConfig{});
+                mixer.addOp(OP_MATMUL, "ple_key", layerIndex, BUF(pleQBufferIndex), BUF(pleKeyBufferIndex),
+                    n.pleKeySize, plain);
+                mixer.addOp(OP_MATMUL, "ple_value", layerIndex, BUF(pleQBufferIndex), BUF(pleValueBufferIndex),
+                    n.pleValueSize, plain);
+                mixer.addOp(OP_HC_NORM, "ple_norm_key", layerIndex, BUF(pleKeyBufferIndex), BUF(pleKeyBufferIndex),
+                    n.hcNormSize, norm);
+                mixer.addOp(OP_HC_NORM, "ple_norm_query", layerIndex, BUF(mb.res), BUF(pleQueryBufferIndex),
+                    n.hcNormSize, norm);
+                mixer.addOp(OP_PLE_GATE, "ple_gate", layerIndex, BUF(pleKeyBufferIndex), BUF(pleGatedBufferIndex),
+                    size0(), NnPleGateOpConfig{pleQueryBufferIndex, pleValueBufferIndex, h->hcCount});
+                mixer.addOp(OP_HC_NORM, "ple_norm_conv", layerIndex, BUF(pleGatedBufferIndex), BUF(pleNormBufferIndex),
+                    n.hcNormSize, norm);
+                mixer.addOp(OP_DILATED_CONV1D, "ple_conv", layerIndex, BUF(pleNormBufferIndex), BUF(pleConvBufferIndex),
+                    n.pleConvSize, NnDilatedConv1DOpConfig{pleConvStateBufferIndex, n.positionPipeIndex,
+                        h->pleConvKernel, h->pleNgramSize, 1u});
+                mixer.addOp(OP_MERGE_ADD, "ple_add_gated", layerIndex, BUF(pleGatedBufferIndex), BUF(mb.res),
+                    size0(), NnMergeAddOpCodeConfig{});
+                mixer.addOp(OP_MERGE_ADD, "ple_add_conv", layerIndex, BUF(pleConvBufferIndex), BUF(mb.res),
+                    size0(), NnMergeAddOpCodeConfig{});
+            }
+
+            addHcMix(mixer, h, n, mb, "block_hc_att", layerIndex, true, attInjectBufferIndex);
+
+            if (isFullAttentionLayer(h, layerIndex)) {
+                NnUint keyCacheBufferIndex = UINT_MAX, valueCacheBufferIndex = UINT_MAX;
+                addFullAtt(mixer, layerIndex, keyCacheBufferIndex, valueCacheBufferIndex, false);
+            } else {
+                const NnUint qBufferIndex = nodeBuilder.addBuffer("linear_q", size2D(F_32, nBatches, n.linearQSlice.d0));
+                const NnUint kBufferIndex = nodeBuilder.addBuffer("linear_k", size2D(F_32, nBatches, n.linearKSlice.d0));
+                const NnUint vBufferIndex = nodeBuilder.addBuffer("linear_v", size2D(F_32, nBatches, n.linearVSlice.d0));
+                const NnUint zBufferIndex = nodeBuilder.addBuffer("linear_z", size2D(F_32, nBatches, n.linearZSlice.d0));
+                const NnUint aBufferIndex = nodeBuilder.addBuffer("linear_a", size2D(F_32, nBatches, n.linearASlice.d0));
+                const NnUint bBufferIndex = nodeBuilder.addBuffer("linear_b", size2D(F_32, nBatches, n.linearBSlice.d0));
+                const NnUint qConvStateBufferIndex = nodeBuilder.addBuffer(
+                    "linear_q_conv_state", size2D(F_32, n.linearQSlice.d0, h->linearConvKernelDim + QWEN4_REPLAY_DEPTH), true);
+                const NnUint kConvStateBufferIndex = nodeBuilder.addBuffer(
+                    "linear_k_conv_state", size2D(F_32, n.linearKSlice.d0, h->linearConvKernelDim + QWEN4_REPLAY_DEPTH), true);
+                const NnUint vConvStateBufferIndex = nodeBuilder.addBuffer(
+                    "linear_v_conv_state", size2D(F_32, n.linearVSlice.d0, h->linearConvKernelDim + QWEN4_REPLAY_DEPTH), true);
+                const NnUint recurrentStateBufferIndex = nodeBuilder.addBuffer(
+                    "linear_recurrent_state", size3D(F_32, localLinearValueHeads,
+                        (QWEN4_REPLAY_DEPTH + 1u) * h->linearKeyHeadDim + 1u, h->linearValueHeadDim), true);
+                const NnUint coreOutputBufferIndex = nodeBuilder.addBuffer(
+                    "linear_core_output", size2D(F_32, nBatches, n.linearVSlice.d0));
+                const NnUint coreOutputQBufferIndex = nodeBuilder.addBuffer(
+                    "q_linear_core_output", size2D(h->syncType, nBatches, n.linearVSlice.d0));
+
+                mixer.addOp(OP_MATMUL, "block_linear_matmul_q", layerIndex, BUF(yqBufferIndex), BUF(qBufferIndex),
+                    size2D(wt, n.linearQSlice.n, n.linearQSlice.d0), plain);
+                mixer.addOp(OP_MATMUL, "block_linear_matmul_k", layerIndex, BUF(yqBufferIndex), BUF(kBufferIndex),
+                    size2D(wt, n.linearKSlice.n, n.linearKSlice.d0), plain);
+                mixer.addOp(OP_MATMUL, "block_linear_matmul_v", layerIndex, BUF(yqBufferIndex), BUF(vBufferIndex),
+                    size2D(wt, n.linearVSlice.n, n.linearVSlice.d0), plain);
+                mixer.addOp(OP_MATMUL, "block_linear_matmul_z", layerIndex, BUF(yqBufferIndex), BUF(zBufferIndex),
+                    size2D(wt, n.linearZSlice.n, n.linearZSlice.d0), plain);
+                mixer.addOp(OP_MATMUL, "block_linear_matmul_a", layerIndex, BUF(yqBufferIndex), BUF(aBufferIndex),
+                    size2D(wt, n.linearASlice.n, n.linearASlice.d0), plain);
+                mixer.addOp(OP_MATMUL, "block_linear_matmul_b", layerIndex, BUF(yqBufferIndex), BUF(bBufferIndex),
+                    size2D(wt, n.linearBSlice.n, n.linearBSlice.d0), plain);
+                mixer.addOp(OP_CAUSAL_CONV1D, "block_linear_conv_q", layerIndex, BUF(qBufferIndex), BUF(qBufferIndex),
+                    size2D(F_32, n.linearQSlice.d0, h->linearConvKernelDim),
+                    NnCausalConv1DOpConfig{qConvStateBufferIndex, n.positionPipeIndex, h->linearConvKernelDim, 1});
+                mixer.addOp(OP_CAUSAL_CONV1D, "block_linear_conv_k", layerIndex, BUF(kBufferIndex), BUF(kBufferIndex),
+                    size2D(F_32, n.linearKSlice.d0, h->linearConvKernelDim),
+                    NnCausalConv1DOpConfig{kConvStateBufferIndex, n.positionPipeIndex, h->linearConvKernelDim, 1});
+                mixer.addOp(OP_CAUSAL_CONV1D, "block_linear_conv_v", layerIndex, BUF(vBufferIndex), BUF(vBufferIndex),
+                    size2D(F_32, n.linearVSlice.d0, h->linearConvKernelDim),
+                    NnCausalConv1DOpConfig{vConvStateBufferIndex, n.positionPipeIndex, h->linearConvKernelDim, 1});
+                mixer.addOp(OP_GATED_DELTA_NET, "block_linear_delta", layerIndex, BUF(qBufferIndex), BUF(coreOutputBufferIndex),
+                    size2D(F_32, 2, localLinearValueHeads),
+                    NnGatedDeltaNetOpConfig{kBufferIndex, vBufferIndex, aBufferIndex, bBufferIndex,
+                        recurrentStateBufferIndex, n.positionPipeIndex, localLinearKeyHeads,
+                        localLinearValueHeads, h->linearKeyHeadDim, h->linearValueHeadDim, QWEN4_REPLAY_DEPTH + 1u});
+                mixer.addOp(OP_INV_RMS, "block_linear_norm_pre", layerIndex,
+                    BUF(coreOutputBufferIndex), BUF(invRmsBufferIndex), size0(),
+                    NnInvRmsOpConfig{h->normEpsilon, localLinearValueHeads});
+                mixer.addOp(OP_RMS_NORM, "block_linear_norm", layerIndex,
+                    BUF(coreOutputBufferIndex), BUF(coreOutputBufferIndex),
+                    size1D(F_32, h->linearValueHeadDim),
+                    NnRmsNormOpConfig{invRmsBufferIndex, localLinearValueHeads});
+                // unlike Qwen3.5 the output gate is a sigmoid, not SiLU
+                mixer.addOp(OP_SIGMOID_MUL, "block_linear_z_gate", layerIndex,
+                    BUF(coreOutputBufferIndex), BUF(coreOutputBufferIndex), size0(),
+                    NnSigmoidMulOpConfig{zBufferIndex});
+                mixer.addOp(OP_CAST, "block_cast_linear_output", layerIndex,
+                    BUF(coreOutputBufferIndex), BUF(coreOutputQBufferIndex), size0(), NnCastOpCodeConfig{});
+                mixer.addOp(OP_MATMUL, "block_matmul_wo", layerIndex,
+                    BUF(coreOutputQBufferIndex), BUF(outputSliceBufferIndex),
+                    size2D(wt, n.linearOutSlice.n0, n.linearOutSlice.d), plain);
+            }
+            mixer.addOp(OP_CAST, "block_cast_mixer_output", layerIndex, BUF(outputSliceBufferIndex),
+                pointerBatchedSliceConfig(SRC_PIPE, zqPipeIndex), size0(), NnCastOpCodeConfig{});
+            mixer.addSync(zqPipeIndex, SYNC_NODE_SLICES);
+            nodeBuilder.addSegment(mixer.build());
+
+            NnSegmentConfigBuilder ff;
+            ff.addOp(OP_HC_COMBINE, "block_hc_combine_att", layerIndex, PIPE(zqPipeIndex), BUF(mb.res),
+                size0(), NnHcCombineOpConfig{attInjectBufferIndex, h->hcCount, injectScale, 0u});
+            addHcMix(ff, h, n, mb, "block_hc_ff", layerIndex, true, ffInjectBufferIndex);
+
+            addFfOps(ff, layerIndex);
             ff.addSync(zqPipeIndex, SYNC_NODE_SLICES);
             nodeBuilder.addSegment(ff.build());
         }
@@ -558,8 +593,75 @@ std::unique_ptr<LlmGraph> Qwen4LlmModel::buildGraph(
             size2D(wt, n.wclsSlice.n, n.wclsSlice.d0), plain);
         end.addOp(OP_CAST, "final_cast_logits", 0, BUF(logitsSliceBufferIndex),
             pointerBatchedSliceConfig(SRC_PIPE, n.outputPipeIndex), size0(), NnCastOpCodeConfig{});
+
+        // MTP draft block, stored as one more layer
+        const NnUint mtpLayer = h->nLayers;
+        NnUint mtpKeyCache = UINT_MAX, mtpValueCache = UINT_MAX;
+        NnUint mtpRing = 0u, mtpH = 0u, mtpE = 0u, mtpPair = 0u, mtpPairQ = 0u, mtpProj = 0u, mtpZero = 0u;
+        // res = eh_proj([norm(token embedding), norm(previous wide residual) stream c]) for every stream c
+        const auto addMtpInput = [&](NnSegmentConfigBuilder &s) {
+            const NnHcNormOpConfig whole{1u, h->normEpsilon};
+            s.addOp(OP_HC_NORM, "mtp_enorm", mtpLayer, PIPE(n.xPipeIndex), BUF(mtpE), size1D(F_32, h->dim), whole);
+            s.addOp(OP_HC_NORM, "mtp_hnorm", mtpLayer, BUF(mtpH), BUF(mtpH), n.hcNormSize, whole);
+            s.addOp(OP_HC_PAIR, "mtp_pair", mtpLayer, BUF(mtpE), BUF(mtpPair), size0(), NnHcPairOpConfig{mtpH, h->hcCount});
+            s.addOp(OP_CAST, "mtp_cast_pair", mtpLayer, BUF(mtpPair), BUF(mtpPairQ), size0(), NnCastOpCodeConfig{});
+            s.addOp(OP_MATMUL, "mtp_eh_proj", mtpLayer, BUF(mtpPairQ), BUF(mtpProj),
+                size3D(wt, 1u, 2u * h->dim, h->dim), NnMatmulOpConfig{1u, h->hcCount, mtpZero});
+            s.addOp(OP_HC_STACK, "mtp_stack", mtpLayer, BUF(mtpProj), BUF(mb.res), size0(), NnHcStackOpConfig{h->hcCount});
+        };
+        if (n.hasMtp) {
+            mtpRing = nodeBuilder.addBuffer("mtp_h_ring", size2D(F_32, QWEN4_REPLAY_DEPTH + 2u, hcDim), true);
+            mtpH = nodeBuilder.addBuffer("mtp_h", size2D(F_32, nBatches, hcDim));
+            mtpE = nodeBuilder.addBuffer("mtp_e", size2D(F_32, nBatches, h->dim));
+            mtpPair = nodeBuilder.addBuffer("mtp_pair", size3D(F_32, h->hcCount, nBatches, 2u * h->dim));
+            mtpPairQ = nodeBuilder.addBuffer("q_mtp_pair", size3D(h->syncType, h->hcCount, nBatches, 2u * h->dim));
+            mtpProj = nodeBuilder.addBuffer("mtp_proj", size3D(F_32, h->hcCount, nBatches, h->dim));
+            mtpZero = nodeBuilder.addBuffer("mtp_zero", size2D(F_32, nBatches, h->hcCount), true);
+            // keep the draft block's cache complete: its K and V for the rows of this forward
+            end.addOp(OP_HC_HISTORY, "mtp_h_shift", mtpLayer, BUF(mb.res), BUF(mtpH), size0(),
+                NnHcHistoryOpConfig{mtpRing, n.positionPipeIndex, NN_HC_HISTORY_SHIFT});
+            addMtpInput(end);
+            addHcMix(end, h, n, mb, "block_hc_att", mtpLayer, true, attInjectBufferIndex);
+            addFullAtt(end, mtpLayer, mtpKeyCache, mtpValueCache, true);
+        }
         end.addSync(n.outputPipeIndex, SYNC_NODE_SLICES_EXCEPT_ROOT);
         nodeBuilder.addSegment(end.build());
+
+        if (n.hasMtp) {
+            nodeBuilder.endMainProgram();
+            NnSegmentConfigBuilder att;
+            att.addOp(OP_HC_HISTORY, "mtp_h_load", mtpLayer, BUF(mtpH), BUF(mtpH), size0(),
+                NnHcHistoryOpConfig{mtpRing, n.positionPipeIndex, NN_HC_HISTORY_LOAD});
+            addMtpInput(att);
+            addHcMix(att, h, n, mb, "block_hc_att", mtpLayer, true, attInjectBufferIndex);
+            addFullAtt(att, mtpLayer, mtpKeyCache, mtpValueCache, false);
+            att.addOp(OP_CAST, "block_cast_mixer_output", mtpLayer, BUF(outputSliceBufferIndex),
+                pointerBatchedSliceConfig(SRC_PIPE, zqPipeIndex), size0(), NnCastOpCodeConfig{});
+            att.addSync(zqPipeIndex, SYNC_NODE_SLICES);
+            nodeBuilder.addSegment(att.build());
+
+            NnSegmentConfigBuilder ff;
+            ff.addOp(OP_HC_COMBINE, "block_hc_combine_att", mtpLayer, PIPE(zqPipeIndex), BUF(mb.res),
+                size0(), NnHcCombineOpConfig{attInjectBufferIndex, h->hcCount, injectScale, 0u});
+            addHcMix(ff, h, n, mb, "block_hc_ff", mtpLayer, true, ffInjectBufferIndex);
+            addFfOps(ff, mtpLayer);
+            ff.addSync(zqPipeIndex, SYNC_NODE_SLICES);
+            nodeBuilder.addSegment(ff.build());
+
+            NnSegmentConfigBuilder head;
+            head.addOp(OP_HC_COMBINE, "block_hc_combine_ff", mtpLayer, PIPE(zqPipeIndex), BUF(mb.res),
+                size0(), NnHcCombineOpConfig{ffInjectBufferIndex, h->hcCount, injectScale, 0u});
+            // the next draft step reads this residual
+            head.addOp(OP_HC_HISTORY, "mtp_h_store", mtpLayer, BUF(mb.res), BUF(mb.res), size0(),
+                NnHcHistoryOpConfig{mtpRing, n.positionPipeIndex, NN_HC_HISTORY_STORE});
+            addHcMix(head, h, n, mb, "mtp_hc", mtpLayer, false, 0u);
+            head.addOp(OP_MATMUL, "mtp_matmul_logits", mtpLayer, BUF(yqBufferIndex), BUF(logitsSliceBufferIndex),
+                size2D(wt, n.wclsSlice.n, n.wclsSlice.d0), plain);
+            head.addOp(OP_CAST, "mtp_cast_logits", mtpLayer, BUF(logitsSliceBufferIndex),
+                pointerBatchedSliceConfig(SRC_PIPE, n.outputPipeIndex), size0(), NnCastOpCodeConfig{});
+            head.addSync(n.outputPipeIndex, SYNC_NODE_SLICES_EXCEPT_ROOT);
+            nodeBuilder.addSegment(head.build());
+        }
         n.nodeConfigs[nodeIndex] = nodeBuilder.build();
     }
     return std::unique_ptr<LlmGraph>(graph.release());
@@ -621,9 +723,9 @@ void Qwen4LlmModel::loadGraph(
     all("ple_norm_conv", h->pleLayer, graph->hcNormSize.nBytes);
     all("ple_conv", h->pleLayer, graph->pleConvSize.nBytes);
 
-    for (NnUint layer = 0u; layer < h->nLayers; layer++) {
+    const auto loadLayer = [&](NnUint layer, bool isFull) {
         mix("block_hc_att", layer, true);
-        if (isFullAttentionLayer(h, layer)) {
+        if (isFull) {
             row("block_matmul_q", layer, graph->qSlice);
             row("block_matmul_gate", layer, graph->gateSlice);
             row("block_matmul_k", layer, graph->kSlice);
@@ -661,10 +763,32 @@ void Qwen4LlmModel::loadGraph(
         row("block_shared_matmul_w3", layer, graph->shared3Slice);
         col("block_shared_matmul_w2", layer, graph->shared2Slice);
         all("block_shared_gate", layer, graph->sharedGateSize.nBytes);
-    }
+    };
+    for (NnUint layer = 0u; layer < h->nLayers; layer++)
+        loadLayer(layer, isFullAttentionLayer(h, layer));
     mix("final_hc", 0u, false);
-    row("final_matmul_logits", 0u, graph->wclsSlice);
-    // the indexer and MTP weights follow; this graph does not use them
+    NnByte *logitsWeight = take(graph->wclsSlice.size.nBytes);
+    loader->loadRowMatmulSlices("final_matmul_logits", 0u, 0u, &graph->wclsSlice, logitsWeight);
+    // the indexer weights follow (not used), then the MTP block
+    if (graph->hasMtp) {
+        const NnUint mtpLayer = h->nLayers;
+        const NnSize indexerHeads = (NnSize)h->values[QWEN4_INDEXER_N_HEADS];
+        const NnSize indexerDim = (NnSize)h->values[QWEN4_INDEXER_HEAD_DIM];
+        const NnSize indexerBytes = (indexerHeads * indexerDim * h->dim + indexerDim * h->dim + 2u * indexerDim) * sizeof(float);
+        for (NnUint layer = 0u; layer < h->nLayers; layer++)
+            if (isFullAttentionLayer(h, layer))
+                take(indexerBytes);
+        loadLayer(mtpLayer, true);
+        take(indexerBytes);
+        all("mtp_eh_proj", mtpLayer, size2D(h->weightType, 2u * h->dim, h->dim).nBytes);
+        all("mtp_enorm", mtpLayer, size1D(F_32, h->dim).nBytes);
+        all("mtp_hnorm", mtpLayer, graph->hcNormSize.nBytes);
+        mix("mtp_hc", mtpLayer, false);
+        // the draft block shares the output matrix
+        loader->loadRowMatmulSlices("mtp_matmul_logits", mtpLayer, 0u, &graph->wclsSlice, logitsWeight);
+        if (offset != h->fileSize)
+            throw std::runtime_error("Unexpected layout of the Qwen4 MTP block");
+    }
     printf("💿 Qwen4 weights loaded (%zu of %zu bytes used)\n", (size_t)offset, (size_t)h->fileSize);
     loader->finish();
 }

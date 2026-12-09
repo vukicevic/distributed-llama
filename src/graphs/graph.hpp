@@ -36,6 +36,7 @@ struct LlmHeader {
     NnUint vocabSize;
     NnFloatType weightType;
     NnFloatType syncType;
+    NnUint specDraft; // draft tokens per forward the caller wants (0 = none); a graph may add a draft program for it
 };
 
 class LlmGraph {

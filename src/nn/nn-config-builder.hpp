@@ -58,8 +58,11 @@ public:
     std::list<NnBufferConfig> buffers;
     std::list<NnSegmentConfig> segments;
 
+    NnUint nMainSegments;
+
     NnNodeConfigBuilder(NnUint nodeIndex) {
         this->nodeIndex = nodeIndex;
+        this->nMainSegments = 0u;
     }
 
     NnUint addBuffer(const char *name, NnSize3D size, bool initZero = false) {
@@ -70,6 +73,11 @@ public:
 
     void addSegment(NnSegmentConfig segment) {
         segments.push_back(segment);
+    }
+
+    // The segments added so far are program 0; segment 0 and the ones added from now on are program 1.
+    void endMainProgram() {
+        nMainSegments = segments.size();
     }
 
     NnNodeConfig build() {
@@ -87,6 +95,7 @@ public:
         assert(config.nSegments > 0);
         config.segments = new NnSegmentConfig[config.nSegments];
         std::copy(segments.begin(), segments.end(), config.segments);
+        config.nMainSegments = nMainSegments;
         return config;
     }
 };

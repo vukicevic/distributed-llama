@@ -1,3 +1,4 @@
+#include <climits>
 #include <cassert>
 #include <cstring>
 #include <immintrin.h>
@@ -64,6 +65,8 @@ NnExecutor::NnExecutor(NnNetConfig *netConfig, NnNodeConfig *nodeConfig, std::ve
     this->nodeConfig = nodeConfig;
 
     bool useSynchronizer = netConfig->nNodes > 1;
+    startEndStep = 0u;
+    mainEndStep = 0u;
     for (NnUint segmentIndex = 0; segmentIndex < nodeConfig->nSegments; segmentIndex++) {
         NnDevice *device = nullptr;
         for (NnExecutorDevice &d : *devices) {
@@ -88,6 +91,10 @@ NnExecutor::NnExecutor(NnNetConfig *netConfig, NnNodeConfig *nodeConfig, std::ve
         }
         if (useSynchronizer && segmentConfig->nSyncs > 0)
             steps.push_back(NnExecutorStep{ STEP_SYNC_NODES, nullptr, segmentIndex, nullptr });
+        if (segmentIndex == 0u)
+            startEndStep = (NnUint)steps.size();
+        if (segmentIndex + 1u == nodeConfig->nMainSegments)
+            mainEndStep = (NnUint)steps.size();
     }
 
     steps.shrink_to_fit();
@@ -95,6 +102,8 @@ NnExecutor::NnExecutor(NnNetConfig *netConfig, NnNodeConfig *nodeConfig, std::ve
     context.nThreads = netExecution->nThreads;
     context.synchronizer = synchronizer;
     context.nSteps = (NnUint)steps.size();
+    if (nodeConfig->nMainSegments == 0u)
+        mainEndStep = context.nSteps;
     context.steps = steps.data();
     if (benchmark)
         context.timer = new Timer();
@@ -132,19 +141,22 @@ NnExecutor::~NnExecutor() {
 }
 
 void NnExecutor::loadWeight(const char *name, NnUint opIndex, NnSize offset, NnSize nBytes, NnByte *weight) {
+    // every op with this name and index gets the weight: a graph may run the same layer in two programs
+    bool found = false;
     for (NnUint segmentIndex = 0; segmentIndex < nodeConfig->nSegments; segmentIndex++) {
         NnSegmentConfig *segmentConfig = &nodeConfig->segments[segmentIndex];
         for (NnUint i = 0; i < segmentConfig->nOps; i++) {
             NnOpConfig *opConfig = &segmentConfig->ops[i];
-            if (opConfig->index == opIndex && std::strcmp(opConfig->name, name) == 0) {
+            if (opConfig->index == opIndex && opConfig->weightSize.nBytes > 0 && std::strcmp(opConfig->name, name) == 0) {
                 NnDeviceSegment *segment = segments[segmentIndex].get();
                 assert(segment != nullptr);
                 segment->loadWeight(i, offset, nBytes, weight);
-                return;
+                found = true;
             }
         }
     }
-    throw std::invalid_argument("Cannot locate op by name: " + std::string(name));
+    if (!found)
+        throw std::invalid_argument("Cannot locate op by name: " + std::string(name));
 }
 
 inline void executeStep(NnExecutorStep *step, NnUint nThreads, NnExecutorThread *thread, NnExecutorContext *context) {
@@ -172,7 +184,7 @@ static void runSteps(NnExecutorThread *thread) {
 
     while (context->isAlive.load()) {
         const unsigned int currentStepIndex = context->currentStepIndex.load();
-        if (currentStepIndex == context->nSteps)
+        if (currentStepIndex == context->stepEnd)
             break;
 
         NnExecutorStep *step = &context->steps[currentStepIndex];
@@ -196,7 +208,10 @@ static void runSteps(NnExecutorThread *thread) {
             }
 
             context->doneThreadCount.store(0);
-            context->currentStepIndex.fetch_add(1);
+            NnUint nextStepIndex = currentStepIndex + 1u;
+            if (nextStepIndex == context->jumpFrom)
+                nextStepIndex = context->jumpTo;
+            context->currentStepIndex.store(nextStepIndex);
         } else {
             while (
                 context->currentStepIndex.load(std::memory_order_acquire) == currentStepIndex &&
@@ -229,8 +244,19 @@ static void workerLoop(NnExecutorThread *thread) {
     }
 }
 
-void NnExecutor::forward() {
+void NnExecutor::forward(NnUint program) {
     assert(netExecution->batchSize > 0);
+    if (program == 0u) {
+        context.stepEnd = mainEndStep;
+        context.jumpFrom = UINT_MAX;
+        context.jumpTo = 0u;
+    } else {
+        if (program != 1u || mainEndStep == context.nSteps)
+            throw NnExecutorException("This graph has no draft program");
+        context.stepEnd = context.nSteps;
+        context.jumpFrom = startEndStep;
+        context.jumpTo = mainEndStep;
+    }
 
     NnUint nThreads = netExecution->nThreads;
     context.isAlive.exchange(true);
