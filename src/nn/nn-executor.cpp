@@ -191,7 +191,8 @@ NnExecutor::NnExecutor(NnNetConfig *netConfig, NnNodeConfig *nodeConfig, std::ve
     if (nodeConfig->nMainSegments == 0u)
         mainEndStep = context.nSteps;
     context.steps = steps.data();
-    if (benchmark)
+    const bool noStepTimer = std::getenv("DLLAMA_NO_STEP_TIMER") != nullptr && std::getenv("DLLAMA_NO_STEP_TIMER")[0] == '1';
+    if (benchmark && !noStepTimer)
         context.timer = new Timer();
     else
         context.timer = nullptr;

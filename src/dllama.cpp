@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 #include <algorithm>
+#include <chrono>
 
 static void inference(AppInferenceContext *context) {
     if (context->args->prompt == nullptr)
@@ -78,6 +79,10 @@ static void inference(AppInferenceContext *context) {
     context->tokenizer->resetDecoder();
 
     const NnUint maxPos = std::min(context->header->seqLen, context->args->steps);
+    const bool quietPred = std::getenv("DLLAMA_QUIET") != nullptr && std::getenv("DLLAMA_QUIET")[0] == '1';
+    const char *textOutPath = std::getenv("DLLAMA_TEXT_OUT");
+    FILE *textOut = textOutPath != nullptr && textOutPath[0] != 0 ? fopen(textOutPath, "wb") : nullptr;
+    const auto predWallStart = std::chrono::steady_clock::now();
     if (logitsArgmaxEnabled() && context->args->temperature != 0.0f)
         throw std::runtime_error("DLLAMA_ARGMAX_LOGITS=1 requires --temperature 0");
     if (logitsArgmaxEnabled() && context->args->specDraft == 0u)
@@ -265,9 +270,12 @@ static void inference(AppInferenceContext *context) {
             draftStepTime += draftExecTime + draftSyncTime;
             predTime += draftExecTime;
             syncTime += draftSyncTime;
-            printf("🔶 Pred%5u ms Sync%5u ms | Sent%6zu kB Recv%6zu kB | %s\n",
-                predTime / 1000, syncTime / 1000, sentBytes / 1024, recvBytes / 1024, text.c_str());
-            fflush(stdout);
+            if (textOut != nullptr) { fwrite(text.data(), 1, text.size(), textOut); fputc('\n', textOut); }
+            if (!quietPred) {
+                printf("🔶 Pred%5u ms Sync%5u ms | Sent%6zu kB Recv%6zu kB | %s\n",
+                    predTime / 1000, syncTime / 1000, sentBytes / 1024, recvBytes / 1024, text.c_str());
+                fflush(stdout);
+            }
             predTotalTime += predTime + syncTime;
         }
         if (pos > maxPos) pos = maxPos;
@@ -298,13 +306,16 @@ static void inference(AppInferenceContext *context) {
 
         NnUint predTime = context->executor->getTotalTime(STEP_EXECUTE_OP);
         NnUint syncTime = context->executor->getTotalTime(STEP_SYNC_NODES);
-        printf("🔶 Pred%5u ms Sync%5u ms | Sent%6zu kB Recv%6zu kB | %s\n",
-            predTime / 1000,
-            syncTime / 1000,
-            sentBytes / 1024,
-            recvBytes / 1024,
-            piece == nullptr ? "~" : piece);
-        fflush(stdout);
+        if (textOut != nullptr) { const char *pp = piece == nullptr ? "~" : piece; fwrite(pp, 1, std::strlen(pp), textOut); fputc('\n', textOut); }
+        if (!quietPred) {
+            printf("🔶 Pred%5u ms Sync%5u ms | Sent%6zu kB Recv%6zu kB | %s\n",
+                predTime / 1000,
+                syncTime / 1000,
+                sentBytes / 1024,
+                recvBytes / 1024,
+                piece == nullptr ? "~" : piece);
+            fflush(stdout);
+        }
         predTotalTime += predTime + syncTime;
     }
 
@@ -321,11 +332,18 @@ static void inference(AppInferenceContext *context) {
     printf("   tokens/s: %3.2f (%3.2f ms/tok)\n",
         (nEvalTokens * 1000) / evalTotalTimeMs,
         evalTotalTimeMs / ((float) nEvalTokens));
+    const double predWallMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - predWallStart).count();
+    if (textOut != nullptr) fclose(textOut);
     printf("Prediction\n");
     printf("    nTokens: %d\n", nPredTokens);
-    printf("   tokens/s: %3.2f (%3.2f ms/tok)\n",
-        (nPredTokens * 1000) / predTotalTimeMs,
-        predTotalTimeMs / ((float) nPredTokens));
+    if (predTotalTimeMs > 0.0f) {
+        printf("   tokens/s: %3.2f (%3.2f ms/tok)\n",
+            (nPredTokens * 1000) / predTotalTimeMs,
+            predTotalTimeMs / ((float) nPredTokens));
+    }
+    printf("  wall t/s: %3.2f (%3.2f ms/tok)\n",
+        (nPredTokens * 1000.0) / predWallMs,
+        predWallMs / ((double) nPredTokens));
 }
 
 static NnUint readStdin(const char *guide, char *buffer, NnUint size) {
