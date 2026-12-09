@@ -158,7 +158,7 @@ if __name__ == '__main__':
     resolver = TokensResolver(dirPath, tokenizerConfig)
     resolver.resolve()
 
-    addBos = tokenizerConfig.get('add_bos_token', True)
+    addBos = tokenizerConfig.get('add_bos_token', tokenizerConfig.get('bos_token') != '<|im_start|>')
     if addBos and resolver.bosId is None:
         raise Exception('Tokenizer requests BOS insertion but has no BOS token')
     if not resolver.eosIds:

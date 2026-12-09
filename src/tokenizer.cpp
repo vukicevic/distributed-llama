@@ -160,11 +160,24 @@ Tokenizer::Tokenizer(const char* tokenizerPath)
         regularVocab[h].push_back(i);
     }
 
-    specialVocab = new TokenIndex[specialVocabSize];
-    for (int i = 0; i < specialVocabSize; i++) {
-        specialVocab[i].str = vocab[i + regularVocabSize];
-        specialVocab[i].id = i + regularVocabSize;
+    std::vector<TokenIndex> specialList;
+    for (int i = 0; i < regularVocabSize; i++) {
+        const unsigned int len = vocabLength[i];
+        const bool isControlSpecial = (i == bosId) || isEos(i) ||
+            (len >= 5u && vocab[i][0] == '<' && vocab[i][1] == '|' && vocab[i][len - 2] == '|' && vocab[i][len - 1] == '>');
+        if (isControlSpecial) {
+            TokenIndex ti; ti.str = vocab[i]; ti.id = i;
+            specialList.push_back(ti);
+        }
     }
+    for (int i = 0; i < specialVocabSize; i++) {
+        TokenIndex ti; ti.str = vocab[i + regularVocabSize]; ti.id = i + regularVocabSize;
+        specialList.push_back(ti);
+    }
+    specialVocabSize = (int)specialList.size();
+    specialVocab = new TokenIndex[specialVocabSize];
+    for (int i = 0; i < specialVocabSize; i++)
+        specialVocab[i] = specialList[i];
 
     strBufferSize = maxTokenLength * 2;
     if (strBufferSize < (4 * 2)) { // ensure place for 2 utf-8 multi-byte sequence
