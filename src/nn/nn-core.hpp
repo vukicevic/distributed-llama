@@ -238,6 +238,8 @@ typedef struct {
     NnUint invRmsBufferIndex;
     NnUint nColumns;
     NnBatchMode batchMode;
+    NnUint fusedInvRms; // 1: compute 1/rms in this op (no separate INV_RMS step)
+    float fusedEpsilon;
 } NnRmsNormOpConfig;
 
 typedef struct {
@@ -280,11 +282,11 @@ typedef struct {
 } NnMergeAddOpCodeConfig;
 
 typedef struct {
-    // empty
+    NnUint fusedScaleBufferIndexPlus1; // >0: multiply each z input by scale[z * nBatches + y] (fused SCALE)
 } NnMergeSumOpCodeConfig;
 
 typedef struct {
-    // empty
+    NnUint fusedMulBufferIndexPlus1; // >0: multiply the result by this buffer (fused MUL)
 } NnSiluOpCodeConfig;
 
 typedef struct {
@@ -315,6 +317,7 @@ typedef struct {
     NnUint k;
     NnUint normTopk;
     NnUint indexesBufferIndex;
+    NnUint inputIsLogits; // 1: input is raw router logits (SOFTMAX skipped); requires normTopk == 1
 } NnMoeGateOpCodeConfig;
 
 typedef struct {

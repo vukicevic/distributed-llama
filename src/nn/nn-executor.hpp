@@ -3,6 +3,9 @@
 
 #include "nn-core.hpp"
 #include <atomic>
+#include <thread>
+#include <mutex>
+#include <condition_variable>
 #include <vector>
 #include <stdexcept>
 #include "pthread.h"
@@ -67,23 +70,38 @@ typedef struct {
     NnOpConfig *opConfig;
 } NnExecutorStep;
 
+// Hot atomics live on separate cache lines (as in ggml's threadpool) so the barrier counter does not
+// invalidate the line every waiting thread polls.
 typedef struct {
     NnUint nThreads;
     NnUint nSteps;
     NnExecutorStep *steps;
     NnNodeSynchronizer *synchronizer;
-    std::atomic_uint currentStepIndex;
-    std::atomic_uint doneThreadCount;
-    std::atomic_bool isAlive;
     NnUint batchSize;
     Timer *timer;
     NnUint totalTime[N_STEP_TYPES];
+    unsigned long long *stepTime; // per-step wall time (us), only when timer != nullptr
+    char pad0[64];
+    std::atomic_uint currentStepIndex;
+    char pad1[64];
+    std::atomic_uint doneThreadCount;
+    char pad2[64];
+    std::atomic_bool isAlive;
+    char pad3[64];
+    // Persistent worker pool: workers wait for a new generation instead of being created per forward.
+    std::atomic_uint generation;
+    char pad4[64];
+    std::atomic_uint finishedWorkers;
+    char pad5[64];
+    bool shutdown;
+    std::mutex mutex;
+    std::condition_variable cond;
 } NnExecutorContext;
 
 typedef struct {
     NnUint threadIndex;
     NnExecutorContext *context;
-    PthreadHandler handler;
+    std::thread handler;
 } NnExecutorThread;
 
 class NnExecutorException : public std::runtime_error {
@@ -105,6 +123,8 @@ public:
     void loadWeight(const char *name, NnUint opIndex, NnSize offset, NnSize nBytes, NnByte *weight);
     void forward();
     NnUint getTotalTime(NnExecutorStepType type);
+    // Prints wall time per op name accumulated since the last call (us per forward), then resets.
+    void printStepTimes(NnUint nForwards);
 };
 
 #endif

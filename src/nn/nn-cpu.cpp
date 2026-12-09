@@ -118,6 +118,10 @@ NnDeviceSegment *NnCpuDevice::createSegment(NnUint segmentIndex) {
         opContext->name = opConfig->name;
         opContext->opConfig = opConfig->config;
         opContext->weightSize = opConfig->weightSize;
+        opContext->weightLoaded = 0u;
+        opContext->isMatmul = opConfig->code == OP_MATMUL;
+        opContext->weightRepacked = false;
+        opContext->weightF16 = false;
         opContext->nBatches = netConfig->nBatches;
         opContext->pipes = netExecution->pipes;
         opContext->pipeConfigs = netConfig->pipes;
@@ -224,6 +228,9 @@ void NnCpuDeviceSegment::loadWeight(NnUint opIndex, NnSize offset, NnSize nBytes
     context->weight = weight;
 #else
     std::memcpy(&context->weight[offset], weight, nBytes);
+    context->weightLoaded += nBytes;
+    if (context->weightLoaded == context->weightSize.nBytes)
+        repackWeightIfPossible(context);
 #endif
 }
 

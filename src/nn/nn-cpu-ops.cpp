@@ -1,3 +1,4 @@
+#include <atomic>
 #include <cmath>
 #include <cassert>
 #include <cstring>
@@ -600,27 +601,50 @@ static void matmul_Q80_Q40_F32(float *output, const NnBlockQ80 *x, const NnBlock
     for (; row < end; ++row)
         computeTile(row, 1);
 #elif defined(__AVX2__)
-    const __m128i nibbleMask = _mm_set1_epi8(0x0F);
-    const __m128i weightZeroPoint = _mm_set1_epi8(8);
-    for (NnUint i = start; i < end; i++) {
-        float sum = 0.0f;
+    // Ported from llama.cpp ggml_vec_dot_q4_0_q8_0 (AVX2): keep per-block products in float lanes and
+    // reduce once per row; 4 rows share each activation block load and scale lookup.
+    const __m256i lowMask = _mm256_set1_epi8(0x0F);
+    const __m256i off = _mm256_set1_epi8(8);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    const auto dotBlock = [&](const NnBlockQ40 *wb, const __m256i qy) -> __m256 {
+        const __m128i tmp = _mm_loadu_si128((const __m128i *)wb->qs);
+        __m256i qx = _mm256_and_si256(lowMask, _mm256_set_m128i(_mm_srli_epi16(tmp, 4), tmp));
+        qx = _mm256_sub_epi8(qx, off);
+        const __m256i ax = _mm256_sign_epi8(qx, qx);
+        const __m256i sy = _mm256_sign_epi8(qy, qx);
+        return _mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_maddubs_epi16(ax, sy), ones16));
+    };
+    const auto hsum = [](const __m256 v) -> float {
+        __m128 r = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+        r = _mm_add_ps(r, _mm_movehl_ps(r, r));
+        r = _mm_add_ss(r, _mm_movehdup_ps(r));
+        return _mm_cvtss_f32(r);
+    };
+    NnUint i = start;
+    for (; i + 4 <= end; i += 4) {
+        const NnBlockQ40 *w0 = &w[static_cast<NnSize>(i) * nBlocks];
+        const NnBlockQ40 *w1 = w0 + nBlocks;
+        const NnBlockQ40 *w2 = w1 + nBlocks;
+        const NnBlockQ40 *w3 = w2 + nBlocks;
+        __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps(), acc2 = _mm256_setzero_ps(), acc3 = _mm256_setzero_ps();
         for (NnUint j = 0; j < nBlocks; j++) {
-            const NnBlockQ40 *wb = &w[static_cast<NnSize>(i) * nBlocks + j];
-            const NnBlockQ80 *xb = &x[j];
-            const float s = CONVERT_F16_TO_F32(wb->d) * CONVERT_F16_TO_F32(xb->d);
-
-            const __m128i packed = _mm_loadu_si128((const __m128i *)wb->qs);
-            const __m128i lo = _mm_sub_epi8(_mm_and_si128(packed, nibbleMask), weightZeroPoint);
-            const __m128i hi = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(packed, 4), nibbleMask), weightZeroPoint);
-            const __m256i xLo = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)xb->qs));
-            const __m256i xHi = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(xb->qs + Q80_BLOCK_SIZE / 2)));
-
-            const __m256i pairsLo = _mm256_madd_epi16(_mm256_cvtepi8_epi16(lo), xLo);
-            const __m256i pairsHi = _mm256_madd_epi16(_mm256_cvtepi8_epi16(hi), xHi);
-            const int32_t blockSum = horizontalSumI32_avx2(_mm256_add_epi32(pairsLo, pairsHi));
-            sum += blockSum * s;
+            const __m256i qy = _mm256_loadu_si256((const __m256i *)x[j].qs);
+            const float xd = CONVERT_F16_TO_F32(x[j].d);
+            acc0 = _mm256_fmadd_ps(_mm256_set1_ps(CONVERT_F16_TO_F32(w0[j].d) * xd), dotBlock(&w0[j], qy), acc0);
+            acc1 = _mm256_fmadd_ps(_mm256_set1_ps(CONVERT_F16_TO_F32(w1[j].d) * xd), dotBlock(&w1[j], qy), acc1);
+            acc2 = _mm256_fmadd_ps(_mm256_set1_ps(CONVERT_F16_TO_F32(w2[j].d) * xd), dotBlock(&w2[j], qy), acc2);
+            acc3 = _mm256_fmadd_ps(_mm256_set1_ps(CONVERT_F16_TO_F32(w3[j].d) * xd), dotBlock(&w3[j], qy), acc3);
         }
-        output[i] = sum;
+        output[i] = hsum(acc0); output[i + 1] = hsum(acc1); output[i + 2] = hsum(acc2); output[i + 3] = hsum(acc3);
+    }
+    for (; i < end; i++) {
+        const NnBlockQ40 *wr = &w[static_cast<NnSize>(i) * nBlocks];
+        __m256 acc = _mm256_setzero_ps();
+        for (NnUint j = 0; j < nBlocks; j++) {
+            const __m256i qy = _mm256_loadu_si256((const __m256i *)x[j].qs);
+            acc = _mm256_fmadd_ps(_mm256_set1_ps(CONVERT_F16_TO_F32(wr[j].d) * CONVERT_F16_TO_F32(x[j].d)), dotBlock(&wr[j], qy), acc);
+        }
+        output[i] = hsum(acc);
     }
 #else
     for (NnUint i = start; i < end; i++) {
@@ -1118,10 +1142,21 @@ static void ropeFalcon_F32(float* x, const float *cache, bool isQ, const NnUint 
     }
 }
 
-static void mergeSum_F32(float **output, float **input, const NnSize size, const NnSize batchSize, const NnSize nBatches, const NnSize nZ, const NnUint nThreads, const NnUint threadIndex) {
+static void mergeSum_F32(float **output, float **input, const NnSize size, const NnSize batchSize, const NnSize nBatches, const NnSize nZ, const NnUint nThreads, const NnUint threadIndex, const float *scale = nullptr) {
     SPLIT_THREADS(start, end, size, nThreads, threadIndex);
 
     for (NnUint y = 0u; y < batchSize; y++) {
+        if (scale != nullptr) {
+            for (NnUint x = start; x < end; x++)
+                output[y][x] = 0.0f;
+            for (NnUint z = 0u; z < nZ; z++) {
+                const float sz = scale[z * nBatches + y];
+                const float *in = input[y + z * nBatches];
+                for (NnUint x = start; x < end; x++)
+                    output[y][x] += sz * in[x];
+            }
+            continue;
+        }
         for (NnUint x = start; x < end; x++) {
             float s = 0.0f;
             for (NnUint z = 0u; z < nZ; z++)
@@ -1208,7 +1243,10 @@ static void mergeSumForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnUint 
         context->nBatches,
         context->inputSize.z,
         nThreads,
-        threadIndex);
+        threadIndex,
+        ((const NnMergeSumOpCodeConfig *)context->opConfig)->fusedScaleBufferIndexPlus1 > 0u
+            ? (const float *)context->buffers[((const NnMergeSumOpCodeConfig *)context->opConfig)->fusedScaleBufferIndexPlus1 - 1u]
+            : nullptr);
 }
 
 static void initEmbeddingForward(NnCpuOpContext *context) {
@@ -1315,6 +1353,24 @@ static void rmsNormForward_F32_F32_F32(NnUint nThreads, NnUint threadIndex, NnUi
     const NnBatchRange batchRange = getBatchRange(batchSize, config->batchMode);
 
     const NnUint colSize = context->weightSize.x;
+    if (config->fusedInvRms) {
+        for (NnUint batchIndex = batchRange.begin; batchIndex < batchRange.end; batchIndex++) {
+            float *input = (float *)context->input[batchIndex];
+            float *output = (float *)context->output[batchIndex];
+            if (input == output) {
+                // In place: a thread owns whole columns, so nobody reads a column another thread already normalized.
+                SPLIT_THREADS(colStart, colEnd, config->nColumns, nThreads, threadIndex);
+                for (NnUint c = colStart; c < colEnd; c++)
+                    rmsNorm_F32(&output[c * colSize], &input[c * colSize],
+                        invRms_F32(&input[c * colSize], colSize, config->fusedEpsilon), weight, colSize, 1u, 0u);
+            } else {
+                for (NnUint c = 0; c < config->nColumns; c++)
+                    rmsNorm_F32(&output[c * colSize], &input[c * colSize],
+                        invRms_F32(&input[c * colSize], colSize, config->fusedEpsilon), weight, colSize, nThreads, threadIndex);
+            }
+        }
+        return;
+    }
     for (NnUint batchIndex = batchRange.begin; batchIndex < batchRange.end; batchIndex++) {
         float *input = (float *)context->input[batchIndex];
         float *output = (float *)context->output[batchIndex];
@@ -1338,6 +1394,8 @@ static void rmsNormForward_Q80_F32_F32(NnUint nThreads, NnUint threadIndex, NnUi
 
     const NnRmsNormOpConfig *config = (NnRmsNormOpConfig *)context->opConfig;
     ASSERT_EQ(config->nColumns, 1); // TODO: add support multiple columns
+    if (config->fusedInvRms)
+        throw std::runtime_error("Fused invRms is not supported for Q80 rmsNorm input");
 
     const float *weight = (float *)context->weight;
     const float *invRms = (float *)context->buffers[config->invRmsBufferIndex];
@@ -1420,8 +1478,41 @@ static bool matmulForward_llamafile(NnUint nThreads, NnUint threadIndex, NnUint 
     );
 }
 
+#if defined(__AVX2__) && defined(__F16C__)
+static void matmul_F32_F16w_F32(float *output, const float *x, const std::uint16_t *w, const NnUint n, const NnUint d, const NnUint nThreads, const NnUint threadIndex) {
+    SPLIT_THREADS(start, end, d, nThreads, threadIndex);
+    for (NnUint r = start; r < end; r++) {
+        const std::uint16_t *row = &w[(NnSize)r * n];
+        __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+        NnUint j = 0;
+        for (; j + 16 <= n; j += 16) {
+            a0 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&row[j])), _mm256_loadu_ps(&x[j]), a0);
+            a1 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&row[j + 8])), _mm256_loadu_ps(&x[j + 8]), a1);
+        }
+        for (; j < n; j += 8)
+            a0 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&row[j])), _mm256_loadu_ps(&x[j]), a0);
+        const __m256 a = _mm256_add_ps(a0, a1);
+        __m128 t = _mm_add_ps(_mm256_castps256_ps128(a), _mm256_extractf128_ps(a, 1));
+        t = _mm_add_ps(t, _mm_movehl_ps(t, t));
+        t = _mm_add_ss(t, _mm_movehdup_ps(t));
+        output[r] = _mm_cvtss_f32(t);
+    }
+}
+#endif
+
 static void matmulForward_F32_F32_F32(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
-    if (matmulForward_llamafile(nThreads, threadIndex, batchSize, context))
+#if defined(__AVX2__) && defined(__F16C__)
+    if (context->weightF16) {
+        const NnMatmulOpConfig *config = (NnMatmulOpConfig *)context->opConfig;
+        const NnBatchRange batchRange = getBatchRange(batchSize, config->batchMode);
+        for (NnUint y = batchRange.begin; y < batchRange.end; y++)
+            matmul_F32_F16w_F32((float *)context->output[y], (const float *)context->input[y],
+                (const std::uint16_t *)context->weight, context->weightSize.y, context->weightSize.x, nThreads, threadIndex);
+        return;
+    }
+#endif
+    // Small batches (speculative verification) use the same per-row kernel as single tokens, so results match exactly.
+    if (batchSize > 16u && matmulForward_llamafile(nThreads, threadIndex, batchSize, context))
         return;
 
     const NnMatmulOpConfig *config = (NnMatmulOpConfig *)context->opConfig;
@@ -1449,14 +1540,256 @@ static void matmulForward_F32_F32_F32(NnUint nThreads, NnUint threadIndex, NnUin
     }
 }
 
+// ---- Q40 8-row interleaved layout + GEMV, ported from llama.cpp (MIT): ggml-cpu/repack.cpp make_block_q4_0x8
+// and arch/x86/repack.cpp gemv_q4_b32_8x8_q8_0_lut_avx. Disable with DLLAMA_NO_REPACK=1.
+typedef struct {
+    std::uint16_t d[8];
+    std::uint8_t qs[128];
+} NnBlockQ40x8;
+static_assert(sizeof(NnBlockQ40x8) == 8 * sizeof(NnBlockQ40), "repack must keep the weight size");
+
+static bool envSet(const char *name) {
+    const char *v = std::getenv(name);
+    return v != nullptr && v[0] == '1';
+}
+
+void repackWeightIfPossible(NnCpuOpContext *context) {
+#if defined(__AVX2__) && defined(__F16C__)
+    if (context->isMatmul && context->weightSize.floatType == F_32 && context->inputSize.floatType == F_32 &&
+        std::strstr(context->name, "moe_gate") != nullptr && context->weightSize.y % 8u == 0u && envSet("DLLAMA_ROUTER_F16")) {
+        // Opt-in (DLLAMA_ROUTER_F16=1): MoE router F32 -> F16 in place. Measured slower on Haswell-EP (router is not bandwidth bound).
+        const NnSize count = context->weightSize.nBytes / sizeof(float);
+        const float *f = (const float *)context->weight;
+        std::uint16_t *h = (std::uint16_t *)context->weight;
+        for (NnSize i = 0; i < count; i++) {
+            const std::uint16_t v = _cvtss_sh(f[i], _MM_FROUND_TO_NEAREST_INT);
+            std::memcpy(&h[i], &v, sizeof(v));
+        }
+        context->weightF16 = true;
+        return;
+    }
+    if (!context->isMatmul || context->weightSize.floatType != F_Q40 || context->inputSize.floatType != F_Q80)
+        return;
+    if (envSet("DLLAMA_NO_REPACK"))
+        return;
+    const NnUint d = context->weightSize.x;
+    const NnUint nBlocks = context->weightSize.y / Q40_BLOCK_SIZE;
+    const NnSize rowBytes = (NnSize)nBlocks * sizeof(NnBlockQ40);
+    if (d % 8u != 0u || context->weightSize.y % Q40_BLOCK_SIZE != 0u || context->weightSize.nBytesXY != (NnSize)d * rowBytes)
+        return;
+    std::vector<NnBlockQ40> tmp((NnSize)8u * nBlocks);
+    for (NnUint z = 0u; z < context->weightSize.z; z++) {
+        NnByte *matrix = &context->weight[(NnSize)z * context->weightSize.nBytesXY];
+        for (NnUint g = 0u; g < d / 8u; g++) {
+            NnByte *group = &matrix[(NnSize)g * 8u * rowBytes];
+            std::memcpy(tmp.data(), group, 8u * rowBytes);
+            NnBlockQ40x8 *out = (NnBlockQ40x8 *)group;
+            for (NnUint j = 0u; j < nBlocks; j++) {
+                NnBlockQ40x8 b;
+                for (NnUint r = 0u; r < 8u; r++)
+                    b.d[r] = tmp[(NnSize)r * nBlocks + j].d;
+                for (NnUint i = 0u; i < 16u; i++) {
+                    std::uint64_t e;
+                    std::memcpy(&e, &tmp[(NnSize)(i % 8u) * nBlocks + j].qs[(i / 8u) * 8u], 8u);
+                    e ^= 0x8888888888888888ULL;
+                    std::memcpy(&b.qs[i * 8u], &e, 8u);
+                }
+                std::memcpy(&out[j], &b, sizeof(b));
+            }
+        }
+    }
+    context->weightRepacked = true;
+#else
+    (void)context;
+#endif
+}
+
+#if defined(__AVX2__) && defined(__F16C__)
+static inline __m256i mulSumI8PairsAcc_avx2(const __m256i acc, const __m256i x, const __m256i y) {
+    const __m256i dot = _mm256_maddubs_epi16(_mm256_sign_epi8(x, x), _mm256_sign_epi8(y, x));
+    return _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_set1_epi16(1), dot));
+}
+
+// Computes 8-row groups [start, end) of one matrix.
+static void matmulRepacked_Q80_Q40x8_F32(float *output, const NnBlockQ80 *x, const NnBlockQ40x8 *w, const NnUint n, const NnUint start, const NnUint end) {
+    const NnUint nb = n / Q80_BLOCK_SIZE;
+    const __m256i m4b = _mm256_set1_epi8(0x0F);
+    __m256i lut = _mm256_castsi128_si256(_mm_set_epi8(-1, -2, -3, -4, -5, -6, -7, -8, 7, 6, 5, 4, 3, 2, 1, 0));
+    lut = _mm256_permute2f128_si256(lut, lut, 0);
+    const __m256i finalPermute = _mm256_set_epi32(7, 5, 3, 1, 6, 4, 2, 0);
+    const __m128i changeMask = _mm_set_epi8(15, 14, 7, 6, 13, 12, 5, 4, 11, 10, 3, 2, 9, 8, 1, 0);
+    for (NnUint g = start; g < end; g++) {
+        const NnBlockQ40x8 *b = &w[(NnSize)g * nb];
+        __m256 acc = _mm256_setzero_ps();
+        for (NnUint j = 0u; j < nb; j++) {
+            const __m256i raw0123_0 = _mm256_loadu_si256((const __m256i *)b[j].qs);
+            const __m256i raw4567_0 = _mm256_loadu_si256((const __m256i *)b[j].qs + 1);
+            const __m256i raw0123_1 = _mm256_loadu_si256((const __m256i *)b[j].qs + 2);
+            const __m256i raw4567_1 = _mm256_loadu_si256((const __m256i *)b[j].qs + 3);
+            const __m256i r0123_0 = _mm256_shuffle_epi8(lut, _mm256_and_si256(raw0123_0, m4b));
+            const __m256i r4567_0 = _mm256_shuffle_epi8(lut, _mm256_and_si256(raw4567_0, m4b));
+            const __m256i r0123_1 = _mm256_shuffle_epi8(lut, _mm256_and_si256(raw0123_1, m4b));
+            const __m256i r4567_1 = _mm256_shuffle_epi8(lut, _mm256_and_si256(raw4567_1, m4b));
+            const __m256i r0123_2 = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(raw0123_0, 4), m4b));
+            const __m256i r4567_2 = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(raw4567_0, 4), m4b));
+            const __m256i r0123_3 = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(raw0123_1, 4), m4b));
+            const __m256i r4567_3 = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(raw4567_1, 4), m4b));
+
+            const __m256 colScale = _mm256_cvtph_ps(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)b[j].d), changeMask));
+            const __m256 rowScale = _mm256_set1_ps(CONVERT_F16_TO_F32(x[j].d));
+
+            __m256i l0 = _mm256_castsi128_si256(_mm_loadu_si128((const __m128i *)x[j].qs));
+            __m256i l1 = _mm256_castsi128_si256(_mm_loadu_si128((const __m128i *)(x[j].qs + 16)));
+            l0 = _mm256_permute2f128_si256(l0, l0, 0);
+            l1 = _mm256_permute2f128_si256(l1, l1, 0);
+
+            __m256i iacc = _mm256_setzero_si256();
+            iacc = mulSumI8PairsAcc_avx2(iacc, _mm256_blend_epi32(r0123_0, _mm256_shuffle_epi32(r4567_0, 177), 170), _mm256_shuffle_epi32(l0, 0));
+            iacc = mulSumI8PairsAcc_avx2(iacc, _mm256_blend_epi32(_mm256_shuffle_epi32(r0123_0, 177), r4567_0, 170), _mm256_shuffle_epi32(l0, 85));
+            iacc = mulSumI8PairsAcc_avx2(iacc, _mm256_blend_epi32(r0123_1, _mm256_shuffle_epi32(r4567_1, 177), 170), _mm256_shuffle_epi32(l0, 170));
+            iacc = mulSumI8PairsAcc_avx2(iacc, _mm256_blend_epi32(_mm256_shuffle_epi32(r0123_1, 177), r4567_1, 170), _mm256_shuffle_epi32(l0, 255));
+            iacc = mulSumI8PairsAcc_avx2(iacc, _mm256_blend_epi32(r0123_2, _mm256_shuffle_epi32(r4567_2, 177), 170), _mm256_shuffle_epi32(l1, 0));
+            iacc = mulSumI8PairsAcc_avx2(iacc, _mm256_blend_epi32(_mm256_shuffle_epi32(r0123_2, 177), r4567_2, 170), _mm256_shuffle_epi32(l1, 85));
+            iacc = mulSumI8PairsAcc_avx2(iacc, _mm256_blend_epi32(r0123_3, _mm256_shuffle_epi32(r4567_3, 177), 170), _mm256_shuffle_epi32(l1, 170));
+            iacc = mulSumI8PairsAcc_avx2(iacc, _mm256_blend_epi32(_mm256_shuffle_epi32(r0123_3, 177), r4567_3, 170), _mm256_shuffle_epi32(l1, 255));
+
+            acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(iacc), _mm256_mul_ps(colScale, rowScale), acc);
+        }
+        _mm256_storeu_ps(output + (NnSize)g * 8u, _mm256_permutevar8x32_ps(acc, finalPermute));
+    }
+}
+#endif
+
+// One 8-row group applied to up to 16 activation rows: each weight block is unpacked once and reused for all rows.
+static void matmulRepackedMulti_Q80_Q40x8_F32(const NnBlockQ40x8 *b, const NnUint nb,
+    const NnBlockQ80 *const *xs, float *const *outs, const NnUint M) {
+    const __m256i m4b = _mm256_set1_epi8(0x0F);
+    __m256i lut = _mm256_castsi128_si256(_mm_set_epi8(-1, -2, -3, -4, -5, -6, -7, -8, 7, 6, 5, 4, 3, 2, 1, 0));
+    lut = _mm256_permute2f128_si256(lut, lut, 0);
+    const __m256i finalPermute = _mm256_set_epi32(7, 5, 3, 1, 6, 4, 2, 0);
+    const __m128i changeMask = _mm_set_epi8(15, 14, 7, 6, 13, 12, 5, 4, 11, 10, 3, 2, 9, 8, 1, 0);
+    __m256 acc[16];
+    for (NnUint m = 0; m < M; m++) acc[m] = _mm256_setzero_ps();
+    for (NnUint j = 0u; j < nb; j++) {
+        const __m256i raw0123_0 = _mm256_loadu_si256((const __m256i *)b[j].qs);
+        const __m256i raw4567_0 = _mm256_loadu_si256((const __m256i *)b[j].qs + 1);
+        const __m256i raw0123_1 = _mm256_loadu_si256((const __m256i *)b[j].qs + 2);
+        const __m256i raw4567_1 = _mm256_loadu_si256((const __m256i *)b[j].qs + 3);
+        const __m256i r0123_0 = _mm256_shuffle_epi8(lut, _mm256_and_si256(raw0123_0, m4b));
+        const __m256i r4567_0 = _mm256_shuffle_epi8(lut, _mm256_and_si256(raw4567_0, m4b));
+        const __m256i r0123_1 = _mm256_shuffle_epi8(lut, _mm256_and_si256(raw0123_1, m4b));
+        const __m256i r4567_1 = _mm256_shuffle_epi8(lut, _mm256_and_si256(raw4567_1, m4b));
+        const __m256i r0123_2 = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(raw0123_0, 4), m4b));
+        const __m256i r4567_2 = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(raw4567_0, 4), m4b));
+        const __m256i r0123_3 = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(raw0123_1, 4), m4b));
+        const __m256i r4567_3 = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(raw4567_1, 4), m4b));
+        const __m256i w0 = _mm256_blend_epi32(r0123_0, _mm256_shuffle_epi32(r4567_0, 177), 170);
+        const __m256i w1 = _mm256_blend_epi32(_mm256_shuffle_epi32(r0123_0, 177), r4567_0, 170);
+        const __m256i w2 = _mm256_blend_epi32(r0123_1, _mm256_shuffle_epi32(r4567_1, 177), 170);
+        const __m256i w3 = _mm256_blend_epi32(_mm256_shuffle_epi32(r0123_1, 177), r4567_1, 170);
+        const __m256i w4 = _mm256_blend_epi32(r0123_2, _mm256_shuffle_epi32(r4567_2, 177), 170);
+        const __m256i w5 = _mm256_blend_epi32(_mm256_shuffle_epi32(r0123_2, 177), r4567_2, 170);
+        const __m256i w6 = _mm256_blend_epi32(r0123_3, _mm256_shuffle_epi32(r4567_3, 177), 170);
+        const __m256i w7 = _mm256_blend_epi32(_mm256_shuffle_epi32(r0123_3, 177), r4567_3, 170);
+        const __m256 colScale = _mm256_cvtph_ps(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)b[j].d), changeMask));
+        for (NnUint m = 0; m < M; m++) {
+            const NnBlockQ80 *x = &xs[m][j];
+            __m256i l0 = _mm256_castsi128_si256(_mm_loadu_si128((const __m128i *)x->qs));
+            __m256i l1 = _mm256_castsi128_si256(_mm_loadu_si128((const __m128i *)(x->qs + 16)));
+            l0 = _mm256_permute2f128_si256(l0, l0, 0);
+            l1 = _mm256_permute2f128_si256(l1, l1, 0);
+            __m256i iacc = _mm256_setzero_si256();
+            iacc = mulSumI8PairsAcc_avx2(iacc, w0, _mm256_shuffle_epi32(l0, 0));
+            iacc = mulSumI8PairsAcc_avx2(iacc, w1, _mm256_shuffle_epi32(l0, 85));
+            iacc = mulSumI8PairsAcc_avx2(iacc, w2, _mm256_shuffle_epi32(l0, 170));
+            iacc = mulSumI8PairsAcc_avx2(iacc, w3, _mm256_shuffle_epi32(l0, 255));
+            iacc = mulSumI8PairsAcc_avx2(iacc, w4, _mm256_shuffle_epi32(l1, 0));
+            iacc = mulSumI8PairsAcc_avx2(iacc, w5, _mm256_shuffle_epi32(l1, 85));
+            iacc = mulSumI8PairsAcc_avx2(iacc, w6, _mm256_shuffle_epi32(l1, 170));
+            iacc = mulSumI8PairsAcc_avx2(iacc, w7, _mm256_shuffle_epi32(l1, 255));
+            acc[m] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(iacc),
+                _mm256_mul_ps(colScale, _mm256_set1_ps(CONVERT_F16_TO_F32(x->d))), acc[m]);
+        }
+    }
+    for (NnUint m = 0; m < M; m++)
+        _mm256_storeu_ps(outs[m], _mm256_permutevar8x32_ps(acc[m], finalPermute));
+}
+
 static void matmulForward_Q80_Q40_F32(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
-    if (matmulForward_llamafile(nThreads, threadIndex, batchSize, context))
+    if (!context->weightRepacked && matmulForward_llamafile(nThreads, threadIndex, batchSize, context))
         return;
 
     const NnMatmulOpConfig *config = (NnMatmulOpConfig *)context->opConfig;
     const NnUint nActiveExpertsOr1 = std::max(config->nActiveExperts, 1u);
     const float *activeExpertIndexes = (const float *)context->buffers[config->activeExpertIndexesBufferIndex];
     const NnBatchRange batchRange = getBatchRange(batchSize, config->batchMode);
+
+#if defined(__AVX2__) && defined(__F16C__)
+    if (context->weightRepacked) {
+        // Like llama.cpp mul_mat_id: split the 8-row groups of all active experts together across threads,
+        // so small per-node expert slices do not leave most threads idle at the next barrier.
+        const NnUint nGroups = context->weightSize.x / 8u;
+        if (batchRange.end - batchRange.begin > 1u && !std::getenv("DLLAMA_NO_BATCH_GEMM")) {
+            // Several rows (speculative verify or prompt): group (row, slot) pairs by expert so every weight
+            // group is unpacked once per batch instead of once per row.
+            struct Item { NnUint expert; const NnBlockQ80 *x; float *out; };
+            static thread_local std::vector<Item> items;
+            static thread_local std::vector<NnUint> segStart;
+            items.clear();
+            for (NnUint y = batchRange.begin; y < batchRange.end; y++)
+                for (NnUint e = 0; e < nActiveExpertsOr1; e++) {
+                    const NnUint ex = config->nActiveExperts == 0u ? 0u : (NnUint)activeExpertIndexes[y * config->nActiveExperts + e];
+                    items.push_back(Item{ex, (const NnBlockQ80 *)context->input[e * context->inputSize.y + y],
+                        (float *)context->output[e * context->outputSize.y + y]});
+                }
+            std::stable_sort(items.begin(), items.end(), [](const Item &a, const Item &b) { return a.expert < b.expert; });
+            segStart.clear();
+            for (NnUint i = 0; i < items.size(); i++)
+                if (i == 0 || items[i].expert != items[i - 1].expert) segStart.push_back(i);
+            segStart.push_back((NnUint)items.size());
+            const NnUint nSeg = (NnUint)segStart.size() - 1u;
+            SPLIT_THREADS(uStart, uEnd, nSeg * nGroups, nThreads, threadIndex);
+            const NnUint nb = context->weightSize.y / Q80_BLOCK_SIZE;
+            const NnBlockQ80 *xs[16];
+            float *outs[16];
+            for (NnUint u = uStart; u < uEnd; u++) {
+                const NnUint s = u / nGroups, g = u % nGroups;
+                const NnBlockQ40x8 *w = (const NnBlockQ40x8 *)&context->weight[(NnSize)items[segStart[s]].expert * context->weightSize.nBytesXY]
+                    + (NnSize)g * nb;
+                for (NnUint i = segStart[s]; i < segStart[s + 1]; ) {
+                    NnUint M = 0;
+                    for (; M < 16u && i < segStart[s + 1]; M++, i++) {
+                        xs[M] = items[i].x;
+                        outs[M] = items[i].out + (NnSize)g * 8u;
+                    }
+                    matmulRepackedMulti_Q80_Q40x8_F32(w, nb, xs, outs, M);
+                }
+            }
+            return;
+        }
+        const NnUint nUnits = nActiveExpertsOr1 * nGroups;
+        SPLIT_THREADS(unitStart, unitEnd, nUnits, nThreads, threadIndex);
+        for (NnUint y = batchRange.begin; y < batchRange.end; y++) {
+            NnUint u = unitStart;
+            while (u < unitEnd) {
+                const NnUint e = u / nGroups;
+                const NnUint gStart = u % nGroups;
+                const NnUint gEnd = std::min(nGroups, gStart + (unitEnd - u));
+                const NnUint activeExpertIndex = config->nActiveExperts == 0u
+                    ? 0u
+                    : (NnUint)activeExpertIndexes[y * config->nActiveExperts + e];
+                matmulRepacked_Q80_Q40x8_F32(
+                    (float *)context->output[e * context->outputSize.y + y],
+                    (NnBlockQ80 *)context->input[e * context->inputSize.y + y],
+                    (NnBlockQ40x8 *)&context->weight[(NnSize)activeExpertIndex * context->weightSize.nBytesXY],
+                    context->weightSize.y,
+                    gStart, gEnd);
+                u += gEnd - gStart;
+            }
+        }
+        return;
+    }
+#endif
 
     for (NnUint y = batchRange.begin; y < batchRange.end; y++) {
         for (NnUint e = 0; e < nActiveExpertsOr1; e++) {
@@ -1487,6 +1820,13 @@ static void siluForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnUint batc
         for (NnUint y = 0u; y < batchSize; y++) {
             float *output = (float *)context->output[z * context->outputSize.y + y];
             silu_F32(output, context->outputSize.x, nThreads, threadIndex);
+            const NnSiluOpCodeConfig *config = (const NnSiluOpCodeConfig *)context->opConfig;
+            if (config != nullptr && config->fusedMulBufferIndexPlus1 > 0u) {
+                // Same SPLIT_THREADS range as silu_F32, so each thread only touches its own elements.
+                const float *m = (const float *)context->buffers[config->fusedMulBufferIndexPlus1 - 1u];
+                mul_F32(output, output, &m[context->outputSize.x * (z * context->inputSize.y + y)],
+                    context->outputSize.x, nThreads, threadIndex);
+            }
         }
     }
 }
@@ -1592,6 +1932,8 @@ static void partialRopeForward_F32_F32(
     }
 }
 
+static void initMultiHeadAttSplit(const NnMultiHeadAttOpConfig *config);
+
 static void initMultiHeadAttForward(NnCpuOpContext *context) {
     const NnMultiHeadAttOpConfig *config = (NnMultiHeadAttOpConfig *)context->opConfig;
 
@@ -1605,10 +1947,119 @@ static void initMultiHeadAttForward(NnCpuOpContext *context) {
     ASSERT_EQ(posSize->y, context->nBatches);
     assert(config->attentionMask == ATTENTION_MASK_CAUSAL ||
         config->attentionMask == ATTENTION_MASK_BIDIRECTIONAL);
+    initMultiHeadAttSplit(config);
+}
+
+// Split-K attention for one token: each thread scores a range of positions for all local heads and keeps
+// (max, sum, weighted V) partials; the last thread to finish combines them (flash-decoding style).
+// Rows of a small batch (speculative verification) also use split attention, each row with its own
+// partials and arrival counter, so results match single-token decoding exactly.
+#define ATT_SPLIT_MAX_ROWS 16u
+#define ATT_SPLIT_MAX_THREADS 128u
+static std::vector<float> gAttPartials;
+static std::atomic_uint gAttArrived[ATT_SPLIT_MAX_ROWS];
+
+static void initMultiHeadAttSplit(const NnMultiHeadAttOpConfig *config) {
+    const NnSize need = (NnSize)ATT_SPLIT_MAX_ROWS * ATT_SPLIT_MAX_THREADS * config->nHeads0 * (config->headDim + 2u);
+    if (gAttPartials.size() < need)
+        gAttPartials.resize(need);
+}
+
+static bool multiHeadAttSplit_F32(NnUint nThreads, NnUint threadIndex, NnCpuOpContext *context, const NnMultiHeadAttOpConfig *config,
+    float *y, const float *q, float *att, const float *keyCache, const float *valueCache, const NnUint attentionLength, const NnUint row) {
+    const NnUint hd = config->headDim;
+    const NnUint nH = config->nHeads0;
+    const NnSize stride = (NnSize)hd + 2u;
+    if (nThreads > ATT_SPLIT_MAX_THREADS || row >= ATT_SPLIT_MAX_ROWS || hd > 512u)
+        return false;
+    float *rowPartials = &gAttPartials[(NnSize)row * ATT_SPLIT_MAX_THREADS * nH * stride];
+    const NnUint kvMul = config->nHeads / config->nKvHeads;
+    const float scale = 1.0f / sqrtf((float)hd);
+    SPLIT_THREADS(tStart, tEnd, attentionLength, nThreads, threadIndex);
+    float *mine = &rowPartials[(NnSize)threadIndex * nH * stride];
+    for (NnUint h = 0; h < nH; h++) {
+        float *p = &mine[h * stride];
+        float *acc = p + 2;
+        std::memset(acc, 0, hd * sizeof(float));
+        if (tStart >= tEnd) {
+            p[0] = -INFINITY;
+            p[1] = 0.0f;
+            continue;
+        }
+        const float *hQ = &q[h * hd];
+        const NnUint kvIndex = h / kvMul;
+        const float *hK = &keyCache[kvIndex * hd];
+        const float *hV = &valueCache[kvIndex * hd];
+        float *hAtt = &att[h * config->seqLen];
+        float m = -INFINITY;
+        for (NnUint t = tStart; t < tEnd; t++) {
+            const float sc = dotProduct_F32(hQ, &hK[(NnSize)t * config->kvDim0], hd) * scale;
+            hAtt[t] = sc;
+            m = std::max(m, sc);
+        }
+        float sum = 0.0f;
+        for (NnUint t = tStart; t < tEnd; t++) {
+            const float w = expf(hAtt[t] - m);
+            sum += w;
+            const float *v = &hV[(NnSize)t * config->kvDim0];
+            NnUint i = 0;
+#if defined(__AVX2__)
+            const __m256 wv = _mm256_set1_ps(w);
+            for (; i + 8 <= hd; i += 8)
+                _mm256_storeu_ps(&acc[i], _mm256_fmadd_ps(wv, _mm256_loadu_ps(&v[i]), _mm256_loadu_ps(&acc[i])));
+#endif
+            for (; i < hd; i++)
+                acc[i] += w * v[i];
+        }
+        p[0] = m;
+        p[1] = sum;
+    }
+    if (gAttArrived[row].fetch_add(1u, std::memory_order_acq_rel) != nThreads - 1u)
+        return true;
+    // last thread: combine partials of all threads
+    for (NnUint h = 0; h < nH; h++) {
+        float M = -INFINITY;
+        for (NnUint c = 0; c < nThreads; c++)
+            M = std::max(M, rowPartials[((NnSize)c * nH + h) * stride]);
+        float S = 0.0f;
+        float *hY = &y[h * hd];
+        std::memset(hY, 0, hd * sizeof(float));
+        for (NnUint c = 0; c < nThreads; c++) {
+            const float *p = &rowPartials[((NnSize)c * nH + h) * stride];
+            if (p[1] == 0.0f)
+                continue;
+            const float f = expf(p[0] - M);
+            S += p[1] * f;
+            for (NnUint i = 0; i < hd; i++)
+                hY[i] += f * p[2 + i];
+        }
+        const float inv = 1.0f / S;
+        for (NnUint i = 0; i < hd; i++)
+            hY[i] *= inv;
+    }
+    gAttArrived[row].store(0u, std::memory_order_release);
+    return true;
 }
 
 static void multiHeadAttForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
     const NnMultiHeadAttOpConfig *config = (NnMultiHeadAttOpConfig *)context->opConfig;
+    static const bool splitDisabled = envSet("DLLAMA_NO_ATT_SPLIT");
+    if (batchSize <= ATT_SPLIT_MAX_ROWS && config->attentionMask != ATTENTION_MASK_BIDIRECTIONAL && !splitDisabled &&
+        nThreads <= ATT_SPLIT_MAX_THREADS) {
+        const float *positions = (float *)context->pipes[config->positionPipeIndex];
+        float *query = (float *)context->buffers[config->queryBufferIndex];
+        float *att = (float *)context->buffers[config->attBufferIndex];
+        for (NnUint b = 0; b < batchSize; b++) {
+            const NnUint pos = (NnUint)positions[b];
+            assert(pos < config->seqLen);
+            multiHeadAttSplit_F32(nThreads, threadIndex, context, config,
+                (float *)context->output[b], &query[b * config->qSliceD0],
+                &att[b * config->nHeads0 * config->seqLen],
+                (float *)context->buffers[config->keyCacheBufferIndex], (float *)context->buffers[config->valueCacheBufferIndex],
+                pos + 1u, b);
+        }
+        return;
+    }
 
     float *query = (float *)context->buffers[config->queryBufferIndex];
     float *keyCache = (float *)context->buffers[config->keyCacheBufferIndex];
@@ -1788,26 +2239,18 @@ static void initRepeatZForward(NnCpuOpContext *context) {
 static void repeatZForward_F32_Q80(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
     ASSERT_EQ(context->inputSize.floatType, F_32);
     ASSERT_EQ(context->outputSize.floatType, F_Q80);
-    const NnSize dimSize = getBytes(F_Q80, context->outputSize.x);
-
     for (NnUint z = 0u; z < context->outputSize.z; z++) {
         for (NnUint y = 0u; y < batchSize; y++) {
             NnByte *output = context->output[z * context->outputSize.y + y];
-            if (z == 0u) {
-                quantizeF32toQ80(
-                    (float *)context->input[y],
-                    (NnBlockQ80 *)output,
-                    context->outputSize.x,
-                    nThreads,
-                    threadIndex);
-            } else {
-                copy_UNK(
-                    output,
-                    context->output[y],
-                    dimSize,
-                    nThreads,
-                    threadIndex);
-            }
+            // Quantize every slice directly. Copying slice 0 raced: its blocks are written by other threads in
+            // this same step (quantize splits by blocks, copy by bytes), so for thread counts that do not divide
+            // the block count evenly (e.g. 17-24 for dim 2048) experts got partly stale input.
+            quantizeF32toQ80(
+                (float *)context->input[y],
+                (NnBlockQ80 *)output,
+                context->outputSize.x,
+                nThreads,
+                threadIndex);
         }
     }
 }
@@ -1969,10 +2412,41 @@ static void moeGateForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnUint b
     float *indexes = (float *)context->buffers[config->indexesBufferIndex];
 
     std::vector<NnUint> pos(config->k);
+    std::vector<float> val(config->k);
     for (NnUint y = threadIndex; y < batchSize; y += nThreads) {
         float *input = (float *)context->input[y];
 
-        topk_F32(input, pos.data(), context->inputSize.x, config->k);
+        // Single pass top-k (sorted descending, ties keep the lower index) instead of sorting all experts.
+        NnUint count = 0u;
+        for (NnUint i = 0u; i < context->inputSize.x; i++) {
+            const float v = input[i];
+            if (count == config->k && !(v > val[count - 1u]))
+                continue;
+            NnUint j = count < config->k ? count++ : config->k - 1u;
+            while (j > 0u && val[j - 1u] < v) {
+                val[j] = val[j - 1u];
+                pos[j] = pos[j - 1u];
+                j--;
+            }
+            val[j] = v;
+            pos[j] = i;
+        }
+
+        if (config->inputIsLogits) {
+            // softmax over all experts then renormalizing over the top k equals softmax over the top k logits
+            assert(config->normTopk == 1u);
+            float sum = 0.0f;
+            const float maxLogit = val[0];
+            for (NnUint k = 0u; k < config->k; k++) {
+                val[k] = expf(val[k] - maxLogit);
+                sum += val[k];
+            }
+            for (NnUint k = 0u; k < config->k; k++) {
+                indexes[y * config->k + k] = (float)pos[k];
+                *(float *)context->output[k * context->outputSize.y + y] = val[k] / sum;
+            }
+            continue;
+        }
 
         float sum;
         if (config->normTopk == 1u) {

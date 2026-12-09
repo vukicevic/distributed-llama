@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "nn/nn-core.hpp"
 #include "nn/nn-config-builder.hpp"
 #include "nn/nn-cpu.hpp"
@@ -9,6 +10,9 @@
 #include "app.hpp"
 #include <stdexcept>
 #include <cmath>
+#include <string>
+#include <vector>
+#include <algorithm>
 
 static void inference(AppInferenceContext *context) {
     if (context->args->prompt == nullptr)
@@ -73,6 +77,128 @@ static void inference(AppInferenceContext *context) {
     context->tokenizer->resetDecoder();
 
     const NnUint maxPos = std::min(context->header->seqLen, context->args->steps);
+    if (logitsArgmaxEnabled() && context->args->temperature != 0.0f)
+        throw std::runtime_error("DLLAMA_ARGMAX_LOGITS=1 requires --temperature 0");
+    if (logitsArgmaxEnabled() && context->args->specDraft == 0u)
+        context->args->specDraft = 0u; // plain greedy path below also uses the compact argmax
+    if ((context->args->specDraft > 0u || logitsArgmaxEnabled()) && context->args->temperature == 0.0f) {
+        // Prompt-lookup speculative decoding (greedy): propose the tokens that followed the latest earlier
+        // occurrence of the last n tokens, verify them in one batch, keep the prefix the model agrees with.
+        const NnUint vocab = context->header->vocabSize;
+        std::vector<int> hist(inputTokens, inputTokens + nInputTokens); // hist[i] = token at position i
+        NnUint nForwards = 0u, nDrafted = 0u, nAccepted = 0u;
+        std::vector<int> draft;
+        const bool compactLogits = logitsArgmaxEnabled() && context->network != nullptr;
+        const NnUint nNodes = context->network != nullptr ? context->network->nSockets + 1u : 1u;
+        auto argmax = [&](NnUint row) {
+            const float *l = context->inference->outputPipe + (NnSize)row * vocab;
+            if (compactLogits) {
+                // workers sent (best value, global index) at the start of their slices
+                const NnUint sliceLen = vocab / nNodes;
+                NnUint best = 0u;
+                for (NnUint i = 1u; i < sliceLen; i++)
+                    if (l[i] > l[best]) best = i;
+                float bestValue = l[best];
+                for (NnUint w = 1u; w < nNodes; w++) {
+                    const float v = l[w * sliceLen], idx = l[w * sliceLen + 1u];
+                    if (v > bestValue) { bestValue = v; best = (NnUint)idx; }
+                }
+                return (int)best;
+            }
+            NnUint best = 0u;
+            for (NnUint i = 1u; i < vocab; i++)
+                if (l[i] > l[best]) best = i;
+            return (int)best;
+        };
+        while (pos < maxPos) {
+            draft.clear();
+            const NnUint maxDraft = std::min(std::min(context->args->specDraft, context->args->nBatches - 1u),
+                maxPos - pos - 1u);
+            static const int minMatch = std::getenv("DLLAMA_SPEC_MIN_MATCH") ? std::atoi(std::getenv("DLLAMA_SPEC_MIN_MATCH")) : 2;
+            static const int maxMatch = std::getenv("DLLAMA_SPEC_MAX_MATCH") ? std::atoi(std::getenv("DLLAMA_SPEC_MAX_MATCH")) : 4;
+            for (int n = maxMatch; n >= minMatch && draft.empty() && maxDraft > 0u; n--) {
+                const long len = (long)hist.size();
+                if (len < n + 1) continue;
+                for (long i = len - n - 1; i >= 0; i--) {
+                    bool match = true;
+                    for (int j = 0; j < n && match; j++)
+                        match = hist[i + j] == hist[len - n + j];
+                    if (!match) continue;
+                    for (long j = i + n; j < len && draft.size() < maxDraft; j++)
+                        draft.push_back(hist[j]);
+                    break;
+                }
+            }
+            const NnUint batch = 1u + (NnUint)draft.size();
+            context->inference->setBatchSize(batch);
+            context->inference->setPosition(pos);
+            context->inference->setToken(0, token);
+            for (NnUint i = 0; i < draft.size(); i++)
+                context->inference->setToken(i + 1u, draft[i]);
+            context->inference->forward();
+            nForwards++;
+            nDrafted += draft.size();
+
+            if (std::getenv("DLLAMA_SPEC_DEBUG")) {
+                printf("[spec] pos %u batch %u in:", pos, batch);
+                printf(" %d", token);
+                for (int d : draft) printf(" %d", d);
+                printf(" | argmax:");
+                for (NnUint r = 0; r < batch; r++) printf(" %d", argmax(r));
+                printf("\n");
+            }
+            if (std::getenv("DLLAMA_SPEC_CHECK") && batch > 1u) {
+                const int batchRow0 = argmax(0u);
+                std::vector<int> rows(batch);
+                for (NnUint r = 0; r < batch; r++) rows[r] = argmax(r);
+                context->inference->setBatchSize(1u);
+                context->inference->setPosition(pos);
+                context->inference->setToken(0, token);
+                context->inference->forward();
+                const int single = argmax(0u);
+                printf("[check] pos %u batch %u: batch row0 %d, single %d %s\n", pos, batch, batchRow0, single, batchRow0 == single ? "ok" : "MISMATCH");
+                // restore the batch result so verification below uses it
+                context->inference->setBatchSize(batch);
+                context->inference->setPosition(pos);
+                context->inference->setToken(0, token);
+                for (NnUint i = 0; i < draft.size(); i++)
+                    context->inference->setToken(i + 1u, draft[i]);
+                context->inference->forward();
+            }
+            std::string text;
+            NnUint a = 0u;
+            int next = argmax(0u);
+            for (;;) {
+                char *piece = context->tokenizer->decode(next);
+                text += piece == nullptr ? "~" : piece;
+                if (a < draft.size() && draft[a] == next) {
+                    a++;
+                    next = argmax(a);
+                    continue;
+                }
+                break;
+            }
+            nAccepted += a;
+            for (NnUint i = 0; i < a; i++)
+                hist.push_back(draft[i]);
+            hist.push_back(next);
+            pos += a + 1u;
+            token = next;
+
+            if (context->network != nullptr)
+                context->network->getStats(&sentBytes, &recvBytes);
+            NnUint predTime = context->executor->getTotalTime(STEP_EXECUTE_OP);
+            NnUint syncTime = context->executor->getTotalTime(STEP_SYNC_NODES);
+            printf("🔶 Pred%5u ms Sync%5u ms | Sent%6zu kB Recv%6zu kB | %s\n",
+                predTime / 1000, syncTime / 1000, sentBytes / 1024, recvBytes / 1024, text.c_str());
+            fflush(stdout);
+            predTotalTime += predTime + syncTime;
+        }
+        if (pos > maxPos) pos = maxPos;
+        printf("\nSpeculative: %u forwards, %u drafted, %u accepted (%.1f%%), %.2f tokens per forward\n",
+            nForwards, nDrafted, nAccepted, nDrafted ? 100.0 * nAccepted / nDrafted : 0.0,
+            nForwards ? (double)(pos - (nInputTokens - 1)) / nForwards : 0.0);
+    }
     for (; pos < maxPos; pos++) {
         context->inference->setPosition(pos);
         context->inference->setToken(0, token);

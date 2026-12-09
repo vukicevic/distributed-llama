@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "app.hpp"
 #include <cassert>
 #include <cstring>
@@ -55,6 +56,7 @@ AppCliArgs AppCliArgs::parse(
     args.temperature = 0.8f;
     args.topp = 0.9f;
     args.steps = 0;
+    args.specDraft = 0;
     args.seed = (unsigned long long)time(nullptr);
     args.chatTemplateType = TEMPLATE_UNKNOWN;
     args.maxSeqLen = 0;
@@ -124,6 +126,8 @@ AppCliArgs AppCliArgs::parse(
             args.nBatches = atoi(value);
         } else if (std::strcmp(name, "--steps") == 0) {
             args.steps = atoi(value);
+        } else if (std::strcmp(name, "--spec-draft") == 0) {
+            args.specDraft = atoi(value);
         } else if (std::strcmp(name, "--temperature") == 0) {
             args.temperature = atof(value);
         } else if (std::strcmp(name, "--topp") == 0) {
@@ -355,7 +359,12 @@ void runWorkerApp(AppCliArgs *args) {
 
             std::vector<NnExecutorDevice> devices = resolveDevices(args, &netConfig, &nodeConfig, &execution);
             NnNetworkNodeSynchronizer synchronizer(network, &execution, &netConfig, &nodeConfig);
-            NnExecutor executor(&netConfig, &nodeConfig, &devices, &execution, &synchronizer, false);
+            // DLLAMA_WORKER_STATS=1: print average compute/sync time per single-token forward every 32 tokens.
+            const char *statsEnv = std::getenv("DLLAMA_WORKER_STATS");
+            const bool workerStats = statsEnv != nullptr && statsEnv[0] == '1';
+            NnExecutor executor(&netConfig, &nodeConfig, &devices, &execution, &synchronizer, workerStats);
+            NnUint statsN = 0u;
+            unsigned long long statsExec = 0u, statsSync = 0u;
 
             NnWorkerWeightReader weightReader(&executor, network);
             weightReader.read();
@@ -386,6 +395,17 @@ void runWorkerApp(AppCliArgs *args) {
                     printf("🚁 Network is in non-blocking mode\n");
                 }
                 executor.forward();
+                if (workerStats && execution.batchSize == 1u) {
+                    statsExec += executor.getTotalTime(STEP_EXECUTE_OP);
+                    statsSync += executor.getTotalTime(STEP_SYNC_NODES);
+                    if (++statsN == 32u) {
+                        executor.printStepTimes(32u);
+                        printf("📊 node %u: compute %.2f ms, sync %.2f ms per token (avg of 32)\n", nodeConfig.nodeIndex,
+                            statsExec / 32000.0, statsSync / 32000.0);
+                        fflush(stdout);
+                        statsN = 0u; statsExec = 0u; statsSync = 0u;
+                    }
+                }
                 isFirstAttempt = true;
             }
         } catch (const NnTransferSocketException &e) {

@@ -28,6 +28,7 @@ public:
     float temperature;
     float topp;
     NnUint steps;
+    NnUint specDraft; // >0: prompt-lookup speculative decoding with up to N draft tokens (greedy only)
     bool benchmark;
     unsigned long long seed;
     ChatTemplateType chatTemplateType;

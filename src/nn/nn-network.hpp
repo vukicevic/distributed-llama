@@ -154,4 +154,6 @@ private:
     void allocate(NnUint size);
 };
 
+bool logitsArgmaxEnabled();
+
 #endif

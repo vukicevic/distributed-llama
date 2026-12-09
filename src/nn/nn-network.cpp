@@ -1,3 +1,7 @@
+#include <cstdlib>
+#include <cstdio>
+#include <atomic>
+#include <chrono>
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h> // For inet_addr and other functions
@@ -692,6 +696,25 @@ static void syncWithRoot(NnNetwork *network, NnByte nodeIndex, NnByte *buffer, N
     }
 }
 
+// DLLAMA_SYNC_STATS=1: per peer socket, average time from entering the all-gather until the peer's slice arrived
+// (wait) and how long our own send took. Written every 3072 all-gathers to /tmp/dlsync-node<N>.log.
+static bool syncStatsEnabled() {
+    static const bool enabled = [] { const char *v = std::getenv("DLLAMA_SYNC_STATS"); return v != nullptr && v[0] == '1'; }();
+    return enabled;
+}
+static std::atomic<unsigned long long> gSyncWaitNs[64], gSyncSendNs[64], gSyncCount[64];
+static std::atomic<unsigned long long> gSyncStepNs(0), gSyncSteps(0);
+static inline unsigned long long syncNowNs() {
+    return (unsigned long long)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// DLLAMA_ARGMAX_LOGITS=1 (greedy only, set on every node): for the logits gather (worker -> root), each worker
+// sends only its slice's best (value, global index) in the first 8 bytes of its slice instead of the whole slice.
+bool logitsArgmaxEnabled() {
+    static const bool enabled = [] { const char *v = std::getenv("DLLAMA_ARGMAX_LOGITS"); return v != nullptr && v[0] == '1'; }();
+    return enabled;
+}
+
 static void syncNodeSlices(bool onlyFromWorkerToRoot, NnNetwork *network, NnUint nodeIndex, NnUint nNodes, NnByte *buffer, NnSize nBytes, NnUint nThreads, NnUint threadIndex) {
     bool isWorker = nodeIndex != 0;
     NnUint nSockets = onlyFromWorkerToRoot && isWorker ? 1 : network->nSockets;
@@ -700,6 +723,22 @@ static void syncNodeSlices(bool onlyFromWorkerToRoot, NnNetwork *network, NnUint
     NnSize sliceBytes = nBytes / nNodes;
 
     std::vector<NnSocketIo> ios(nSocketsPerThread);
+    const bool stats = syncStatsEnabled() && !onlyFromWorkerToRoot && nSocketsPerThread == 1u;
+    const unsigned long long t0 = stats ? syncNowNs() : 0u;
+    unsigned long long t1 = t0;
+
+    const bool compact = onlyFromWorkerToRoot && logitsArgmaxEnabled();
+    if (compact && isWorker) {
+        float *slice = (float *)&buffer[sliceBytes * nodeIndex];
+        const NnSize n = sliceBytes / sizeof(float);
+        NnSize best = 0;
+        for (NnSize i = 1; i < n; i++)
+            if (slice[i] > slice[best]) best = i;
+        const float value = slice[best];
+        slice[0] = value;
+        slice[1] = (float)(n * nodeIndex + best);
+    }
+    const NnSize sendBytes = compact ? 2u * sizeof(float) : sliceBytes;
 
     if (!onlyFromWorkerToRoot || isWorker) {
         NnByte *mySliceData = &buffer[sliceBytes * nodeIndex];
@@ -708,9 +747,10 @@ static void syncNodeSlices(bool onlyFromWorkerToRoot, NnNetwork *network, NnUint
             NnUint socketIndex = threadIndex + i * nThreads;
             ios[i].socketIndex = socketIndex;
             ios[i].data = mySliceData;
-            ios[i].size = sliceBytes;
+            ios[i].size = sendBytes;
         }
         network->writeMany(nSocketsPerThread, &ios[0]);
+        if (stats) t1 = syncNowNs();
     }
 
     if (!onlyFromWorkerToRoot || !isWorker) {
@@ -720,9 +760,50 @@ static void syncNodeSlices(bool onlyFromWorkerToRoot, NnNetwork *network, NnUint
             NnByte *sliceData = &buffer[sliceBytes * sliceIndex];
             ios[i].socketIndex = socketIndex;
             ios[i].data = sliceData;
-            ios[i].size = sliceBytes;
+            ios[i].size = sendBytes;
         }
         network->readMany(nSocketsPerThread, &ios[0]);
+        if (stats) {
+            const NnUint sock = ios[0].socketIndex;
+            gSyncWaitNs[sock] += syncNowNs() - t0;
+            gSyncSendNs[sock] += t1 - t0;
+            gSyncCount[sock] += 1u;
+        }
+    }
+}
+
+// All batch rows in one message per peer: pack this node's slice of every row, send once, unpack what arrives.
+// One round trip per sync instead of one per row (matters for speculative verification batches).
+static void syncNodeSlicesBatched(NnNetwork *network, NnUint nodeIndex, NnUint nNodes, NnByte *pipe, NnSize batchBytes,
+    NnUint batchSize, NnUint nThreads, NnUint threadIndex) {
+    const NnUint nSockets = network->nSockets;
+    const NnUint nSocketsPerThread = nSockets / nThreads + (nSockets % nThreads > threadIndex ? 1 : 0);
+    if (nSocketsPerThread == 0) return;
+    const NnSize sliceBytes = batchBytes / nNodes;
+    const NnSize msgBytes = sliceBytes * batchSize;
+    static thread_local std::vector<NnByte> sendBuf, recvBuf;
+    sendBuf.resize(msgBytes);
+    recvBuf.resize(msgBytes * nSocketsPerThread);
+    for (NnUint b = 0; b < batchSize; b++)
+        std::memcpy(&sendBuf[b * sliceBytes], &pipe[b * batchBytes + sliceBytes * nodeIndex], sliceBytes);
+    std::vector<NnSocketIo> ios(nSocketsPerThread);
+    for (NnUint i = 0; i < nSocketsPerThread; i++) {
+        ios[i].socketIndex = threadIndex + i * nThreads;
+        ios[i].data = sendBuf.data();
+        ios[i].size = msgBytes;
+    }
+    network->writeMany(nSocketsPerThread, &ios[0]);
+    for (NnUint i = 0; i < nSocketsPerThread; i++) {
+        ios[i].socketIndex = threadIndex + i * nThreads;
+        ios[i].data = &recvBuf[i * msgBytes];
+        ios[i].size = msgBytes;
+    }
+    network->readMany(nSocketsPerThread, &ios[0]);
+    for (NnUint i = 0; i < nSocketsPerThread; i++) {
+        const NnUint socketIndex = threadIndex + i * nThreads;
+        const NnUint sliceIndex = socketIndex >= nodeIndex ? socketIndex + 1 : socketIndex;
+        for (NnUint b = 0; b < batchSize; b++)
+            std::memcpy(&pipe[b * batchBytes + sliceBytes * sliceIndex], &recvBuf[i * msgBytes + b * sliceBytes], sliceBytes);
     }
 }
 
@@ -735,12 +816,41 @@ NnNetworkNodeSynchronizer::NnNetworkNodeSynchronizer(NnNetwork *network, NnNetEx
 
 void NnNetworkNodeSynchronizer::sync(NnUint segmentIndex, NnUint nThreads, NnUint threadIndex) {
     NnSegmentConfig *segmentConfig = &nodeConfig->segments[segmentIndex];
+    const unsigned long long stepStart = (syncStatsEnabled() && threadIndex == 0u) ? syncNowNs() : 0u;
+    struct StepEnd {
+        unsigned long long start; NnNodeConfig *node; NnNetwork *net;
+        ~StepEnd() {
+            if (start == 0u) return;
+            gSyncStepNs += syncNowNs() - start;
+            const unsigned long long n = ++gSyncSteps;
+            if (n % 3072u != 0u) return;
+            char path[64];
+            std::snprintf(path, sizeof(path), "/tmp/dlsync-node%u.log", node->nodeIndex);
+            FILE *f = std::fopen(path, "a");
+            if (f == nullptr) return;
+            std::fprintf(f, "node %u: thread0 sync step avg %.1f us |", node->nodeIndex, gSyncStepNs.exchange(0) / 3072.0 / 1000.0);
+            for (NnUint s = 0; s < net->nSockets && s < 64u; s++) {
+                const unsigned long long c = gSyncCount[s].exchange(0);
+                const unsigned long long w = gSyncWaitNs[s].exchange(0), snd = gSyncSendNs[s].exchange(0);
+                const NnUint peer = s >= node->nodeIndex ? s + 1u : s;
+                if (c > 0u) std::fprintf(f, " peer %u: wait %.1f us send %.1f us (n=%llu) |", peer, w / (double)c / 1000.0, snd / (double)c / 1000.0, c);
+            }
+            std::fprintf(f, "\n");
+            std::fclose(f);
+        }
+    } stepEnd{stepStart, nodeConfig, network};
 
     for (NnUint syncIndex = 0; syncIndex < segmentConfig->nSyncs; syncIndex++) {
         NnSyncConfig *syncConfig = &segmentConfig->syncs[syncIndex];
         NnByte *pipe = execution->pipes[syncConfig->pipeIndex];
         NnPipeConfig *pipeConfig = &netConfig->pipes[syncConfig->pipeIndex];
         NnSize batchBytes = getBytes(pipeConfig->size.floatType, pipeConfig->size.x);
+        static const bool perRow = [] { const char *v = std::getenv("DLLAMA_SYNC_PER_ROW"); return v != nullptr && v[0] == '1'; }();
+        if (syncConfig->syncType == SYNC_NODE_SLICES && execution->batchSize > 1u && !perRow) {
+            syncNodeSlicesBatched(network, nodeConfig->nodeIndex, netConfig->nNodes, pipe, batchBytes,
+                execution->batchSize, nThreads, threadIndex);
+            continue;
+        }
 
         for (NnUint batchIndex = 0; batchIndex < execution->batchSize; batchIndex++) {
             NnByte *pipeBatch = &pipe[batchIndex * batchBytes];

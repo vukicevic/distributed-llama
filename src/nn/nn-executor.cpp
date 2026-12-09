@@ -1,6 +1,13 @@
 #include <cassert>
 #include <cstring>
+#include <immintrin.h>
+#include <algorithm>
+#include <string>
+#include <vector>
+
 #include "nn-executor.hpp"
+
+static void workerLoop(NnExecutorThread *thread);
 
 void NnFakeNodeSynchronizer::sync(NnUint segmentIndex, NnUint nThreads, NnUint threadIndex) {
     // Nothing
@@ -93,18 +100,34 @@ NnExecutor::NnExecutor(NnNetConfig *netConfig, NnNodeConfig *nodeConfig, std::ve
         context.timer = new Timer();
     else
         context.timer = nullptr;
+    context.stepTime = new unsigned long long[context.nSteps]();
 
+    context.generation.store(0u);
+    context.finishedWorkers.store(0u);
+    context.shutdown = false;
     threads = new NnExecutorThread[netExecution->nThreads];
     for (NnUint threadIndex = 0; threadIndex < netExecution->nThreads; threadIndex++) {
         NnExecutorThread *thread = &threads[threadIndex];
         thread->threadIndex = threadIndex;
         thread->context = &context;
     }
+    for (NnUint threadIndex = 1; threadIndex < netExecution->nThreads; threadIndex++)
+        threads[threadIndex].handler = std::thread(workerLoop, &threads[threadIndex]);
 }
 
 NnExecutor::~NnExecutor() {
+    {
+        std::lock_guard<std::mutex> lock(context.mutex);
+        context.shutdown = true;
+        context.generation.fetch_add(1u);
+    }
+    context.cond.notify_all();
+    for (NnUint threadIndex = 1; threadIndex < context.nThreads; threadIndex++)
+        if (threads[threadIndex].handler.joinable())
+            threads[threadIndex].handler.join();
     if (context.timer != nullptr)
         delete context.timer;
+    delete[] context.stepTime;
     delete[] threads;
 }
 
@@ -134,8 +157,15 @@ inline void executeStep(NnExecutorStep *step, NnUint nThreads, NnExecutorThread 
     }
 }
 
-static inline PthreadResult PTHREAD_CALL executorThreadHandler(void *arg) {
-    NnExecutorThread *thread = (NnExecutorThread *)arg;
+static inline void cpuRelax() {
+#if defined(__x86_64__) || defined(__i386__)
+    _mm_pause();
+#elif defined(__aarch64__)
+    __asm__ __volatile__("yield");
+#endif
+}
+
+static void runSteps(NnExecutorThread *thread) {
     NnExecutorContext *context = thread->context;
     NnUint nThreads = context->nThreads;
     NnUint doneCount = nThreads - 1;
@@ -159,6 +189,7 @@ static inline PthreadResult PTHREAD_CALL executorThreadHandler(void *arg) {
             if (context->timer != nullptr) {
                 NnUint time = context->timer->elapsedMicroseconds();
                 context->totalTime[step->type] += time;
+                context->stepTime[currentStepIndex] += time;
                 context->timer->reset();
             }
 
@@ -166,12 +197,34 @@ static inline PthreadResult PTHREAD_CALL executorThreadHandler(void *arg) {
             context->currentStepIndex.fetch_add(1);
         } else {
             while (
-                context->currentStepIndex.load() == currentStepIndex &&
-                context->isAlive.load()
-            );
+                context->currentStepIndex.load(std::memory_order_acquire) == currentStepIndex &&
+                context->isAlive.load(std::memory_order_relaxed)
+            ) cpuRelax();
         }
     }
-    return 0;
+}
+
+#define WORKER_SPIN_ITERATIONS 200000u
+
+static void workerLoop(NnExecutorThread *thread) {
+    NnExecutorContext *context = thread->context;
+    NnUint seen = 0u;
+    for (;;) {
+        NnUint spins = 0u;
+        while (context->generation.load(std::memory_order_acquire) == seen && spins < WORKER_SPIN_ITERATIONS) {
+            cpuRelax();
+            spins++;
+        }
+        if (context->generation.load(std::memory_order_acquire) == seen) {
+            std::unique_lock<std::mutex> lock(context->mutex);
+            context->cond.wait(lock, [&] { return context->generation.load() != seen; });
+        }
+        seen = context->generation.load(std::memory_order_acquire);
+        if (context->shutdown)
+            return;
+        runSteps(thread);
+        context->finishedWorkers.fetch_add(1u, std::memory_order_release);
+    }
 }
 
 void NnExecutor::forward() {
@@ -188,17 +241,34 @@ void NnExecutor::forward() {
         context.timer->reset();
     }
 
-    NnUint threadIndex;
-    for (threadIndex = 1; threadIndex < nThreads; threadIndex++) {
-        int result = pthread_create(&threads[threadIndex].handler, NULL, (PthreadFunc)executorThreadHandler, (void *)&threads[threadIndex]);
-        assert(result == 0 && "Failed to create thread");
+    context.finishedWorkers.store(0u);
+    {
+        std::lock_guard<std::mutex> lock(context.mutex);
+        context.generation.fetch_add(1u, std::memory_order_release);
     }
-    executorThreadHandler((void *)&threads[0]);
-    for (threadIndex = 1; threadIndex < nThreads; threadIndex++)
-        pthread_join(threads[threadIndex].handler, NULL);
+    context.cond.notify_all();
+    runSteps(&threads[0]);
+    while (context.finishedWorkers.load(std::memory_order_acquire) != nThreads - 1u)
+        cpuRelax();
 
     if (!context.isAlive.load())
         throw NnExecutorException("Execution failed in one of the threads");
+}
+
+void NnExecutor::printStepTimes(NnUint nForwards) {
+    std::vector<std::pair<std::string, unsigned long long>> byName;
+    for (NnUint i = 0; i < context.nSteps; i++) {
+        std::string name = steps[i].type == STEP_SYNC_NODES ? std::string("SYNC") : std::string(steps[i].opConfig->name);
+        bool found = false;
+        for (auto &p : byName) if (p.first == name) { p.second += context.stepTime[i]; found = true; break; }
+        if (!found) byName.push_back(std::make_pair(name, context.stepTime[i]));
+        context.stepTime[i] = 0;
+    }
+    std::sort(byName.begin(), byName.end(), [](const std::pair<std::string, unsigned long long> &a, const std::pair<std::string, unsigned long long> &b) { return a.second > b.second; });
+    printf("⏱️ steps/forward %u |", context.nSteps);
+    for (auto &p : byName) printf(" %s %.0f", p.first.c_str(), (double)p.second / nForwards);
+    printf(" (us/token)\n");
+    fflush(stdout);
 }
 
 NnUint NnExecutor::getTotalTime(NnExecutorStepType type) {

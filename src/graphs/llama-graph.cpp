@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "../nn/nn-core.hpp"
 #include "../nn/nn-config-builder.hpp"
 #include "../mmap.hpp"
@@ -238,6 +239,15 @@ std::unique_ptr<LlmGraph> LlamaLlmModel::buildGraph(
 
         for (NnUint layerIndex = 0; layerIndex < h->nLayers; layerIndex++) {
             const NnUint kBufferIndex = nodeBuilder.addBuffer("k", kvCacheSlice.keySize);
+            // DLLAMA_NO_FUSE=1 keeps the original op sequence (root decides; workers receive the graph).
+            // Full-width norms keep the separate INV_RMS step: recomputing it in every thread is slower (cache line bouncing).
+            static const bool fuse = !(std::getenv("DLLAMA_NO_FUSE") != nullptr && std::getenv("DLLAMA_NO_FUSE")[0] == '1');
+            auto rmsCfg = [&](NnUint invRmsIndex, NnUint nColumns) {
+                NnRmsNormOpConfig c{invRmsIndex, nColumns};
+                c.fusedInvRms = fuse ? 1u : 0u;
+                c.fusedEpsilon = h->normEpsilon;
+                return c;
+            };
             const NnUint vBufferIndex = nodeBuilder.addBuffer("v", kvCacheSlice.valueSize);
 
             NnSegmentConfigBuilder att;
@@ -300,7 +310,7 @@ std::unique_ptr<LlmGraph> LlamaLlmModel::buildGraph(
                 NnMatmulOpConfig{0, 0, moeExpertIndexesBufferIndex});
 
             if (h->archType == QWEN3 || h->archType == QWEN3_MOE) {
-                att.addOp(OP_INV_RMS, "block_norm_pre_q", layerIndex,
+                if (!fuse) att.addOp(OP_INV_RMS, "block_norm_pre_q", layerIndex,
                     pointerBatchConfig(SRC_BUFFER, qBufferIndex),
                     pointerBatchConfig(SRC_BUFFER, invRmsBufferIndex),
                     size0(),
@@ -310,9 +320,9 @@ std::unique_ptr<LlmGraph> LlamaLlmModel::buildGraph(
                     pointerBatchConfig(SRC_BUFFER, qBufferIndex),
                     pointerBatchConfig(SRC_BUFFER, qBufferIndex),
                     size2D(F_32, 1, h->headDim),
-                    NnRmsNormOpConfig{invRmsBufferIndex, nQNormColumns});
+                    rmsCfg(invRmsBufferIndex, nQNormColumns));
 
-                att.addOp(OP_INV_RMS, "block_norm_pre_k", layerIndex,
+                if (!fuse) att.addOp(OP_INV_RMS, "block_norm_pre_k", layerIndex,
                     pointerBatchConfig(SRC_BUFFER, kTempBufferIndex),
                     pointerBatchConfig(SRC_BUFFER, invRmsBufferIndex),
                     size0(),
@@ -322,7 +332,7 @@ std::unique_ptr<LlmGraph> LlamaLlmModel::buildGraph(
                     pointerBatchConfig(SRC_BUFFER, kTempBufferIndex),
                     pointerBatchConfig(SRC_BUFFER, kTempBufferIndex),
                     size2D(F_32, 1, h->headDim),
-                    NnRmsNormOpConfig{invRmsBufferIndex, nKNormColumns});
+                    rmsCfg(invRmsBufferIndex, nKNormColumns));
             }
 
             att.addOp(
@@ -416,7 +426,7 @@ std::unique_ptr<LlmGraph> LlamaLlmModel::buildGraph(
                     pointerBatchConfig(SRC_BUFFER, moeGtBufferIndex),
                     n.moeGateSize,
                     NnMatmulOpConfig{0, 0, moeExpertIndexesBufferIndex});
-                ff.addOp(
+                if (!fuse) ff.addOp(
                     OP_SOFTMAX, "block_moe_softmax", layerIndex,
                     pointerBatchConfig(SRC_BUFFER, moeGtBufferIndex),
                     pointerBatchConfig(SRC_BUFFER, moeGtBufferIndex),
@@ -427,7 +437,7 @@ std::unique_ptr<LlmGraph> LlamaLlmModel::buildGraph(
                     pointerBatchConfig(SRC_BUFFER, moeGtBufferIndex),
                     pointerBatchConfig(SRC_BUFFER, moeSBufferIndex),
                     size0(),
-                    NnMoeGateOpCodeConfig{h->nActiveExperts, 1u, moeExpertIndexesBufferIndex});
+                    NnMoeGateOpCodeConfig{h->nActiveExperts, 1u, moeExpertIndexesBufferIndex, fuse ? 1u : 0u});
                 ff.addOp(
                     OP_MATMUL, "block_matmul_w1", layerIndex,
                     pointerBatchConfig(SRC_BUFFER, moeYqBufferIndex),
@@ -445,8 +455,8 @@ std::unique_ptr<LlmGraph> LlamaLlmModel::buildGraph(
                     pointerBatchConfig(SRC_BUFFER, moeDBufferIndex),
                     pointerBatchConfig(SRC_BUFFER, moeDBufferIndex),
                     size0(),
-                    NnSiluOpCodeConfig{});
-                ff.addOp(
+                    NnSiluOpCodeConfig{fuse ? moeLBufferIndex + 1u : 0u});
+                if (!fuse) ff.addOp(
                     OP_MUL, "block_mul", layerIndex,
                     pointerBatchConfig(SRC_BUFFER, moeDBufferIndex),
                     pointerBatchConfig(SRC_BUFFER, moeDBufferIndex),
@@ -466,7 +476,7 @@ std::unique_ptr<LlmGraph> LlamaLlmModel::buildGraph(
                     pointerBatchConfig(SRC_BUFFER, moeYBufferIndex),
                     size3D(h->weightType, h->nExperts, n.w2Slice.n0, n.w2Slice.d),
                     NnMatmulOpConfig{h->nExperts, h->nActiveExperts, moeExpertIndexesBufferIndex});
-                ff.addOp(
+                if (!fuse) ff.addOp(
                     OP_SCALE, "block_moe_scale", layerIndex,
                     pointerBatchConfig(SRC_BUFFER, moeYBufferIndex),
                     pointerBatchConfig(SRC_BUFFER, moeYBufferIndex),
@@ -477,7 +487,7 @@ std::unique_ptr<LlmGraph> LlamaLlmModel::buildGraph(
                     pointerBatchConfig(SRC_BUFFER, moeYBufferIndex),
                     pointerBatchConfig(SRC_BUFFER, yBufferIndex),
                     size0(),
-                    NnMergeSumOpCodeConfig{});
+                    NnMergeSumOpCodeConfig{fuse ? moeSBufferIndex + 1u : 0u});
             } else {
                 if (yBufferIndex != yqBufferIndex) {
                     ff.addOp(
