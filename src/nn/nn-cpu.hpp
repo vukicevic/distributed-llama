@@ -35,6 +35,7 @@ public:
     void loadWeight(NnUint opIndex, NnSize offset, NnSize nBytes, NnByte *weight) override;
     void forward(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize) override;
     bool forwardGroup(NnUint opIndex, NnUint nOps, NnUint nThreads, NnUint threadIndex, NnUint batchSize) override;
+    bool forwardSerialChain(NnUint opIndex, NnUint nOps, NnUint batchSize) override;
     void afterForward(NnUint opIndex, NnUint batchSize) override;
 };
 

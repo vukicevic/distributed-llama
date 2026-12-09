@@ -296,9 +296,17 @@ static void runSteps(NnExecutorThread *thread) {
         const unsigned long long tsc0 = context->threadStats ? __rdtsc() : 0u;
         try {
             if (serial) {
-                if (isLeader)
-                    for (NnUint k = 0u; k < groupLen; k++)
-                        step[k].segment->forward(step[k].arg0, 1u, 0u, context->batchSize);
+                if (isLeader) {
+                    const bool fused = groupLen == 4u &&
+                        step[0].opConfig->code == OP_MERGE_ADD && step[1].opConfig->code == OP_INV_RMS &&
+                        step[2].opConfig->code == OP_RMS_NORM && step[3].opConfig->code == OP_CAST &&
+                        step[0].segment == step[3].segment && step[0].arg0 + 3u == step[3].arg0 &&
+                        step[0].segment->forwardSerialChain(step[0].arg0, 4u, context->batchSize);
+                    if (!fused) {
+                        for (NnUint k = 0u; k < groupLen; k++)
+                            step[k].segment->forward(step[k].arg0, 1u, 0u, context->batchSize);
+                    }
+                }
             } else if (groupLen > 1u && step[0].type == STEP_EXECUTE_OP &&
                        step[0].segment == step[groupLen - 1u].segment &&
                        step[0].arg0 + groupLen - 1u == step[groupLen - 1u].arg0 &&

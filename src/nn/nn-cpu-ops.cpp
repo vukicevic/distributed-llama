@@ -1266,20 +1266,27 @@ static void topk_F32(const float *x, NnUint *y, NnSize size, NnUint k) {
 static void mergeAddForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
     const NnMergeAddOpCodeConfig *config = (NnMergeAddOpCodeConfig *)context->opConfig;
     const NnBatchRange batchRange = getBatchRange(batchSize, config->batchMode);
-    NnUint nSlices = context->inputSize.x / context->outputSize.x;
+    const NnUint dim = context->outputSize.x;
+    const NnUint nSlices = context->inputSize.x / dim;
+    SPLIT_THREADS(start, end, dim, nThreads, threadIndex);
 
     for (NnUint batchIndex = batchRange.begin; batchIndex < batchRange.end; batchIndex++) {
         float *output = (float *)context->output[batchIndex];
-        float *input = (float *)context->input[batchIndex];
-        for (NnUint sliceIndex = 0; sliceIndex < nSlices; sliceIndex++) {
-            float *i = &input[sliceIndex * context->outputSize.x];
-            DEBUG_VECTOR(context, "input", i);
-            add_F32(
-                output,
-                i,
-                context->outputSize.x,
-                nThreads,
-                threadIndex);
+        const float *input = (const float *)context->input[batchIndex];
+        NnUint i = start;
+#if defined(__AVX2__)
+        for (; i + 8u <= end; i += 8u) {
+            __m256 acc = _mm256_loadu_ps(output + i);
+            for (NnUint sl = 0u; sl < nSlices; sl++)
+                acc = _mm256_add_ps(acc, _mm256_loadu_ps(input + (NnSize)sl * dim + i));
+            _mm256_storeu_ps(output + i, acc);
+        }
+#endif
+        for (; i < end; i++) {
+            float acc = output[i];
+            for (NnUint sl = 0u; sl < nSlices; sl++)
+                acc += input[(NnSize)sl * dim + i];
+            output[i] = acc;
         }
     }
 }
@@ -1915,6 +1922,84 @@ static void matmulForward_Q80_Q40_F32(NnUint nThreads, NnUint threadIndex, NnUin
             DEBUG_VECTOR(context, "output", output);
         }
     }
+}
+
+bool fusedMergeAddNormCast_F32_Q80(NnCpuOpContext *contexts, NnUint nOps, NnUint batchSize) {
+#if defined(__AVX2__) && defined(__F16C__)
+    if (batchSize != 1u || nOps != 4u) return false;
+    // Match: [MERGE_ADD(F32->F32), INV_RMS(F32->F32, nCols=1), RMS_NORM(F32,w=F32->F32, nCols=1), CAST(F32->Q80)]
+    const NnCpuOpContext &c0 = contexts[0];
+    const NnCpuOpContext &c1 = contexts[1];
+    const NnCpuOpContext &c2 = contexts[2];
+    const NnCpuOpContext &c3 = contexts[3];
+    if (c0.inputSize.floatType != F_32 || c0.outputSize.floatType != F_32) return false;
+    if (c1.inputSize.floatType != F_32 || c2.weightSize.floatType != F_32 || c3.outputSize.floatType != F_Q80) return false;
+    const NnInvRmsOpConfig *invCfg = (const NnInvRmsOpConfig *)c1.opConfig;
+    const NnRmsNormOpConfig *rmsCfg = (const NnRmsNormOpConfig *)c2.opConfig;
+    if (invCfg->nColumns != 1u || rmsCfg->nColumns != 1u) return false;
+    const NnUint dim = c0.outputSize.x;
+    if (dim % 32u != 0u || c1.inputSize.x != dim || c2.outputSize.x != dim || c3.outputSize.x != dim) return false;
+    if (c0.output[0] != c1.input[0] || c0.output[0] != c2.input[0] || c2.output[0] != c3.input[0]) return false;
+
+    const NnUint nSlices = c0.inputSize.x / dim;
+    const float *inSlices = (const float *)c0.input[0];
+    float *x = (float *)c0.output[0];
+    const float *w = (const float *)c2.weight;
+    NnBlockQ80 *yq = (NnBlockQ80 *)c3.output[0];
+
+    // Pass 1: x[i] += sum_sl(inSlices[sl*dim + i]) AND accumulate sum_sq in registers
+    __m256 sq0 = _mm256_setzero_ps(), sq1 = _mm256_setzero_ps();
+    for (NnUint i = 0u; i < dim; i += 16u) {
+        __m256 a0 = _mm256_loadu_ps(x + i);
+        __m256 a1 = _mm256_loadu_ps(x + i + 8u);
+        for (NnUint sl = 0u; sl < nSlices; sl++) {
+            const float *sp = inSlices + (NnSize)sl * dim + i;
+            a0 = _mm256_add_ps(a0, _mm256_loadu_ps(sp));
+            a1 = _mm256_add_ps(a1, _mm256_loadu_ps(sp + 8u));
+        }
+        _mm256_storeu_ps(x + i, a0);
+        _mm256_storeu_ps(x + i + 8u, a1);
+        sq0 = _mm256_fmadd_ps(a0, a0, sq0);
+        sq1 = _mm256_fmadd_ps(a1, a1, sq1);
+    }
+    const float sumSq = horizontalSum_avx2(_mm256_add_ps(sq0, sq1));
+    const float invRms = 1.0f / sqrtf(sumSq / (float)dim + invCfg->epsilon);
+
+    // Pass 2: norm + quantize directly to Q80 in registers (zero writes to yBuffer!)
+    const __m256 invVec = _mm256_set1_ps(invRms);
+    const __m256 absMask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+    const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    const NnUint nBlocks = dim / 32u;
+    for (NnUint b = 0u; b < nBlocks; b++) {
+        const NnUint off = b * 32u;
+        const __m256 v0 = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(x + off + 0u), invVec), _mm256_loadu_ps(w + off + 0u));
+        const __m256 v1 = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(x + off + 8u), invVec), _mm256_loadu_ps(w + off + 8u));
+        const __m256 v2 = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(x + off + 16u), invVec), _mm256_loadu_ps(w + off + 16u));
+        const __m256 v3 = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(x + off + 24u), invVec), _mm256_loadu_ps(w + off + 24u));
+        __m256 m01 = _mm256_max_ps(_mm256_and_ps(v0, absMask), _mm256_and_ps(v1, absMask));
+        __m256 m23 = _mm256_max_ps(_mm256_and_ps(v2, absMask), _mm256_and_ps(v3, absMask));
+        __m256 maxAbs = _mm256_max_ps(m01, m23);
+        __m128 m128 = _mm_max_ps(_mm256_extractf128_ps(maxAbs, 1), _mm256_castps256_ps128(maxAbs));
+        m128 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
+        m128 = _mm_max_ss(m128, _mm_shuffle_ps(m128, m128, _MM_SHUFFLE(1, 1, 1, 1)));
+        const float amax = _mm_cvtss_f32(m128);
+        const float d = amax / 127.0f;
+        const float id = (d != 0.0f) ? 1.0f / d : 0.0f;
+        yq[b].d = CONVERT_F32_TO_F16(d);
+        const __m256 idVec = _mm256_set1_ps(id);
+        const __m256i i0 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v0, idVec), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        const __m256i i1 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v1, idVec), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        const __m256i i2 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v2, idVec), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        const __m256i i3 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v3, idVec), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        const __m256i p01 = _mm256_packs_epi32(i0, i1);
+        const __m256i p23 = _mm256_packs_epi32(i2, i3);
+        _mm256_storeu_si256((__m256i *)yq[b].qs, _mm256_permutevar8x32_epi32(_mm256_packs_epi16(p01, p23), perm));
+    }
+    return true;
+#else
+    (void)contexts; (void)nOps; (void)batchSize;
+    return false;
+#endif
 }
 
 bool matmulGroupForward_Q80_Q40_F32(NnCpuOpContext *contexts, NnUint nOps, NnUint nThreads, NnUint threadIndex, NnUint batchSize) {

@@ -174,7 +174,9 @@ std::unique_ptr<LlmGraph> LlamaLlmModel::buildGraph(
     n.tokenPipeIndex = netBuilder.addPipe("TOK", size2D(F_32, nBatches, 1));
     n.xPipeIndex = netBuilder.addPipe("X", size2D(F_32, nBatches, h->dim));
     n.outputPipeIndex = netBuilder.addPipe("LG", size2D(F_32, nBatches, h->vocabSize));
-    const NnUint zqPipeIndex = netBuilder.addPipe("ZQ", size2D(h->syncType, nBatches, h->dim * nNodes));
+    const bool f32Sync = (h->syncType == F_32) || (std::getenv("DLLAMA_F32_SYNC") != nullptr && std::getenv("DLLAMA_F32_SYNC")[0] == '1');
+    const NnFloatType zqSyncType = f32Sync ? F_32 : h->syncType;
+    const NnUint zqPipeIndex = netBuilder.addPipe("ZQ", size2D(zqSyncType, nBatches, h->dim * nNodes));
 
     netBuilder.addPreSync(n.positionPipeIndex);
 
@@ -387,18 +389,27 @@ std::unique_ptr<LlmGraph> LlamaLlmModel::buildGraph(
                 pointerBatchConfig(SRC_BUFFER, zqSliceBufferIndex),
                 size0(),
                 NnCastOpCodeConfig{});
-            att.addOp(
-                OP_MATMUL, "block_matmul_wo", layerIndex,
-                pointerBatchConfig(SRC_BUFFER, zqSliceBufferIndex),
-                pointerBatchConfig(SRC_BUFFER, yBufferIndex),
-                size2D(h->weightType, n.woSlice.n0, n.woSlice.d),
-                NnMatmulOpConfig{0, 0, moeExpertIndexesBufferIndex});
-            att.addOp(
-                OP_CAST, "block_cast_d", layerIndex,
-                pointerBatchConfig(SRC_BUFFER, yBufferIndex),
-                pointerBatchedSliceConfig(SRC_PIPE, zqPipeIndex),
-                size0(),
-                NnCastOpCodeConfig{});
+            if (f32Sync) {
+                att.addOp(
+                    OP_MATMUL, "block_matmul_wo", layerIndex,
+                    pointerBatchConfig(SRC_BUFFER, zqSliceBufferIndex),
+                    pointerBatchedSliceConfig(SRC_PIPE, zqPipeIndex),
+                    size2D(h->weightType, n.woSlice.n0, n.woSlice.d),
+                    NnMatmulOpConfig{0, 0, moeExpertIndexesBufferIndex});
+            } else {
+                att.addOp(
+                    OP_MATMUL, "block_matmul_wo", layerIndex,
+                    pointerBatchConfig(SRC_BUFFER, zqSliceBufferIndex),
+                    pointerBatchConfig(SRC_BUFFER, yBufferIndex),
+                    size2D(h->weightType, n.woSlice.n0, n.woSlice.d),
+                    NnMatmulOpConfig{0, 0, moeExpertIndexesBufferIndex});
+                att.addOp(
+                    OP_CAST, "block_cast_d", layerIndex,
+                    pointerBatchConfig(SRC_BUFFER, yBufferIndex),
+                    pointerBatchedSliceConfig(SRC_PIPE, zqPipeIndex),
+                    size0(),
+                    NnCastOpCodeConfig{});
+            }
             att.addSync(zqPipeIndex, SYNC_NODE_SLICES);
 
             // ff
@@ -540,16 +551,18 @@ std::unique_ptr<LlmGraph> LlamaLlmModel::buildGraph(
                 ff.addOp(
                     OP_MATMUL, "block_matmul_w2", layerIndex,
                     pointerBatchConfig(SRC_BUFFER, dqBufferIndex),
-                    pointerBatchConfig(SRC_BUFFER, yBufferIndex),
+                    f32Sync ? pointerBatchedSliceConfig(SRC_PIPE, zqPipeIndex) : pointerBatchConfig(SRC_BUFFER, yBufferIndex),
                     size2D(h->weightType, n.w2Slice.n0, n.w2Slice.d),
                     NnMatmulOpConfig{0, 0, moeExpertIndexesBufferIndex});
             }
-            ff.addOp(
-                OP_CAST, "block_cast_d3", layerIndex,
-                pointerBatchConfig(SRC_BUFFER, yBufferIndex),
-                pointerBatchedSliceConfig(SRC_PIPE, zqPipeIndex),
-                size0(),
-                NnCastOpCodeConfig{});
+            if (!(f32Sync && h->archType != QWEN3_MOE)) {
+                ff.addOp(
+                    OP_CAST, "block_cast_d3", layerIndex,
+                    pointerBatchConfig(SRC_BUFFER, yBufferIndex),
+                    pointerBatchedSliceConfig(SRC_PIPE, zqPipeIndex),
+                    size0(),
+                    NnCastOpCodeConfig{});
+            }
             ff.addSync(zqPipeIndex, SYNC_NODE_SLICES);
 
             nodeBuilder.addSegment(att.build());

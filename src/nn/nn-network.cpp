@@ -78,21 +78,20 @@ struct NnShmHello {
 // Round r of a node: wait until everyone consumed round r - 1 (so nothing unread is overwritten), publish, wait
 // until everyone published r, consume. All nodes run the same sync steps, so their rounds stay in step.
 // DLLAMA_SHM_BOARD=0 (on the root) turns it off.
-#define NN_SHM_BOARD_BYTES ((NnSize)32u << 20)
+#define NN_SHM_BOARD_SLOTS 2u
+#define NN_SHM_BOARD_BYTES ((NnSize)16u << 20)
 #define NN_SHM_BOARD_MAX_NODES 64u
 
 struct NnShmBoardNode {
     std::atomic<std::uint64_t> published;
     char pad0[56];
-    std::atomic<std::uint64_t> consumed;
-    char pad1[56];
 };
 
 struct NnShmBoard {
     std::atomic<std::uint32_t> state; // 0: the root has not decided yet, 1: in use, 2: not used
     char pad[60];
     NnShmBoardNode nodes[NN_SHM_BOARD_MAX_NODES];
-    NnByte data[NN_SHM_BOARD_BYTES];
+    NnByte data[NN_SHM_BOARD_SLOTS][NN_SHM_BOARD_BYTES];
 };
 
 static inline void shmRelax() {
@@ -1177,11 +1176,12 @@ static void syncNodeSlicesBatched(NnNetwork *network, NnUint nodeIndex, NnUint n
     }
 }
 
-static void boardWait(NnNetwork *network, NnUint nNodes, bool published, std::uint64_t round) {
+static void boardWaitPublished(NnNetwork *network, NnUint nNodes, NnUint me, std::uint64_t round) {
     NnShmBoard *board = network->board;
     unsigned long spins = 0;
     for (NnUint j = 0; j < nNodes; j++) {
-        const std::atomic<std::uint64_t> &counter = published ? board->nodes[j].published : board->nodes[j].consumed;
+        if (j == me) continue;
+        const std::atomic<std::uint64_t> &counter = board->nodes[j].published;
         while (counter.load(std::memory_order_acquire) < round) {
             shmRelax();
             if ((++spins & 0xFFFFFu) == 0u) network->checkShmPeers();
@@ -1205,7 +1205,9 @@ static bool syncOnBoard(NnNetwork *network, NnNetExecution *execution, NnNetConf
     const std::uint64_t round = ++network->boardRound;
     const bool compactLogits = logitsArgmaxEnabled();
 
-    boardWait(network, nNodes, false, round - 1u);
+    // 2-slot lock-step board: entering round r requires every node to have published r-1 (which happens only
+    // after reading slot (r-2)&1 == r&1), so slot r&1 is guaranteed free without a consumed barrier.
+    NnByte *slotData = board->data[round & (NN_SHM_BOARD_SLOTS - 1u)];
     NnSize offset = 0;
     for (NnUint i = 0; i < segmentConfig->nSyncs; i++) {
         NnSyncConfig *syncConfig = &segmentConfig->syncs[i];
@@ -1213,7 +1215,7 @@ static bool syncOnBoard(NnNetwork *network, NnNetExecution *execution, NnNetConf
         NnByte *pipe = execution->pipes[syncConfig->pipeIndex];
         const NnSize rowBytes = getBytes(pipeConfig->size.floatType, pipeConfig->size.x);
         const NnSize sliceBytes = rowBytes / nNodes;
-        NnByte *shared = &board->data[offset];
+        NnByte *shared = &slotData[offset];
         offset += rowBytes * batchSize;
         if (syncConfig->syncType == SYNC_WITH_ROOT) {
             if (me == 0u) std::memcpy(shared, pipe, rowBytes * batchSize);
@@ -1252,7 +1254,7 @@ static bool syncOnBoard(NnNetwork *network, NnNetExecution *execution, NnNetConf
     }
     board->nodes[me].published.store(round, std::memory_order_release);
 
-    boardWait(network, nNodes, true, round);
+    boardWaitPublished(network, nNodes, me, round);
     offset = 0;
     for (NnUint i = 0; i < segmentConfig->nSyncs; i++) {
         NnSyncConfig *syncConfig = &segmentConfig->syncs[i];
@@ -1260,7 +1262,7 @@ static bool syncOnBoard(NnNetwork *network, NnNetExecution *execution, NnNetConf
         NnByte *pipe = execution->pipes[syncConfig->pipeIndex];
         const NnSize rowBytes = getBytes(pipeConfig->size.floatType, pipeConfig->size.x);
         const NnSize sliceBytes = rowBytes / nNodes;
-        const NnByte *shared = &board->data[offset];
+        const NnByte *shared = &slotData[offset];
         offset += rowBytes * batchSize;
         if (syncConfig->syncType == SYNC_WITH_ROOT) {
             if (me != 0u) std::memcpy(pipe, shared, rowBytes * batchSize);
@@ -1277,7 +1279,6 @@ static bool syncOnBoard(NnNetwork *network, NnNetExecution *execution, NnNetConf
                     std::memcpy(&pipe[b * rowBytes + j * sliceBytes], &shared[b * rowBytes + j * sliceBytes], recvBytes);
         }
     }
-    board->nodes[me].consumed.store(round, std::memory_order_release);
     return true;
 }
 
