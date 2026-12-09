@@ -15,6 +15,7 @@ public:
     virtual ~NnDeviceSegment() {};
     virtual void loadWeight(NnUint opIndex, NnSize offset, NnSize nBytes, NnByte *weight) = 0;
     virtual void forward(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize) = 0;
+    virtual bool forwardGroup(NnUint opIndex, NnUint nOps, NnUint nThreads, NnUint threadIndex, NnUint batchSize) { return false; }
     // called by one thread after every thread has finished the op
     virtual void afterForward(NnUint opIndex, NnUint batchSize) {}
 };

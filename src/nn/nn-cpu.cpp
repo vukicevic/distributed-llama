@@ -321,6 +321,10 @@ void NnCpuDeviceSegment::forward(NnUint opIndex, NnUint nThreads, NnUint threadI
     opForward[opIndex](nThreads, threadIndex, batchSize, context);
 }
 
+bool NnCpuDeviceSegment::forwardGroup(NnUint opIndex, NnUint nOps, NnUint nThreads, NnUint threadIndex, NnUint batchSize) {
+    return matmulGroupForward_Q80_Q40_F32(&opContexts[opIndex], nOps, nThreads, threadIndex, batchSize);
+}
+
 void NnCpuDeviceSegment::afterForward(NnUint opIndex, NnUint batchSize) {
     if (dumpFile != nullptr)
         dumpOpOutput(&opContexts[opIndex], batchSize);

@@ -36,6 +36,7 @@ typedef struct {
 } NnCpuOpContext;
 
 void repackWeightIfPossible(NnCpuOpContext *context);
+bool matmulGroupForward_Q80_Q40_F32(NnCpuOpContext *contexts, NnUint nOps, NnUint nThreads, NnUint threadIndex, NnUint batchSize);
 
 typedef void (*NnCpuOpForwardInit)(NnCpuOpContext *context);
 typedef void (*NnCpuOpForward)(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context);

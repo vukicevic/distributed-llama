@@ -299,6 +299,11 @@ static void runSteps(NnExecutorThread *thread) {
                 if (isLeader)
                     for (NnUint k = 0u; k < groupLen; k++)
                         step[k].segment->forward(step[k].arg0, 1u, 0u, context->batchSize);
+            } else if (groupLen > 1u && step[0].type == STEP_EXECUTE_OP &&
+                       step[0].segment == step[groupLen - 1u].segment &&
+                       step[0].arg0 + groupLen - 1u == step[groupLen - 1u].arg0 &&
+                       step[0].segment->forwardGroup(step[0].arg0, groupLen, nThreads, thread->threadIndex, context->batchSize)) {
+                // handled jointly across the matmul group
             } else {
                 for (NnUint k = 0u; k < groupLen; k++)
                     executeStep(&step[k], nThreads, thread, context);
