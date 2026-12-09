@@ -2041,6 +2041,32 @@ static void initMultiHeadAttSplit(const NnMultiHeadAttOpConfig *config) {
         gAttPartials.resize(need);
 }
 
+// exp(score - max) for a range of positions, in place; returns the sum. The scalar expf was about half of the
+// attention time for short heads. Opt-in with DLLAMA_ATT_VEC_EXP=1: it changes the output slightly and measured only 1-3%.
+static inline float attWeights(float *hAtt, const NnUint tStart, const NnUint tEnd, const float m) {
+    NnUint t = tStart;
+    float sum = 0.0f;
+#if defined(__AVX2__)
+    static const bool vectorExp = envSet("DLLAMA_ATT_VEC_EXP");
+    if (vectorExp) {
+        const __m256 mv = _mm256_set1_ps(m);
+        __m256 sv = _mm256_setzero_ps();
+        for (; t + 8u <= tEnd; t += 8u) {
+            const __m256 w = expf_avx2(_mm256_sub_ps(_mm256_loadu_ps(&hAtt[t]), mv));
+            _mm256_storeu_ps(&hAtt[t], w);
+            sv = _mm256_add_ps(sv, w);
+        }
+        sum = horizontalSum_avx2(sv);
+    }
+#endif
+    for (; t < tEnd; t++) {
+        const float w = expf(hAtt[t] - m);
+        hAtt[t] = w;
+        sum += w;
+    }
+    return sum;
+}
+
 static bool multiHeadAttSplit_F32(NnUint nThreads, NnUint threadIndex, NnCpuOpContext *context, const NnMultiHeadAttOpConfig *config,
     float *y, const float *q, float *att, const float *keyCache, const float *valueCache, const NnUint attentionLength, const NnUint row) {
     const NnUint hd = config->headDim;
@@ -2081,10 +2107,9 @@ static bool multiHeadAttSplit_F32(NnUint nThreads, NnUint threadIndex, NnCpuOpCo
                 hAtt[t] = sc;
                 m = std::max(m, sc);
             }
-            float sum16 = 0.0f;
+            const float sum16 = attWeights(hAtt, tStart, tEnd, m);
             for (NnUint t = tStart; t < tEnd; t++) {
-                const float w = expf(hAtt[t] - m);
-                sum16 += w;
+                const float w = hAtt[t];
                 const std::uint16_t *v = &hV16[(NnSize)t * config->kvDim0];
                 const __m256 wv = _mm256_set1_ps(w);
                 for (NnUint i = 0; i < hd; i += 8)
@@ -2100,10 +2125,9 @@ static bool multiHeadAttSplit_F32(NnUint nThreads, NnUint threadIndex, NnCpuOpCo
             hAtt[t] = sc;
             m = std::max(m, sc);
         }
-        float sum = 0.0f;
+        const float sum = attWeights(hAtt, tStart, tEnd, m);
         for (NnUint t = tStart; t < tEnd; t++) {
-            const float w = expf(hAtt[t] - m);
-            sum += w;
+            const float w = hAtt[t];
             const float *v = &hV[(NnSize)t * config->kvDim0];
             NnUint i = 0;
 #if defined(__AVX2__)

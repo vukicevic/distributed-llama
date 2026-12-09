@@ -94,6 +94,11 @@ typedef struct {
     Timer *timer;
     NnUint totalTime[N_STEP_TYPES];
     unsigned long long *stepTime; // per-step wall time (us), only when timer != nullptr
+    // DLLAMA_THREAD_STATS=1: per step, summed over threads (TSC ticks): time from release to pickup, time in the op,
+    // and the longest op time of any thread
+    bool threadStats;
+    std::atomic<unsigned long long> *statLatency, *statWork, *statMaxWork, *statCount;
+    std::atomic<unsigned long long> releaseTsc;
     char pad0[64];
     std::atomic_uint currentStepIndex;
     char pad1[64];

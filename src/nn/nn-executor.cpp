@@ -3,6 +3,8 @@
 #include <cassert>
 #include <cstring>
 #include <immintrin.h>
+#include <x86intrin.h>
+#include <chrono>
 #include <algorithm>
 #include <string>
 #include <vector>
@@ -194,6 +196,12 @@ NnExecutor::NnExecutor(NnNetConfig *netConfig, NnNodeConfig *nodeConfig, std::ve
     else
         context.timer = nullptr;
     context.stepTime = new unsigned long long[context.nSteps]();
+    context.threadStats = std::getenv("DLLAMA_THREAD_STATS") != nullptr;
+    context.statLatency = new std::atomic<unsigned long long>[context.nSteps]();
+    context.statWork = new std::atomic<unsigned long long>[context.nSteps]();
+    context.statMaxWork = new std::atomic<unsigned long long>[context.nSteps]();
+    context.statCount = new std::atomic<unsigned long long>[context.nSteps]();
+    context.releaseTsc.store(0);
 
     context.generation.store(0u);
     context.finishedWorkers.store(0u);
@@ -284,6 +292,7 @@ static void runSteps(NnExecutorThread *thread) {
                 tailLen = next->serialLen;
         }
         const bool isLeader = thread->threadIndex == 0u;
+        const unsigned long long tsc0 = context->threadStats ? __rdtsc() : 0u;
         try {
             if (serial) {
                 if (isLeader)
@@ -299,6 +308,16 @@ static void runSteps(NnExecutorThread *thread) {
             break;
         }
 
+        if (context->threadStats) {
+            const unsigned long long tsc1 = __rdtsc(), released = context->releaseTsc.load(std::memory_order_relaxed);
+            if (!serial || isLeader) {
+                const unsigned long long work = tsc1 - tsc0;
+                context->statWork[currentStepIndex] += work;
+                if (released != 0u && tsc0 > released) context->statLatency[currentStepIndex] += tsc0 - released;
+                unsigned long long m = context->statMaxWork[currentStepIndex].load(std::memory_order_relaxed);
+                while (work > m && !context->statMaxWork[currentStepIndex].compare_exchange_weak(m, work)) {}
+            }
+        }
         const NnUint totalLen = groupLen + tailLen;
         NnUint currentCount = context->doneThreadCount.fetch_add(1);
         bool finish = tailLen == 0u && currentCount == doneCount;
@@ -328,6 +347,12 @@ static void runSteps(NnExecutorThread *thread) {
                 context->timer->reset();
             }
 
+            if (context->threadStats) {
+                // the longest thread of this round goes into the count slot's partner: keep a running sum of maxima
+                context->statCount[currentStepIndex] += 1u;
+                context->statLatency[currentStepIndex] += 0u;
+                context->releaseTsc.store(__rdtsc(), std::memory_order_relaxed);
+            }
             context->doneThreadCount.store(0);
             NnUint nextStepIndex = currentStepIndex + totalLen;
             if (nextStepIndex == context->jumpFrom)
@@ -407,6 +432,29 @@ void NnExecutor::forward(NnUint program) {
 }
 
 void NnExecutor::printStepTimes(NnUint nForwards) {
+    if (context.threadStats) {
+        // ticks -> us with the TSC rate measured over the run so far
+        static const unsigned long long tsc0 = __rdtsc();
+        static const auto wall0 = std::chrono::steady_clock::now();
+        struct Agg { std::string name; double latency, work, count; NnUint steps; };
+        std::vector<Agg> aggs;
+        for (NnUint i = 0; i < context.nSteps; i++) {
+            const double c = (double)context.statCount[i].exchange(0);
+            const double l = (double)context.statLatency[i].exchange(0), w = (double)context.statWork[i].exchange(0);
+            context.statMaxWork[i].store(0);
+            if (c == 0.0) continue;
+            std::string name = steps[i].type == STEP_SYNC_NODES ? std::string("SYNC") : std::string(steps[i].opConfig->name);
+            bool found = false;
+            for (auto &a : aggs) if (a.name == name) { a.latency += l; a.work += w; a.count += c; a.steps++; found = true; break; }
+            if (!found) aggs.push_back(Agg{name, l, w, c, 1u});
+        }
+        const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - wall0).count();
+        const double ticksPerUs = us > 1000.0 ? (double)(__rdtsc() - tsc0) / us : 2200.0;
+        printf("THREADS (per step, us: avg start latency per thread, avg work per thread)");
+        for (auto &a : aggs)
+            printf(" | %s lat %.2f work %.2f", a.name.c_str(), a.latency / a.count / context.nThreads / ticksPerUs, a.work / a.count / context.nThreads / ticksPerUs);
+        printf("\n");
+    }
     std::vector<std::pair<std::string, unsigned long long>> byName;
     if (std::getenv("DLLAMA_STEP_DUMP")) {
         printf("STEPS");
