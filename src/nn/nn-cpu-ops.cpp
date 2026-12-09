@@ -1184,16 +1184,26 @@ static void ropeLlama_F32(float* x, const float *cache, bool isQ, const NnUint p
 
     const float *posCache = &cache[pos * slice->sliceDim + shift];
 
-    for (NnUint i = iStart; i < iEnd; i += 2) {
+    NnUint i = iStart;
+#if defined(__AVX2__)
+    for (; i + 8u <= iEnd; i += 8u) {
+        const __m256 v = _mm256_loadu_ps(x + i);          // [v0, v1, v2, v3, v4, v5, v6, v7]
+        const __m256 c = _mm256_loadu_ps(posCache + i);   // [c0, s0, c1, s1, c2, s2, c3, s3]
+        const __m256 v_swap = _mm256_permute_ps(v, 0xB1); // [v1, v0, v3, v2, ...]
+        const __m256 cos_dup = _mm256_moveldup_ps(c);     // [c0, c0, c1, c1, ...]
+        const __m256 sin_dup = _mm256_movehdup_ps(c);     // [s0, s0, s1, s1, ...]
+        // addsub: even lanes = v*cos - v_swap*sin, odd lanes = v*cos + v_swap*sin
+        const __m256 res = _mm256_fmaddsub_ps(v, cos_dup, _mm256_mul_ps(v_swap, sin_dup));
+        _mm256_storeu_ps(x + i, res);
+    }
+#endif
+    for (; i < iEnd; i += 2) {
         const float fcr = posCache[i];
         const float fci = posCache[i + 1];
         const float v0 = x[i];
         const float v1 = x[i + 1];
-
-        float x0 = v0 * fcr - v1 * fci;
-        float x1 = v0 * fci + v1 * fcr;
-        x[i] = x0;
-        x[i + 1] = x1;
+        x[i] = v0 * fcr - v1 * fci;
+        x[i + 1] = v0 * fci + v1 * fcr;
     }
 }
 
@@ -1998,6 +2008,96 @@ bool fusedMergeAddNormCast_F32_Q80(NnCpuOpContext *contexts, NnUint nOps, NnUint
     return true;
 #else
     (void)contexts; (void)nOps; (void)batchSize;
+    return false;
+#endif
+}
+
+// Parallel fused [matmul_w1, matmul_w3, silu(w1), mul(w1, w3), cast(F32->Q80)]:
+// Each thread computes 32 rows (4 Q40x8 groups) of W1 and W3 into L1, runs AVX2 SiLU*W3, and quantizes to 1 Q80 block.
+bool fusedW13ActQ80_Q80_Q40x8_Q80(NnCpuOpContext *contexts, NnUint nThreads, NnUint threadIndex, NnUint batchSize) {
+#if defined(__AVX2__) && defined(__F16C__)
+    if (batchSize != 1u) return false;
+    const NnCpuOpContext &cw1 = contexts[0];
+    const NnCpuOpContext &cw3 = contexts[1];
+    const NnCpuOpContext &ccast = contexts[4];
+    if (!cw1.isMatmul || !cw1.weightRepacked || !cw3.isMatmul || !cw3.weightRepacked) return false;
+    if (cw1.input[0] != cw3.input[0] || cw1.weightSize.x != cw3.weightSize.x || cw1.weightSize.y != cw3.weightSize.y) return false;
+    const NnMatmulOpConfig *m1 = (const NnMatmulOpConfig *)cw1.opConfig;
+    const NnMatmulOpConfig *m3 = (const NnMatmulOpConfig *)cw3.opConfig;
+    if (m1->nExperts != 0u || m3->nExperts != 0u) return false;
+    const NnUint d = cw1.weightSize.x;
+    if (d % 32u != 0u || ccast.outputSize.floatType != F_Q80 || ccast.outputSize.x != d) return false;
+
+    const NnUint nBlocksOut = d / 32u;
+    SPLIT_THREADS(bStart, bEnd, nBlocksOut, nThreads, threadIndex);
+    if (bStart >= bEnd) return true;
+
+    const NnBlockQ80 *x = (const NnBlockQ80 *)cw1.input[0];
+    const NnUint nb = cw1.weightSize.y / Q80_BLOCK_SIZE;
+    float xdStack[1024];
+    int32_t xbiasStack[1024];
+    std::vector<float> xdHeap;
+    std::vector<int32_t> xbiasHeap;
+    float *xd = xdStack;
+    int32_t *xbias = xbiasStack;
+    if (nb > 1024u) {
+        xdHeap.resize(nb);
+        xbiasHeap.resize(nb);
+        xd = xdHeap.data();
+        xbias = xbiasHeap.data();
+    }
+    for (NnUint j = 0u; j < nb; j++) {
+        xd[j] = CONVERT_F16_TO_F32(x[j].d);
+        xbias[j] = q80BlockSum8_avx2(&x[j]);
+    }
+
+    const NnBlockQ40x8 *w1 = (const NnBlockQ40x8 *)cw1.weight;
+    const NnBlockQ40x8 *w3 = (const NnBlockQ40x8 *)cw3.weight;
+    NnBlockQ80 *outQ = (NnBlockQ80 *)ccast.output[0];
+    const __m256 ones = _mm256_set1_ps(1.0f);
+    const __m256 zero = _mm256_setzero_ps();
+    const __m256 absMask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+    const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+
+    float buf1[32], buf3[32];
+    for (NnUint b = bStart; b < bEnd; b++) {
+        const NnUint g0 = b * 4u;
+        // Write into local 32-float buffers (offset trick: pass buf - g0*8)
+        matmulRepackedCore_Q80_Q40x8_F32(buf1 - (NnSize)g0 * 8u, x, xd, xbias, w1, nb, g0, g0 + 4u);
+        matmulRepackedCore_Q80_Q40x8_F32(buf3 - (NnSize)g0 * 8u, x, xd, xbias, w3, nb, g0, g0 + 4u);
+
+        __m256 v[4];
+        for (int t = 0; t < 4; t++) {
+            const __m256 a = _mm256_loadu_ps(buf1 + t * 8);
+            const __m256 c = _mm256_loadu_ps(buf3 + t * 8);
+            const __m256 denom = _mm256_add_ps(ones, expf_avx2(_mm256_sub_ps(zero, a)));
+            // Fast reciprocal + 1 Newton-Raphson step (~23 bits accuracy, avoids 14-cyc vdivps)
+            __m256 r = _mm256_rcp_ps(denom);
+            r = _mm256_mul_ps(r, _mm256_fnmadd_ps(denom, r, _mm256_set1_ps(2.0f)));
+            v[t] = _mm256_mul_ps(_mm256_mul_ps(a, r), c);
+        }
+        __m256 m01 = _mm256_max_ps(_mm256_and_ps(v[0], absMask), _mm256_and_ps(v[1], absMask));
+        __m256 m23 = _mm256_max_ps(_mm256_and_ps(v[2], absMask), _mm256_and_ps(v[3], absMask));
+        __m256 maxAbs = _mm256_max_ps(m01, m23);
+        __m128 m128 = _mm_max_ps(_mm256_extractf128_ps(maxAbs, 1), _mm256_castps256_ps128(maxAbs));
+        m128 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
+        m128 = _mm_max_ss(m128, _mm_shuffle_ps(m128, m128, _MM_SHUFFLE(1, 1, 1, 1)));
+        const float amax = _mm_cvtss_f32(m128);
+        const float dScale = amax / 127.0f;
+        const float id = (dScale != 0.0f) ? 1.0f / dScale : 0.0f;
+        outQ[b].d = CONVERT_F32_TO_F16(dScale);
+        const __m256 idVec = _mm256_set1_ps(id);
+        const __m256i i0 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v[0], idVec), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        const __m256i i1 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v[1], idVec), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        const __m256i i2 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v[2], idVec), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        const __m256i i3 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v[3], idVec), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        const __m256i p01 = _mm256_packs_epi32(i0, i1);
+        const __m256i p23 = _mm256_packs_epi32(i2, i3);
+        _mm256_storeu_si256((__m256i *)outQ[b].qs, _mm256_permutevar8x32_epi32(_mm256_packs_epi16(p01, p23), perm));
+    }
+    return true;
+#else
+    (void)contexts; (void)nThreads; (void)threadIndex; (void)batchSize;
     return false;
 #endif
 }

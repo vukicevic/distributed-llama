@@ -599,15 +599,9 @@ std::unique_ptr<LlmGraph> LlamaLlmModel::buildGraph(
         end.addOp(
             OP_MATMUL, "final_matmul_logits", 0,
             pointerBatchConfig(SRC_BUFFER, yqBufferIndex),
-            pointerBatchConfig(SRC_BUFFER, logitsSliceBufferIndex),
+            pointerBatchedSliceConfig(SRC_PIPE, n.outputPipeIndex),
             size2D(h->weightType, n.wclsSlice.n, n.wclsSlice.d0),
             NnMatmulOpConfig{});
-        end.addOp(
-            OP_CAST, "final_cast_logits", 0,
-            pointerBatchConfig(SRC_BUFFER, logitsSliceBufferIndex),
-            pointerBatchedSliceConfig(SRC_PIPE, n.outputPipeIndex),
-            size0(),
-            NnCastOpCodeConfig{});
         end.addSync(n.outputPipeIndex, SYNC_NODE_SLICES_EXCEPT_ROOT);
 
         nodeBuilder.addSegment(end.build());

@@ -15,6 +15,9 @@
 #include <vector>
 #include <algorithm>
 #include <chrono>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 static void inference(AppInferenceContext *context) {
     if (context->args->prompt == nullptr)
@@ -119,16 +122,36 @@ static void inference(AppInferenceContext *context) {
             // workers sent (best value, global index, second best value) at the start of their slices
             const NnUint scanLen = compactLogits ? vocab / nNodes : vocab;
             NnUint best = 0u;
+            float bestValue = l[0];
             float second = -1e30f;
-            for (NnUint i = 1u; i < scanLen; i++) {
-                if (l[i] > l[best]) {
-                    second = l[best];
-                    best = i;
-                } else if (l[i] > second) {
-                    second = l[i];
+            NnUint i = 0u;
+#if defined(__AVX2__)
+            if (scanLen >= 16u) {
+                __m256 vmax = _mm256_loadu_ps(l);
+                __m256i vidx = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+                const __m256i vstep = _mm256_set1_epi32(8);
+                __m256i vcur = vidx;
+                for (i = 8u; i + 8u <= scanLen; i += 8u) {
+                    vcur = _mm256_add_epi32(vcur, vstep);
+                    const __m256 v = _mm256_loadu_ps(l + i);
+                    const __m256 cmp = _mm256_cmp_ps(v, vmax, _CMP_GT_OQ);
+                    vmax = _mm256_blendv_ps(vmax, v, cmp);
+                    vidx = _mm256_blendv_epi8(vidx, vcur, _mm256_castps_si256(cmp));
+                }
+                float vals[8]; int idxs[8];
+                _mm256_storeu_ps(vals, vmax);
+                _mm256_storeu_si256((__m256i *)idxs, vidx);
+                bestValue = vals[0]; best = (NnUint)idxs[0];
+                for (int t = 1; t < 8; t++) {
+                    if (vals[t] > bestValue) { second = bestValue; bestValue = vals[t]; best = (NnUint)idxs[t]; }
+                    else if (vals[t] > second) { second = vals[t]; }
                 }
             }
-            float bestValue = l[best];
+#endif
+            for (; i < scanLen; i++) {
+                if (l[i] > bestValue) { second = bestValue; bestValue = l[i]; best = i; }
+                else if (l[i] > second && i != best) { second = l[i]; }
+            }
             if (compactLogits) {
                 for (NnUint w = 1u; w < nNodes; w++) {
                     const float v = l[w * scanLen], idx = l[w * scanLen + 1u], s2 = l[w * scanLen + 2u];

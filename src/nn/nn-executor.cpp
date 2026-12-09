@@ -206,6 +206,7 @@ NnExecutor::NnExecutor(NnNetConfig *netConfig, NnNodeConfig *nodeConfig, std::ve
 
     context.generation.store(0u);
     context.finishedWorkers.store(0u);
+    context.sleepingWorkers.store(0u);
     context.shutdown = false;
     threads = new NnExecutorThread[netExecution->nThreads];
     for (NnUint threadIndex = 0; threadIndex < netExecution->nThreads; threadIndex++) {
@@ -282,31 +283,74 @@ static void runSteps(NnExecutorThread *thread) {
             break;
 
         NnExecutorStep *step = &context->steps[currentStepIndex];
+        const bool isLeader = thread->threadIndex == 0u;
         const bool serial = context->fuseSerial && step->serialLen > 1u;
-        const NnUint groupLen = serial ? step->serialLen : step->parallelLen;
-        // tiny ops right after this step: thread 0 runs them once every thread has finished the step, which saves
-        // the hand-off of a separate step
+        NnUint groupLen = serial ? step->serialLen : step->parallelLen;
+        bool fusedW13 = false;
+        bool fusedSyncSerial = false;
+        // 1. Fuse [W1, W3, SILU, MUL, CAST(Q80)] into a single parallel step (no barrier, parallel silu*mul->Q80)
+        if (context->fuseSerial && !serial && step->parallelLen == 2u &&
+            currentStepIndex + 5u <= context->stepEnd &&
+            step[0].type == STEP_EXECUTE_OP && step[2].type == STEP_EXECUTE_OP &&
+            step[3].type == STEP_EXECUTE_OP && step[4].type == STEP_EXECUTE_OP &&
+            step[2].opConfig->code == OP_SILU && step[3].opConfig->code == OP_MUL &&
+            step[4].opConfig->code == OP_CAST && !step[2].entry && !step[3].entry && !step[4].entry &&
+            step[0].segment == step[4].segment && step[0].arg0 + 4u == step[4].arg0) {
+            fusedW13 = true;
+            groupLen = 5u;
+        }
+        // 2. Collapse local-board SYNC + following serial chain into 1 leader step (saves 25 barriers/tok!)
+        if (context->fuseSerial && step->type == STEP_SYNC_NODES &&
+            context->synchronizer->isSingleThreadSync() &&
+            currentStepIndex + 1u < context->stepEnd &&
+            step[1].type == STEP_EXECUTE_OP && step[1].tiny && !step[1].entry) {
+            fusedSyncSerial = true;
+            groupLen = 1u + step[1].serialLen;
+        }
+        // 3. Fold single tiny cast right after OP_MULTIHEAD_ATT (block_cast_y2) into the finishing thread (saves 12 barriers/tok!)
         NnUint tailLen = 0u;
-        if (context->fuseSerial && context->fuseTail && !serial && currentStepIndex + groupLen < context->nSteps) {
+        bool finishRunsTail = false;
+        if (context->fuseSerial && !serial && !fusedW13 && !fusedSyncSerial &&
+            step->type == STEP_EXECUTE_OP && step->opConfig->code == OP_MULTIHEAD_ATT &&
+            currentStepIndex + groupLen < context->stepEnd &&
+            step[groupLen].type == STEP_EXECUTE_OP && step[groupLen].opConfig->code == OP_CAST &&
+            step[groupLen].serialLen == 1u && !step[groupLen].entry) {
+            tailLen = 1u;
+            finishRunsTail = true;
+        } else if (context->fuseSerial && context->fuseTail && !serial && !fusedW13 && !fusedSyncSerial &&
+                   currentStepIndex + groupLen < context->stepEnd) {
             const NnExecutorStep *next = &step[groupLen];
             if (next->type == STEP_EXECUTE_OP && next->tiny && !next->entry)
                 tailLen = next->serialLen;
         }
-        const bool isLeader = thread->threadIndex == 0u;
         const unsigned long long tsc0 = context->threadStats ? __rdtsc() : 0u;
+        auto runSerialOps = [&](NnExecutorStep *base, NnUint len) {
+            const bool fused = len == 4u &&
+                base[0].opConfig->code == OP_MERGE_ADD && base[1].opConfig->code == OP_INV_RMS &&
+                base[2].opConfig->code == OP_RMS_NORM && base[3].opConfig->code == OP_CAST &&
+                base[0].segment == base[3].segment && base[0].arg0 + 3u == base[3].arg0 &&
+                base[0].segment->forwardSerialChain(base[0].arg0, 4u, context->batchSize);
+            if (!fused) {
+                for (NnUint k = 0u; k < len; k++)
+                    base[k].segment->forward(base[k].arg0, 1u, 0u, context->batchSize);
+            }
+        };
         try {
-            if (serial) {
+            if (fusedSyncSerial) {
                 if (isLeader) {
-                    const bool fused = groupLen == 4u &&
-                        step[0].opConfig->code == OP_MERGE_ADD && step[1].opConfig->code == OP_INV_RMS &&
-                        step[2].opConfig->code == OP_RMS_NORM && step[3].opConfig->code == OP_CAST &&
-                        step[0].segment == step[3].segment && step[0].arg0 + 3u == step[3].arg0 &&
-                        step[0].segment->forwardSerialChain(step[0].arg0, 4u, context->batchSize);
-                    if (!fused) {
-                        for (NnUint k = 0u; k < groupLen; k++)
-                            step[k].segment->forward(step[k].arg0, 1u, 0u, context->batchSize);
-                    }
+                    context->synchronizer->sync(step[0].arg0, nThreads, 0u);
+                    runSerialOps(&step[1], groupLen - 1u);
                 }
+            } else if (fusedW13) {
+                if (!step[0].segment->forwardW13ActQ80(step[0].arg0, nThreads, thread->threadIndex, context->batchSize)) {
+                    // fallback
+                    executeStep(&step[0], nThreads, thread, context);
+                    executeStep(&step[1], nThreads, thread, context);
+                    groupLen = 2u;
+                }
+            } else if (serial) {
+                if (isLeader)
+                    runSerialOps(step, groupLen);
             } else if (groupLen > 1u && step[0].type == STEP_EXECUTE_OP &&
                        step[0].segment == step[groupLen - 1u].segment &&
                        step[0].arg0 + groupLen - 1u == step[groupLen - 1u].arg0 &&
@@ -324,7 +368,7 @@ static void runSteps(NnExecutorThread *thread) {
 
         if (context->threadStats) {
             const unsigned long long tsc1 = __rdtsc(), released = context->releaseTsc.load(std::memory_order_relaxed);
-            if (!serial || isLeader) {
+            if ((!serial && !fusedSyncSerial) || isLeader) {
                 const unsigned long long work = tsc1 - tsc0;
                 context->statWork[currentStepIndex] += work;
                 if (released != 0u && tsc0 > released) context->statLatency[currentStepIndex] += tsc0 - released;
@@ -333,9 +377,19 @@ static void runSteps(NnExecutorThread *thread) {
             }
         }
         const NnUint totalLen = groupLen + tailLen;
-        NnUint currentCount = context->doneThreadCount.fetch_add(1);
-        bool finish = tailLen == 0u && currentCount == doneCount;
-        if (tailLen > 0u && isLeader) {
+        NnUint currentCount = context->doneThreadCount.fetch_add(1u, std::memory_order_acq_rel);
+        bool finish = (tailLen == 0u || finishRunsTail) && currentCount == doneCount;
+        if (finishRunsTail && finish) {
+            // The last thread of attention already has y hot in its L1d cache -> quantize directly!
+            try {
+                for (NnUint k = groupLen; k < totalLen; k++)
+                    step[k].segment->forward(step[k].arg0, 1u, 0u, context->batchSize);
+            } catch (const std::runtime_error &e) {
+                context->isAlive.store(false);
+                printf("🚨 Execution error: %s\n", e.what());
+                break;
+            }
+        } else if (tailLen > 0u && !finishRunsTail && isLeader) {
             while (context->doneThreadCount.load(std::memory_order_acquire) != nThreads && context->isAlive.load(std::memory_order_relaxed))
                 cpuRelax();
             if (!context->isAlive.load())
@@ -395,7 +449,9 @@ static void workerLoop(NnExecutorThread *thread) {
         }
         if (context->generation.load(std::memory_order_acquire) == seen) {
             std::unique_lock<std::mutex> lock(context->mutex);
-            context->cond.wait(lock, [&] { return context->generation.load() != seen; });
+            context->sleepingWorkers.fetch_add(1u, std::memory_order_release);
+            context->cond.wait(lock, [&] { return context->generation.load(std::memory_order_acquire) != seen; });
+            context->sleepingWorkers.fetch_sub(1u, std::memory_order_release);
         }
         seen = context->generation.load(std::memory_order_acquire);
         if (context->shutdown)
@@ -420,9 +476,9 @@ void NnExecutor::forward(NnUint program) {
     }
 
     NnUint nThreads = netExecution->nThreads;
-    context.isAlive.exchange(true);
-    context.currentStepIndex.exchange(0);
-    context.doneThreadCount.exchange(0);
+    context.isAlive.store(true, std::memory_order_relaxed);
+    context.currentStepIndex.store(0u, std::memory_order_relaxed);
+    context.doneThreadCount.store(0u, std::memory_order_relaxed);
     context.batchSize = netExecution->batchSize;
     context.fuseSerial = netExecution->batchSize <= context.fuseMaxBatch;
 
@@ -431,12 +487,14 @@ void NnExecutor::forward(NnUint program) {
         context.timer->reset();
     }
 
-    context.finishedWorkers.store(0u);
-    {
+    context.finishedWorkers.store(0u, std::memory_order_relaxed);
+    if (context.sleepingWorkers.load(std::memory_order_acquire) > 0u) {
         std::lock_guard<std::mutex> lock(context.mutex);
         context.generation.fetch_add(1u, std::memory_order_release);
+        context.cond.notify_all();
+    } else {
+        context.generation.fetch_add(1u, std::memory_order_release);
     }
-    context.cond.notify_all();
     runSteps(&threads[0]);
     while (context.finishedWorkers.load(std::memory_order_acquire) != nThreads - 1u)
         cpuRelax();

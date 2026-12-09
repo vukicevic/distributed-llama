@@ -3,6 +3,9 @@
 #include <cstdlib>
 #include <cstdio>
 #include <atomic>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 #include <chrono>
 #ifdef _WIN32
 #include <winsock2.h>
@@ -1231,17 +1234,37 @@ static bool syncOnBoard(NnNetwork *network, NnNetExecution *execution, NnNetConf
                     float *slice = (float *)mine;
                     const NnSize n = sliceBytes / sizeof(float);
                     NnSize best = 0;
+                    float bestVal = slice[0];
                     float second = -1e30f;
-                    for (NnSize k = 1; k < n; k++) {
-                        if (slice[k] > slice[best]) {
-                            second = slice[best];
-                            best = k;
-                        } else if (slice[k] > second) {
-                            second = slice[k];
+                    NnSize k = 0;
+#if defined(__AVX2__)
+                    if (n >= 16u) {
+                        __m256 vmax = _mm256_loadu_ps(slice);
+                        __m256i vidx = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+                        const __m256i vstep = _mm256_set1_epi32(8);
+                        __m256i vcur = vidx;
+                        for (k = 8u; k + 8u <= n; k += 8u) {
+                            vcur = _mm256_add_epi32(vcur, vstep);
+                            const __m256 v = _mm256_loadu_ps(slice + k);
+                            const __m256 cmp = _mm256_cmp_ps(v, vmax, _CMP_GT_OQ);
+                            vmax = _mm256_blendv_ps(vmax, v, cmp);
+                            vidx = _mm256_blendv_epi8(vidx, vcur, _mm256_castps_si256(cmp));
+                        }
+                        float vals[8]; int idxs[8];
+                        _mm256_storeu_ps(vals, vmax);
+                        _mm256_storeu_si256((__m256i *)idxs, vidx);
+                        bestVal = vals[0]; best = (NnSize)idxs[0];
+                        for (int t = 1; t < 8; t++) {
+                            if (vals[t] > bestVal) { second = bestVal; bestVal = vals[t]; best = (NnSize)idxs[t]; }
+                            else if (vals[t] > second) { second = vals[t]; }
                         }
                     }
-                    const float value = slice[best];
-                    slice[0] = value;
+#endif
+                    for (; k < n; k++) {
+                        if (slice[k] > bestVal) { second = bestVal; bestVal = slice[k]; best = k; }
+                        else if (slice[k] > second && k != best) { second = slice[k]; }
+                    }
+                    slice[0] = bestVal;
                     slice[1] = (float)(n * me + best);
                     slice[2] = second;
                     sendBytes = 3u * sizeof(float);
@@ -1287,6 +1310,10 @@ NnNetworkNodeSynchronizer::NnNetworkNodeSynchronizer(NnNetwork *network, NnNetEx
     this->execution = execution;
     this->netConfig = netConfig;
     this->nodeConfig = nodeConfig;
+}
+
+bool NnNetworkNodeSynchronizer::isSingleThreadSync() {
+    return network->boardReady();
 }
 
 void NnNetworkNodeSynchronizer::sync(NnUint segmentIndex, NnUint nThreads, NnUint threadIndex) {

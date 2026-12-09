@@ -17,6 +17,7 @@ public:
     virtual void forward(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize) = 0;
     virtual bool forwardGroup(NnUint opIndex, NnUint nOps, NnUint nThreads, NnUint threadIndex, NnUint batchSize) { return false; }
     virtual bool forwardSerialChain(NnUint opIndex, NnUint nOps, NnUint batchSize) { return false; }
+    virtual bool forwardW13ActQ80(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize) { return false; }
     // called by one thread after every thread has finished the op
     virtual void afterForward(NnUint opIndex, NnUint batchSize) {}
 };
@@ -32,6 +33,7 @@ class NnNodeSynchronizer {
 public:
     virtual ~NnNodeSynchronizer() {};
     virtual void sync(NnUint segmentIndex, NnUint nThreads, NnUint threadIndex) = 0;
+    virtual bool isSingleThreadSync() { return false; }
 };
 
 class NnFakeNodeSynchronizer : public NnNodeSynchronizer {
@@ -113,6 +115,8 @@ typedef struct {
     char pad4[64];
     std::atomic_uint finishedWorkers;
     char pad5[64];
+    std::atomic_uint sleepingWorkers;
+    char pad6[64];
     bool shutdown;
     std::mutex mutex;
     std::condition_variable cond;
