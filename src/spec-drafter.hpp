@@ -1,0 +1,174 @@
+#ifndef SPEC_DRAFTER_HPP
+#define SPEC_DRAFTER_HPP
+
+#include <algorithm>
+#include <cstdlib>
+#include <vector>
+#include "app.hpp"
+#include "graphs/qwen4-graph.hpp"
+#include "nn/nn-network.hpp"
+
+// Speculative decoding for a server loop: drafts tokens (prompt lookup, and the model's own draft block when the
+// graph has one), verifies them in one batched forward and returns the tokens the model itself would have produced.
+// Greedy decoding compares the draft with the argmax; with sampling, every row is sampled and a draft token is
+// accepted when the sample equals it, so the output distribution is unchanged.
+class SpecDrafter {
+public:
+    std::vector<int> hist; // tokens of the context so far, for the prompt lookup
+    NnUint nForwards, nDrafted, nAccepted, nTokens;
+
+    SpecDrafter(RootLlmInference *inference, NnNetwork *network, LlmHeader *header, AppCliArgs *args, Sampler *sampler) {
+        this->inference = inference;
+        this->header = header;
+        this->sampler = sampler;
+        this->greedy = args->temperature == 0.0f;
+        this->nBatches = args->nBatches;
+        this->nNodes = network != nullptr ? network->nSockets + 1u : 1u;
+        this->compactLogits = logitsArgmaxEnabled() && network != nullptr;
+        if (logitsArgmaxEnabled() && !greedy)
+            throw std::runtime_error("DLLAMA_ARGMAX_LOGITS=1 requires --temperature 0");
+        maxDraft = args->specDraft;
+        if (header->magic == LLM_MAGIC_QWEN35)
+            maxDraft = 0u; // its recurrent state cannot be rolled back
+        if (header->magic == LLM_MAGIC_QWEN4)
+            maxDraft = std::min(maxDraft, QWEN4_REPLAY_DEPTH - 1u);
+        mtpDraft = 0u;
+        if (maxDraft > 0u && header->magic == LLM_MAGIC_QWEN4 && qwen4HasMtp(header)) {
+            const char *env = std::getenv("DLLAMA_MTP_DRAFT");
+            mtpDraft = std::min(env != nullptr ? (NnUint)std::atoi(env) : maxDraft, maxDraft);
+        }
+        const char *margin = std::getenv("DLLAMA_MTP_MARGIN");
+        mtpMinMargin = margin != nullptr ? (float)std::atof(margin) : 1.5f;
+        nForwards = nDrafted = nAccepted = nTokens = 0u;
+    }
+
+    // also used without drafts when the workers send compact logits, which only argmax() can read
+    bool enabled() const { return maxDraft > 0u || compactLogits; }
+
+    // Feeds `token` at `pos` and writes the next tokens (at least one, at most maxNew) to out.
+    // The caller adds the tokens it keeps to hist.
+    void step(NnUint pos, int token, NnUint maxNew, std::vector<int> &out) {
+        draft.clear();
+        const NnUint limit = std::min(std::min(maxDraft, nBatches - 1u), maxNew > 0u ? maxNew - 1u : 0u);
+        lookup(limit);
+        if (mtpDraft > 0u && limit > 0u) {
+            // Step i runs at position pos + i: it reads the residual of the position before and token i.
+            // A lookup draft is kept only if the draft block predicts the same first token.
+            const std::vector<int> found(draft);
+            draft.clear();
+            int input = token;
+            inference->setProgram(1u);
+            inference->setBatchSize(1u);
+            for (NnUint i = 0; i < std::min(mtpDraft, limit); i++) {
+                inference->setPosition(pos + i);
+                inference->setToken(0, input);
+                inference->forward();
+                input = argmax(0u);
+                if (i == 0u && !found.empty() && found[0] == input) {
+                    draft = found;
+                    break;
+                }
+                if (margin < mtpMinMargin)
+                    break;
+                draft.push_back(input);
+            }
+            inference->setProgram(0u);
+        }
+        const NnUint batch = 1u + (NnUint)draft.size();
+        inference->setBatchSize(batch);
+        inference->setPosition(pos);
+        inference->setToken(0, token);
+        for (NnUint i = 0; i < draft.size(); i++)
+            inference->setToken(i + 1u, draft[i]);
+        inference->forward();
+        inference->setBatchSize(1u);
+
+        out.clear();
+        NnUint a = 0u;
+        for (;;) {
+            const int next = pick(a);
+            out.push_back(next);
+            if (a < draft.size() && draft[a] == next)
+                a++;
+            else
+                break;
+        }
+        nForwards++;
+        nDrafted += draft.size();
+        nAccepted += a;
+        nTokens += out.size();
+    }
+
+private:
+    RootLlmInference *inference;
+    LlmHeader *header;
+    Sampler *sampler;
+    bool greedy;
+    bool compactLogits;
+    NnUint nBatches;
+    NnUint nNodes;
+    NnUint maxDraft;
+    NnUint mtpDraft;
+    float mtpMinMargin;
+    float margin; // best logit minus the runner-up, set by argmax()
+    std::vector<int> draft;
+
+    // the tokens that followed the latest earlier occurrence of the last n tokens
+    void lookup(NnUint limit) {
+        static const int minMatch = std::getenv("DLLAMA_SPEC_MIN_MATCH") ? std::atoi(std::getenv("DLLAMA_SPEC_MIN_MATCH")) : 2;
+        static const int maxMatch = std::getenv("DLLAMA_SPEC_MAX_MATCH") ? std::atoi(std::getenv("DLLAMA_SPEC_MAX_MATCH")) : 4;
+        const long len = (long)hist.size();
+        for (int n = maxMatch; n >= minMatch && draft.empty() && limit > 0u; n--) {
+            if (len < n + 1) continue;
+            for (long i = len - n - 1; i >= 0; i--) {
+                bool match = true;
+                for (int j = 0; j < n && match; j++)
+                    match = hist[i + j] == hist[len - n + j];
+                if (!match) continue;
+                for (long j = i + n; j < len && draft.size() < limit; j++)
+                    draft.push_back(hist[j]);
+                break;
+            }
+        }
+    }
+
+    int argmax(NnUint row) {
+        const NnUint vocab = header->vocabSize;
+        const float *l = inference->outputPipe + (NnSize)row * vocab;
+        // with compact logits the workers sent (best value, global index, second best value) in their slices
+        const NnUint scanLen = compactLogits ? vocab / nNodes : vocab;
+        NnUint best = 0u;
+        float second = -1e30f;
+        for (NnUint i = 1u; i < scanLen; i++) {
+            if (l[i] > l[best]) {
+                second = l[best];
+                best = i;
+            } else if (l[i] > second) {
+                second = l[i];
+            }
+        }
+        float bestValue = l[best];
+        if (compactLogits) {
+            for (NnUint w = 1u; w < nNodes; w++) {
+                const float v = l[w * scanLen], idx = l[w * scanLen + 1u], s2 = l[w * scanLen + 2u];
+                if (v > bestValue) {
+                    second = std::max(bestValue, std::max(second, s2));
+                    bestValue = v;
+                    best = (NnUint)idx;
+                } else {
+                    second = std::max(second, v);
+                }
+            }
+        }
+        margin = bestValue - second;
+        return (int)best;
+    }
+
+    int pick(NnUint row) {
+        if (greedy)
+            return argmax(row);
+        return sampler->sample(inference->outputPipe + (NnSize)row * header->vocabSize);
+    }
+};
+
+#endif

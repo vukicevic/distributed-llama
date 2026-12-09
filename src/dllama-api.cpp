@@ -10,6 +10,7 @@
 
 #include "tokenizer.hpp"
 #include "app.hpp"
+#include "spec-drafter.hpp"
 #include "http.hpp"
 #include "json.hpp"
 #include "dllama-api.hpp"
@@ -160,9 +161,13 @@ private:
     ChatTemplateGenerator *templateGenerator;
     NaiveCache naiveCache;
     std::mutex inferenceMutex;
+    SpecDrafter *drafter;
+    pos_t statePos; // position the model state is at (after the last request)
 
 public:
-    ApiServer(RootLlmInference *inference, Tokenizer *tokenizer, Sampler *sampler, AppCliArgs *args, LlmHeader *header, EosDetector *eosDetector, ChatTemplateGenerator *templateGenerator) {
+    ApiServer(RootLlmInference *inference, Tokenizer *tokenizer, Sampler *sampler, AppCliArgs *args, LlmHeader *header, EosDetector *eosDetector, ChatTemplateGenerator *templateGenerator, SpecDrafter *drafter) {
+        this->drafter = drafter;
+        this->statePos = 0;
         this->inference = inference;
         this->tokenizer = tokenizer;
         this->sampler = sampler;
@@ -179,6 +184,12 @@ public:
         pos_t startPos = 0;
         std::vector<ChatMessage> deltaPrompt = params.messages;
         naiveCache.resolveDeltaPrompt(deltaPrompt, startPos);
+        if ((header->magic == LLM_MAGIC_QWEN35 || header->magic == LLM_MAGIC_QWEN4) && startPos != 0 && startPos != statePos) {
+            // the recurrent state of these models cannot go back to an earlier position: evaluate from the start
+            naiveCache.clear();
+            deltaPrompt = params.messages;
+            startPos = 0;
+        }
 
         size_t nInputItems = deltaPrompt.size();
         std::unique_ptr<ChatItem[]> inputItemsPtr(new ChatItem[nInputItems]);
@@ -223,6 +234,12 @@ public:
         printf("(%d tokens)\033\n[0m🔸", promptEndPos - startPos);
         fflush(stdout);
 
+        if (drafter->enabled()) {
+            if (drafter->hist.size() > (size_t)startPos)
+                drafter->hist.resize(startPos);
+            drafter->hist.insert(drafter->hist.end(), promptTokens, promptTokens + nPromptTokens);
+        }
+
         NnUint pos = startPos;
         int token;
         for (NnUint i = 0; ;) {
@@ -250,15 +267,10 @@ public:
         tokenizer->resetDecoder();
         eosDetector->reset();
 
-        for (; pos < maxPredPos;) {
-            inference->setPosition(pos);
-            inference->setToken(0, token);
-            inference->forward();
-
-            token = sampler->sample(inference->outputPipe);
-
-            char *piece = tokenizer->decode(token);
-            EosDetectorType eosType = eosDetector->append(token, piece);
+        // returns true at the end of the reply
+        const auto emit = [&](int nextToken) -> bool {
+            char *piece = tokenizer->decode(nextToken);
+            EosDetectorType eosType = eosDetector->append(nextToken, piece);
 
             if (piece != nullptr) {
                 printf("%s", piece);
@@ -275,9 +287,37 @@ public:
                 }
                 eosDetector->reset();
             }
-            pos++;
-            if (eosType == EOS) break;
+            return eosType == EOS;
+        };
+
+        if (drafter->enabled()) {
+            // several tokens per forward; the ones after the end of the reply are dropped
+            std::vector<int> nextTokens;
+            bool isEnd = false;
+            while (pos < maxPredPos && !isEnd) {
+                drafter->step(pos, token, maxPredPos - pos, nextTokens);
+                for (size_t k = 0; k < nextTokens.size() && !isEnd; k++) {
+                    token = nextTokens[k];
+                    drafter->hist.push_back(token);
+                    pos++;
+                    isEnd = emit(token);
+                }
+            }
+            printf("\n🚀 %u tokens in %u forwards, %u of %u draft tokens accepted\n",
+                drafter->nTokens, drafter->nForwards, drafter->nAccepted, drafter->nDrafted);
+            drafter->nTokens = drafter->nForwards = drafter->nAccepted = drafter->nDrafted = 0u;
+        } else {
+            for (; pos < maxPredPos;) {
+                inference->setPosition(pos);
+                inference->setToken(0, token);
+                inference->forward();
+
+                token = sampler->sample(inference->outputPipe);
+                pos++;
+                if (emit(token)) break;
+            }
         }
+        statePos = pos;
 
         ChatMessage reply("assistant", buffer);
         if (pos == header->seqLen) {
@@ -348,7 +388,8 @@ static void server(AppInferenceContext *context) {
     TokenizerChatStops stops(context->tokenizer);
     ChatTemplateGenerator templateGenerator(context->args->chatTemplateType, context->tokenizer->chatTemplate, stops.stops[0]);
     EosDetector eosDetector(stops.nStops, context->tokenizer->eosTokenIds.data(), stops.stops, stops.maxStopLength, stops.maxStopLength);
-    ApiServer api(context->inference, context->tokenizer, context->sampler, context->args, context->header, &eosDetector, &templateGenerator);
+    SpecDrafter drafter(context->inference, context->network, context->header, context->args, context->sampler);
+    ApiServer api(context->inference, context->tokenizer, context->sampler, context->args, context->header, &eosDetector, &templateGenerator, &drafter);
 
     if (strcmp(context->args->host, "0.0.0.0") == 0 ||
         strcmp(context->args->host, "127.0.0.1") == 0)
