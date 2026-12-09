@@ -1664,11 +1664,12 @@ void repackWeightIfPossible(NnCpuOpContext *context) {
                 NnBlockQ40x8 b;
                 for (NnUint r = 0u; r < 8u; r++)
                     b.d[r] = tmp[(NnSize)r * nBlocks + j].d;
-                for (NnUint i = 0u; i < 16u; i++) {
-                    std::uint64_t e;
-                    std::memcpy(&e, &tmp[(NnSize)(i % 8u) * nBlocks + j].qs[(i / 8u) * 8u], 8u);
-                    e ^= 0x8888888888888888ULL;
-                    std::memcpy(&b.qs[i * 8u], &e, 8u);
+                // AVX2-native layout: 4 x 32-byte vectors p[0..3], where dword r of p[c] holds
+                // the 4 raw unsigned nibble bytes (low=k[4c..4c+3], high=k[16+4c..16+4c+3]) of row r.
+                for (NnUint c = 0u; c < 4u; c++) {
+                    for (NnUint r = 0u; r < 8u; r++) {
+                        std::memcpy(&b.qs[c * 32u + r * 4u], &tmp[(NnSize)r * nBlocks + j].qs[c * 4u], 4u);
+                    }
                 }
                 std::memcpy(&out[j], &b, sizeof(b));
             }
@@ -1681,115 +1682,182 @@ void repackWeightIfPossible(NnCpuOpContext *context) {
 }
 
 #if defined(__AVX2__) && defined(__F16C__)
-static inline __m256i mulSumI8PairsAcc_avx2(const __m256i acc, const __m256i x, const __m256i y) {
-    const __m256i dot = _mm256_maddubs_epi16(_mm256_sign_epi8(x, x), _mm256_sign_epi8(y, x));
-    return _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_set1_epi16(1), dot));
+static inline int32_t q80BlockSum8_avx2(const NnBlockQ80 *x) {
+    const __m256i ones8 = _mm256_set1_epi8(1);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    const __m256i q = _mm256_loadu_si256((const __m256i *)x->qs);
+    const __m256i s16 = _mm256_maddubs_epi16(ones8, q);
+    const __m256i s32 = _mm256_madd_epi16(s16, ones16);
+    return horizontalSumI32_avx2(s32) << 3;
 }
 
-// Computes 8-row groups [start, end) of one matrix.
+// Computes 8-row groups [start, end) using unsigned [0..15] nibbles + precomputed 8*sum(x) bias.
+// All 8 vpmaddubsw outputs are summed in int16 (max |sum| <= 8*2*15*127 = 30480 < 32767 -> overflow-free),
+// cutting vpmaddwd from 8 to 1 and eliminating all vpshufb/vpsignb/vpblendd/vpermps overhead.
 static void matmulRepacked_Q80_Q40x8_F32(float *output, const NnBlockQ80 *x, const NnBlockQ40x8 *w, const NnUint n, const NnUint start, const NnUint end) {
     const NnUint nb = n / Q80_BLOCK_SIZE;
+    float xdStack[1024];
+    int32_t xbiasStack[1024];
+    std::vector<float> xdHeap;
+    std::vector<int32_t> xbiasHeap;
+    float *xd = xdStack;
+    int32_t *xbias = xbiasStack;
+    if (nb > 1024u) {
+        xdHeap.resize(nb);
+        xbiasHeap.resize(nb);
+        xd = xdHeap.data();
+        xbias = xbiasHeap.data();
+    }
+    for (NnUint j = 0u; j < nb; j++) {
+        xd[j] = CONVERT_F16_TO_F32(x[j].d);
+        xbias[j] = q80BlockSum8_avx2(&x[j]);
+    }
     const __m256i m4b = _mm256_set1_epi8(0x0F);
-    __m256i lut = _mm256_castsi128_si256(_mm_set_epi8(-1, -2, -3, -4, -5, -6, -7, -8, 7, 6, 5, 4, 3, 2, 1, 0));
-    lut = _mm256_permute2f128_si256(lut, lut, 0);
-    const __m256i finalPermute = _mm256_set_epi32(7, 5, 3, 1, 6, 4, 2, 0);
-    const __m128i changeMask = _mm_set_epi8(15, 14, 7, 6, 13, 12, 5, 4, 11, 10, 3, 2, 9, 8, 1, 0);
-    for (NnUint g = start; g < end; g++) {
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    NnUint g = start;
+    // Process 2 groups (16 rows) at a time to reuse x broadcasts and hide FMA latency with zero register spills
+    for (; g + 1u < end; g += 2u) {
+        const NnBlockQ40x8 *b0 = &w[(NnSize)g * nb];
+        const NnBlockQ40x8 *b1 = b0 + nb;
+        __m256 acc0 = _mm256_setzero_ps();
+        __m256 acc1 = _mm256_setzero_ps();
+        for (NnUint j = 0u; j < nb; j++) {
+            const int32_t *x32 = (const int32_t *)x[j].qs;
+            const __m256i xv0 = _mm256_set1_epi32(x32[0]);
+            const __m256i xv1 = _mm256_set1_epi32(x32[1]);
+            const __m256i xv2 = _mm256_set1_epi32(x32[2]);
+            const __m256i xv3 = _mm256_set1_epi32(x32[3]);
+            const __m256i xv4 = _mm256_set1_epi32(x32[4]);
+            const __m256i xv5 = _mm256_set1_epi32(x32[5]);
+            const __m256i xv6 = _mm256_set1_epi32(x32[6]);
+            const __m256i xv7 = _mm256_set1_epi32(x32[7]);
+            const __m256i bias = _mm256_set1_epi32(xbias[j]);
+            const __m256 rowScale = _mm256_set1_ps(xd[j]);
+
+            {
+                const __m256i p0 = _mm256_loadu_si256((const __m256i *)b0[j].qs);
+                const __m256i p1 = _mm256_loadu_si256((const __m256i *)b0[j].qs + 1);
+                const __m256i p2 = _mm256_loadu_si256((const __m256i *)b0[j].qs + 2);
+                const __m256i p3 = _mm256_loadu_si256((const __m256i *)b0[j].qs + 3);
+                __m256i s0 = _mm256_add_epi16(
+                    _mm256_maddubs_epi16(_mm256_and_si256(p0, m4b), xv0),
+                    _mm256_maddubs_epi16(_mm256_and_si256(p1, m4b), xv1));
+                __m256i s1 = _mm256_add_epi16(
+                    _mm256_maddubs_epi16(_mm256_and_si256(p2, m4b), xv2),
+                    _mm256_maddubs_epi16(_mm256_and_si256(p3, m4b), xv3));
+                __m256i s2 = _mm256_add_epi16(
+                    _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(p0, 4), m4b), xv4),
+                    _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(p1, 4), m4b), xv5));
+                __m256i s3 = _mm256_add_epi16(
+                    _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(p2, 4), m4b), xv6),
+                    _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(p3, 4), m4b), xv7));
+                const __m256i sum16 = _mm256_add_epi16(_mm256_add_epi16(s0, s1), _mm256_add_epi16(s2, s3));
+                const __m256i iacc = _mm256_sub_epi32(_mm256_madd_epi16(sum16, ones16), bias);
+                const __m256 colScale = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)b0[j].d));
+                acc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(iacc), _mm256_mul_ps(colScale, rowScale), acc0);
+            }
+            {
+                const __m256i p0 = _mm256_loadu_si256((const __m256i *)b1[j].qs);
+                const __m256i p1 = _mm256_loadu_si256((const __m256i *)b1[j].qs + 1);
+                const __m256i p2 = _mm256_loadu_si256((const __m256i *)b1[j].qs + 2);
+                const __m256i p3 = _mm256_loadu_si256((const __m256i *)b1[j].qs + 3);
+                __m256i s0 = _mm256_add_epi16(
+                    _mm256_maddubs_epi16(_mm256_and_si256(p0, m4b), xv0),
+                    _mm256_maddubs_epi16(_mm256_and_si256(p1, m4b), xv1));
+                __m256i s1 = _mm256_add_epi16(
+                    _mm256_maddubs_epi16(_mm256_and_si256(p2, m4b), xv2),
+                    _mm256_maddubs_epi16(_mm256_and_si256(p3, m4b), xv3));
+                __m256i s2 = _mm256_add_epi16(
+                    _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(p0, 4), m4b), xv4),
+                    _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(p1, 4), m4b), xv5));
+                __m256i s3 = _mm256_add_epi16(
+                    _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(p2, 4), m4b), xv6),
+                    _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(p3, 4), m4b), xv7));
+                const __m256i sum16 = _mm256_add_epi16(_mm256_add_epi16(s0, s1), _mm256_add_epi16(s2, s3));
+                const __m256i iacc = _mm256_sub_epi32(_mm256_madd_epi16(sum16, ones16), bias);
+                const __m256 colScale = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)b1[j].d));
+                acc1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(iacc), _mm256_mul_ps(colScale, rowScale), acc1);
+            }
+        }
+        _mm256_storeu_ps(output + (NnSize)g * 8u, acc0);
+        _mm256_storeu_ps(output + (NnSize)(g + 1u) * 8u, acc1);
+    }
+    for (; g < end; g++) {
         const NnBlockQ40x8 *b = &w[(NnSize)g * nb];
         __m256 acc = _mm256_setzero_ps();
         for (NnUint j = 0u; j < nb; j++) {
-            const __m256i raw0123_0 = _mm256_loadu_si256((const __m256i *)b[j].qs);
-            const __m256i raw4567_0 = _mm256_loadu_si256((const __m256i *)b[j].qs + 1);
-            const __m256i raw0123_1 = _mm256_loadu_si256((const __m256i *)b[j].qs + 2);
-            const __m256i raw4567_1 = _mm256_loadu_si256((const __m256i *)b[j].qs + 3);
-            const __m256i r0123_0 = _mm256_shuffle_epi8(lut, _mm256_and_si256(raw0123_0, m4b));
-            const __m256i r4567_0 = _mm256_shuffle_epi8(lut, _mm256_and_si256(raw4567_0, m4b));
-            const __m256i r0123_1 = _mm256_shuffle_epi8(lut, _mm256_and_si256(raw0123_1, m4b));
-            const __m256i r4567_1 = _mm256_shuffle_epi8(lut, _mm256_and_si256(raw4567_1, m4b));
-            const __m256i r0123_2 = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(raw0123_0, 4), m4b));
-            const __m256i r4567_2 = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(raw4567_0, 4), m4b));
-            const __m256i r0123_3 = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(raw0123_1, 4), m4b));
-            const __m256i r4567_3 = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(raw4567_1, 4), m4b));
-
-            const __m256 colScale = _mm256_cvtph_ps(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)b[j].d), changeMask));
-            const __m256 rowScale = _mm256_set1_ps(CONVERT_F16_TO_F32(x[j].d));
-
-            __m256i l0 = _mm256_castsi128_si256(_mm_loadu_si128((const __m128i *)x[j].qs));
-            __m256i l1 = _mm256_castsi128_si256(_mm_loadu_si128((const __m128i *)(x[j].qs + 16)));
-            l0 = _mm256_permute2f128_si256(l0, l0, 0);
-            l1 = _mm256_permute2f128_si256(l1, l1, 0);
-
-            __m256i iacc = _mm256_setzero_si256();
-            iacc = mulSumI8PairsAcc_avx2(iacc, _mm256_blend_epi32(r0123_0, _mm256_shuffle_epi32(r4567_0, 177), 170), _mm256_shuffle_epi32(l0, 0));
-            iacc = mulSumI8PairsAcc_avx2(iacc, _mm256_blend_epi32(_mm256_shuffle_epi32(r0123_0, 177), r4567_0, 170), _mm256_shuffle_epi32(l0, 85));
-            iacc = mulSumI8PairsAcc_avx2(iacc, _mm256_blend_epi32(r0123_1, _mm256_shuffle_epi32(r4567_1, 177), 170), _mm256_shuffle_epi32(l0, 170));
-            iacc = mulSumI8PairsAcc_avx2(iacc, _mm256_blend_epi32(_mm256_shuffle_epi32(r0123_1, 177), r4567_1, 170), _mm256_shuffle_epi32(l0, 255));
-            iacc = mulSumI8PairsAcc_avx2(iacc, _mm256_blend_epi32(r0123_2, _mm256_shuffle_epi32(r4567_2, 177), 170), _mm256_shuffle_epi32(l1, 0));
-            iacc = mulSumI8PairsAcc_avx2(iacc, _mm256_blend_epi32(_mm256_shuffle_epi32(r0123_2, 177), r4567_2, 170), _mm256_shuffle_epi32(l1, 85));
-            iacc = mulSumI8PairsAcc_avx2(iacc, _mm256_blend_epi32(r0123_3, _mm256_shuffle_epi32(r4567_3, 177), 170), _mm256_shuffle_epi32(l1, 170));
-            iacc = mulSumI8PairsAcc_avx2(iacc, _mm256_blend_epi32(_mm256_shuffle_epi32(r0123_3, 177), r4567_3, 170), _mm256_shuffle_epi32(l1, 255));
-
-            acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(iacc), _mm256_mul_ps(colScale, rowScale), acc);
+            const int32_t *x32 = (const int32_t *)x[j].qs;
+            const __m256i p0 = _mm256_loadu_si256((const __m256i *)b[j].qs);
+            const __m256i p1 = _mm256_loadu_si256((const __m256i *)b[j].qs + 1);
+            const __m256i p2 = _mm256_loadu_si256((const __m256i *)b[j].qs + 2);
+            const __m256i p3 = _mm256_loadu_si256((const __m256i *)b[j].qs + 3);
+            __m256i s0 = _mm256_add_epi16(
+                _mm256_maddubs_epi16(_mm256_and_si256(p0, m4b), _mm256_set1_epi32(x32[0])),
+                _mm256_maddubs_epi16(_mm256_and_si256(p1, m4b), _mm256_set1_epi32(x32[1])));
+            __m256i s1 = _mm256_add_epi16(
+                _mm256_maddubs_epi16(_mm256_and_si256(p2, m4b), _mm256_set1_epi32(x32[2])),
+                _mm256_maddubs_epi16(_mm256_and_si256(p3, m4b), _mm256_set1_epi32(x32[3])));
+            __m256i s2 = _mm256_add_epi16(
+                _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(p0, 4), m4b), _mm256_set1_epi32(x32[4])),
+                _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(p1, 4), m4b), _mm256_set1_epi32(x32[5])));
+            __m256i s3 = _mm256_add_epi16(
+                _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(p2, 4), m4b), _mm256_set1_epi32(x32[6])),
+                _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(p3, 4), m4b), _mm256_set1_epi32(x32[7])));
+            const __m256i sum16 = _mm256_add_epi16(_mm256_add_epi16(s0, s1), _mm256_add_epi16(s2, s3));
+            const __m256i iacc = _mm256_sub_epi32(_mm256_madd_epi16(sum16, ones16), _mm256_set1_epi32(xbias[j]));
+            const __m256 colScale = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)b[j].d));
+            acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(iacc), _mm256_mul_ps(colScale, _mm256_set1_ps(xd[j])), acc);
         }
-        _mm256_storeu_ps(output + (NnSize)g * 8u, _mm256_permutevar8x32_ps(acc, finalPermute));
+        _mm256_storeu_ps(output + (NnSize)g * 8u, acc);
     }
 }
-#endif
 
 // One 8-row group applied to up to 16 activation rows: each weight block is unpacked once and reused for all rows.
 static void matmulRepackedMulti_Q80_Q40x8_F32(const NnBlockQ40x8 *b, const NnUint nb,
     const NnBlockQ80 *const *xs, float *const *outs, const NnUint M) {
     const __m256i m4b = _mm256_set1_epi8(0x0F);
-    __m256i lut = _mm256_castsi128_si256(_mm_set_epi8(-1, -2, -3, -4, -5, -6, -7, -8, 7, 6, 5, 4, 3, 2, 1, 0));
-    lut = _mm256_permute2f128_si256(lut, lut, 0);
-    const __m256i finalPermute = _mm256_set_epi32(7, 5, 3, 1, 6, 4, 2, 0);
-    const __m128i changeMask = _mm_set_epi8(15, 14, 7, 6, 13, 12, 5, 4, 11, 10, 3, 2, 9, 8, 1, 0);
+    const __m256i ones16 = _mm256_set1_epi16(1);
     __m256 acc[16];
     for (NnUint m = 0; m < M; m++) acc[m] = _mm256_setzero_ps();
     for (NnUint j = 0u; j < nb; j++) {
-        const __m256i raw0123_0 = _mm256_loadu_si256((const __m256i *)b[j].qs);
-        const __m256i raw4567_0 = _mm256_loadu_si256((const __m256i *)b[j].qs + 1);
-        const __m256i raw0123_1 = _mm256_loadu_si256((const __m256i *)b[j].qs + 2);
-        const __m256i raw4567_1 = _mm256_loadu_si256((const __m256i *)b[j].qs + 3);
-        const __m256i r0123_0 = _mm256_shuffle_epi8(lut, _mm256_and_si256(raw0123_0, m4b));
-        const __m256i r4567_0 = _mm256_shuffle_epi8(lut, _mm256_and_si256(raw4567_0, m4b));
-        const __m256i r0123_1 = _mm256_shuffle_epi8(lut, _mm256_and_si256(raw0123_1, m4b));
-        const __m256i r4567_1 = _mm256_shuffle_epi8(lut, _mm256_and_si256(raw4567_1, m4b));
-        const __m256i r0123_2 = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(raw0123_0, 4), m4b));
-        const __m256i r4567_2 = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(raw4567_0, 4), m4b));
-        const __m256i r0123_3 = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(raw0123_1, 4), m4b));
-        const __m256i r4567_3 = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(raw4567_1, 4), m4b));
-        const __m256i w0 = _mm256_blend_epi32(r0123_0, _mm256_shuffle_epi32(r4567_0, 177), 170);
-        const __m256i w1 = _mm256_blend_epi32(_mm256_shuffle_epi32(r0123_0, 177), r4567_0, 170);
-        const __m256i w2 = _mm256_blend_epi32(r0123_1, _mm256_shuffle_epi32(r4567_1, 177), 170);
-        const __m256i w3 = _mm256_blend_epi32(_mm256_shuffle_epi32(r0123_1, 177), r4567_1, 170);
-        const __m256i w4 = _mm256_blend_epi32(r0123_2, _mm256_shuffle_epi32(r4567_2, 177), 170);
-        const __m256i w5 = _mm256_blend_epi32(_mm256_shuffle_epi32(r0123_2, 177), r4567_2, 170);
-        const __m256i w6 = _mm256_blend_epi32(r0123_3, _mm256_shuffle_epi32(r4567_3, 177), 170);
-        const __m256i w7 = _mm256_blend_epi32(_mm256_shuffle_epi32(r0123_3, 177), r4567_3, 170);
-        const __m256 colScale = _mm256_cvtph_ps(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)b[j].d), changeMask));
+        const __m256i p0 = _mm256_loadu_si256((const __m256i *)b[j].qs);
+        const __m256i p1 = _mm256_loadu_si256((const __m256i *)b[j].qs + 1);
+        const __m256i p2 = _mm256_loadu_si256((const __m256i *)b[j].qs + 2);
+        const __m256i p3 = _mm256_loadu_si256((const __m256i *)b[j].qs + 3);
+        const __m256i w0 = _mm256_and_si256(p0, m4b);
+        const __m256i w1 = _mm256_and_si256(p1, m4b);
+        const __m256i w2 = _mm256_and_si256(p2, m4b);
+        const __m256i w3 = _mm256_and_si256(p3, m4b);
+        const __m256i w4 = _mm256_and_si256(_mm256_srli_epi16(p0, 4), m4b);
+        const __m256i w5 = _mm256_and_si256(_mm256_srli_epi16(p1, 4), m4b);
+        const __m256i w6 = _mm256_and_si256(_mm256_srli_epi16(p2, 4), m4b);
+        const __m256i w7 = _mm256_and_si256(_mm256_srli_epi16(p3, 4), m4b);
+        const __m256 colScale = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)b[j].d));
         for (NnUint m = 0; m < M; m++) {
-            const NnBlockQ80 *x = &xs[m][j];
-            __m256i l0 = _mm256_castsi128_si256(_mm_loadu_si128((const __m128i *)x->qs));
-            __m256i l1 = _mm256_castsi128_si256(_mm_loadu_si128((const __m128i *)(x->qs + 16)));
-            l0 = _mm256_permute2f128_si256(l0, l0, 0);
-            l1 = _mm256_permute2f128_si256(l1, l1, 0);
-            __m256i iacc = _mm256_setzero_si256();
-            iacc = mulSumI8PairsAcc_avx2(iacc, w0, _mm256_shuffle_epi32(l0, 0));
-            iacc = mulSumI8PairsAcc_avx2(iacc, w1, _mm256_shuffle_epi32(l0, 85));
-            iacc = mulSumI8PairsAcc_avx2(iacc, w2, _mm256_shuffle_epi32(l0, 170));
-            iacc = mulSumI8PairsAcc_avx2(iacc, w3, _mm256_shuffle_epi32(l0, 255));
-            iacc = mulSumI8PairsAcc_avx2(iacc, w4, _mm256_shuffle_epi32(l1, 0));
-            iacc = mulSumI8PairsAcc_avx2(iacc, w5, _mm256_shuffle_epi32(l1, 85));
-            iacc = mulSumI8PairsAcc_avx2(iacc, w6, _mm256_shuffle_epi32(l1, 170));
-            iacc = mulSumI8PairsAcc_avx2(iacc, w7, _mm256_shuffle_epi32(l1, 255));
+            const NnBlockQ80 *xm = &xs[m][j];
+            const int32_t *x32 = (const int32_t *)xm->qs;
+            __m256i s0 = _mm256_add_epi16(
+                _mm256_maddubs_epi16(w0, _mm256_set1_epi32(x32[0])),
+                _mm256_maddubs_epi16(w1, _mm256_set1_epi32(x32[1])));
+            __m256i s1 = _mm256_add_epi16(
+                _mm256_maddubs_epi16(w2, _mm256_set1_epi32(x32[2])),
+                _mm256_maddubs_epi16(w3, _mm256_set1_epi32(x32[3])));
+            __m256i s2 = _mm256_add_epi16(
+                _mm256_maddubs_epi16(w4, _mm256_set1_epi32(x32[4])),
+                _mm256_maddubs_epi16(w5, _mm256_set1_epi32(x32[5])));
+            __m256i s3 = _mm256_add_epi16(
+                _mm256_maddubs_epi16(w6, _mm256_set1_epi32(x32[6])),
+                _mm256_maddubs_epi16(w7, _mm256_set1_epi32(x32[7])));
+            const __m256i sum16 = _mm256_add_epi16(_mm256_add_epi16(s0, s1), _mm256_add_epi16(s2, s3));
+            const __m256i iacc = _mm256_sub_epi32(_mm256_madd_epi16(sum16, ones16), _mm256_set1_epi32(q80BlockSum8_avx2(xm)));
             acc[m] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(iacc),
-                _mm256_mul_ps(colScale, _mm256_set1_ps(CONVERT_F16_TO_F32(x->d))), acc[m]);
+                _mm256_mul_ps(colScale, _mm256_set1_ps(CONVERT_F16_TO_F32(xm->d))), acc[m]);
         }
     }
     for (NnUint m = 0; m < M; m++)
-        _mm256_storeu_ps(outs[m], _mm256_permutevar8x32_ps(acc[m], finalPermute));
+        _mm256_storeu_ps(outs[m], acc[m]);
 }
+#endif
 
 static void matmulForward_Q80_Q40_F32(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
     if (!context->weightRepacked && matmulForward_llamafile(nThreads, threadIndex, batchSize, context))
