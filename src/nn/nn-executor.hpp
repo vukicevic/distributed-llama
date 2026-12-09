@@ -70,6 +70,10 @@ typedef struct {
     NnDeviceSegment *segment;
     NnUint arg0;
     NnOpConfig *opConfig;
+    NnUint serialLen;   // this and the next serialLen-1 steps are tiny ops: one thread can run them in one step
+    bool tiny;          // a tiny op (see serialLen)
+    bool entry;         // a program can start or resume here: no group may run into it
+    NnUint parallelLen; // this and the next parallelLen-1 steps are independent matmuls: no barrier needed between them
 } NnExecutorStep;
 
 // Hot atomics live on separate cache lines (as in ggml's threadpool) so the barrier counter does not
@@ -84,6 +88,9 @@ typedef struct {
     NnExecutorStep *steps;
     NnNodeSynchronizer *synchronizer;
     NnUint batchSize;
+    bool fuseSerial; // set per forward: small batches run chains of tiny ops on one thread
+    NnUint fuseMaxBatch;
+    bool fuseTail; // a chain of tiny ops is run by thread 0 at the end of the step before it
     Timer *timer;
     NnUint totalTime[N_STEP_TYPES];
     unsigned long long *stepTime; // per-step wall time (us), only when timer != nullptr

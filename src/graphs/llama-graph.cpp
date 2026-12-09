@@ -250,6 +250,13 @@ std::unique_ptr<LlmGraph> LlamaLlmModel::buildGraph(
                 return c;
             };
             const NnUint vBufferIndex = nodeBuilder.addBuffer("v", kvCacheSlice.valueSize);
+            // DLLAMA_KV_F16=1 (root decides): the context cache is stored as 16-bit floats. Attention over a long
+            // context is bound by reading the cache, and half the bytes also leaves more of L3 to the weights.
+#if defined(__AVX2__) && defined(__F16C__)
+            static const NnUint kvF16 = (std::getenv("DLLAMA_KV_F16") != nullptr && std::getenv("DLLAMA_KV_F16")[0] == '1' && h->headDim % 8u == 0u) ? 1u : 0u;
+#else
+            static const NnUint kvF16 = 0u;
+#endif
 
             NnSegmentConfigBuilder att;
             NnSegmentConfigBuilder ff;
@@ -357,13 +364,13 @@ std::unique_ptr<LlmGraph> LlamaLlmModel::buildGraph(
                 pointerBatchConfig(SRC_BUFFER, kTempBufferIndex),
                 pointerRawConfig(SRC_BUFFER, kBufferIndex),
                 size0(),
-                NnShiftOpCodeConfig{n.positionPipeIndex});
+                NnShiftOpCodeConfig{n.positionPipeIndex, kvF16});
             att.addOp(
                 OP_SHIFT, "block_shift_v", layerIndex,
                 pointerBatchConfig(SRC_BUFFER, vTempBufferIndex),
                 pointerRawConfig(SRC_BUFFER, vBufferIndex),
                 size0(),
-                NnShiftOpCodeConfig{n.positionPipeIndex});
+                NnShiftOpCodeConfig{n.positionPipeIndex, kvF16});
             att.addOp(
                 OP_MULTIHEAD_ATT, "block_multihead_att", layerIndex,
                 pointerBatchedSliceConfig(SRC_BUFFER, zBufferIndex),
@@ -373,7 +380,7 @@ std::unique_ptr<LlmGraph> LlamaLlmModel::buildGraph(
                     multiHeadAttSlice.nHeads, multiHeadAttSlice.nHeads0,
                     h->nKvHeads, h->headDim, h->seqLen, n.qSlice.d0, kvCacheSlice.kvDim0,
                     n.positionPipeIndex, qBufferIndex, kBufferIndex, vBufferIndex, attBufferIndex,
-                    ATTENTION_MASK_CAUSAL});
+                    ATTENTION_MASK_CAUSAL, kvF16});
             att.addOp(
                 OP_CAST, "block_cast_y2", layerIndex,
                 pointerBatchedSliceConfig(SRC_BUFFER, zBufferIndex),

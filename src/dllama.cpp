@@ -311,6 +311,8 @@ static void inference(AppInferenceContext *context) {
     NnUint nEvalTokens = nInputTokens - 1;
     NnUint nPredTokens = pos - nEvalTokens;
     float evalTotalTimeMs = evalTotalTime / 1000.0;
+    if (std::getenv("DLLAMA_ROOT_STATS") && nPredTokens > 0)
+        context->executor->printStepTimes(nPredTokens + nEvalTokens); // us per forward, prompt included
     float predTotalTimeMs = predTotalTime / 1000.0;
     printf("\n");
     printf("Evaluation\n");

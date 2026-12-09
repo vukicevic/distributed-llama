@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include <climits>
 #include <cassert>
 #include <cstring>
@@ -7,6 +8,45 @@
 #include <vector>
 
 #include "nn-executor.hpp"
+#if defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
+#endif
+
+// DLLAMA_PIN="0-15,22-37": executor thread i runs on the i-th CPU of the list. Ops split their work by thread
+// index, so a fixed thread -> core map keeps every core on the same part of the weights (and in its socket's cache).
+static std::vector<int> parsePinList() {
+    std::vector<int> cpus;
+    const char *env = std::getenv("DLLAMA_PIN");
+    if (env == nullptr) return cpus;
+    const char *c = env;
+    while (*c != '\0') {
+        char *end;
+        long a = std::strtol(c, &end, 10);
+        if (end == c) break;
+        long b = a;
+        if (*end == '-') {
+            c = end + 1;
+            b = std::strtol(c, &end, 10);
+        }
+        for (long i = a; i <= b; i++) cpus.push_back((int)i);
+        c = *end == ',' ? end + 1 : end;
+        if (*end != ',' ) break;
+    }
+    return cpus;
+}
+
+static void pinCurrentThread(NnUint threadIndex) {
+#if defined(__linux__)
+    static const std::vector<int> cpus = parsePinList();
+    if (threadIndex >= cpus.size()) return;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(cpus[threadIndex], &set);
+    pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+#endif
+}
+
 
 static void workerLoop(NnExecutorThread *thread);
 
@@ -99,6 +139,50 @@ NnExecutor::NnExecutor(NnNetConfig *netConfig, NnNodeConfig *nodeConfig, std::ve
 
     steps.shrink_to_fit();
 
+    // Step fusion. Every step ends in a barrier over all threads (about 1 us), which is more than a cast or a norm
+    // of one row costs. Chains of such ops are run by thread 0 alone in a single step when the batch is small, and
+    // runs of matmuls that do not read each other's output share one step. DLLAMA_FUSE=0 turns both off.
+    {
+        const char *fuseEnv = std::getenv("DLLAMA_FUSE");
+        const bool fuse = !(fuseEnv != nullptr && fuseEnv[0] == '0');
+        const char *batchEnv = std::getenv("DLLAMA_FUSE_BATCH");
+        const char *tailEnv = std::getenv("DLLAMA_FUSE_TAIL");
+        context.fuseTail = fuse && tailEnv != nullptr && tailEnv[0] == '1'; // opt-in: measured no gain
+        context.fuseMaxBatch = fuse ? (batchEnv != nullptr ? (NnUint)std::atoi(batchEnv) : 1u) : 0u;
+        auto isTiny = [](const NnExecutorStep &s) {
+            if (s.type != STEP_EXECUTE_OP) return false;
+            switch (s.opConfig->code) {
+                case OP_MERGE_ADD: case OP_EMBEDDING: case OP_INV_RMS: case OP_RMS_NORM: case OP_ROPE: case OP_GELU:
+                case OP_SILU: case OP_MUL: case OP_SCALE: case OP_CAST: case OP_SHIFT:
+                    return true;
+                default:
+                    return false;
+            }
+        };
+        auto same = [](const NnPointerConfig &a, const NnPointerConfig &b) { return a.source == b.source && a.pointerIndex == b.pointerIndex; };
+        const NnUint n = (NnUint)steps.size();
+        for (NnUint i = n; i-- > 0u;) {
+            NnExecutorStep &s = steps[i];
+            s.serialLen = 1u;
+            s.parallelLen = 1u;
+            s.tiny = isTiny(s);
+            s.entry = i == 0u || i == startEndStep || i == mainEndStep;
+            const bool nextIsEntry = i + 1u == n || i + 1u == startEndStep || i + 1u == mainEndStep;
+            if (!fuse || nextIsEntry || s.type != STEP_EXECUTE_OP) continue;
+            if (isTiny(s) && isTiny(steps[i + 1u]))
+                s.serialLen = 1u + steps[i + 1u].serialLen;
+            if (s.opConfig->code == OP_MATMUL && steps[i + 1u].type == STEP_EXECUTE_OP && steps[i + 1u].opConfig->code == OP_MATMUL) {
+                // the group that starts at i+1 can be extended by i if nothing in it touches i's output or feeds i
+                bool independent = !same(s.opConfig->input, s.opConfig->output);
+                for (NnUint k = 1u; independent && k <= steps[i + 1u].parallelLen; k++) {
+                    const NnOpConfig *o = steps[i + k].opConfig;
+                    independent = !same(o->input, s.opConfig->output) && !same(o->output, s.opConfig->output) && !same(o->output, s.opConfig->input);
+                }
+                if (independent) s.parallelLen = 1u + steps[i + 1u].parallelLen;
+            }
+        }
+    }
+
     context.nThreads = netExecution->nThreads;
     context.synchronizer = synchronizer;
     context.nSteps = (NnUint)steps.size();
@@ -120,6 +204,7 @@ NnExecutor::NnExecutor(NnNetConfig *netConfig, NnNodeConfig *nodeConfig, std::ve
         thread->threadIndex = threadIndex;
         thread->context = &context;
     }
+    pinCurrentThread(0u);
     for (NnUint threadIndex = 1; threadIndex < netExecution->nThreads; threadIndex++)
         threads[threadIndex].handler = std::thread(workerLoop, &threads[threadIndex]);
 }
@@ -188,18 +273,54 @@ static void runSteps(NnExecutorThread *thread) {
             break;
 
         NnExecutorStep *step = &context->steps[currentStepIndex];
+        const bool serial = context->fuseSerial && step->serialLen > 1u;
+        const NnUint groupLen = serial ? step->serialLen : step->parallelLen;
+        // tiny ops right after this step: thread 0 runs them once every thread has finished the step, which saves
+        // the hand-off of a separate step
+        NnUint tailLen = 0u;
+        if (context->fuseSerial && context->fuseTail && !serial && currentStepIndex + groupLen < context->nSteps) {
+            const NnExecutorStep *next = &step[groupLen];
+            if (next->type == STEP_EXECUTE_OP && next->tiny && !next->entry)
+                tailLen = next->serialLen;
+        }
+        const bool isLeader = thread->threadIndex == 0u;
         try {
-            executeStep(step, nThreads, thread, context);
+            if (serial) {
+                if (isLeader)
+                    for (NnUint k = 0u; k < groupLen; k++)
+                        step[k].segment->forward(step[k].arg0, 1u, 0u, context->batchSize);
+            } else {
+                for (NnUint k = 0u; k < groupLen; k++)
+                    executeStep(&step[k], nThreads, thread, context);
+            }
         } catch (const std::runtime_error &e) {
             context->isAlive.store(false);
             printf("🚨 Execution error: %s\n", e.what());
             break;
         }
 
+        const NnUint totalLen = groupLen + tailLen;
         NnUint currentCount = context->doneThreadCount.fetch_add(1);
-        if (currentCount == doneCount) {
-            if (step->type == STEP_EXECUTE_OP)
-                step->segment->afterForward(step->arg0, context->batchSize);
+        bool finish = tailLen == 0u && currentCount == doneCount;
+        if (tailLen > 0u && isLeader) {
+            while (context->doneThreadCount.load(std::memory_order_acquire) != nThreads && context->isAlive.load(std::memory_order_relaxed))
+                cpuRelax();
+            if (!context->isAlive.load())
+                break;
+            try {
+                for (NnUint k = groupLen; k < totalLen; k++)
+                    step[k].segment->forward(step[k].arg0, 1u, 0u, context->batchSize);
+            } catch (const std::runtime_error &e) {
+                context->isAlive.store(false);
+                printf("🚨 Execution error: %s\n", e.what());
+                break;
+            }
+            finish = true;
+        }
+        if (finish) {
+            for (NnUint k = 0u; k < totalLen; k++)
+                if (step[k].type == STEP_EXECUTE_OP)
+                    step[k].segment->afterForward(step[k].arg0, context->batchSize);
             if (context->timer != nullptr) {
                 NnUint time = context->timer->elapsedMicroseconds();
                 context->totalTime[step->type] += time;
@@ -208,7 +329,7 @@ static void runSteps(NnExecutorThread *thread) {
             }
 
             context->doneThreadCount.store(0);
-            NnUint nextStepIndex = currentStepIndex + 1u;
+            NnUint nextStepIndex = currentStepIndex + totalLen;
             if (nextStepIndex == context->jumpFrom)
                 nextStepIndex = context->jumpTo;
             context->currentStepIndex.store(nextStepIndex);
@@ -225,6 +346,7 @@ static void runSteps(NnExecutorThread *thread) {
 
 static void workerLoop(NnExecutorThread *thread) {
     NnExecutorContext *context = thread->context;
+    pinCurrentThread(thread->threadIndex);
     NnUint seen = 0u;
     for (;;) {
         NnUint spins = 0u;
@@ -263,6 +385,7 @@ void NnExecutor::forward(NnUint program) {
     context.currentStepIndex.exchange(0);
     context.doneThreadCount.exchange(0);
     context.batchSize = netExecution->batchSize;
+    context.fuseSerial = netExecution->batchSize <= context.fuseMaxBatch;
 
     if (context.timer != nullptr) {
         std::memset(context.totalTime, 0, sizeof(context.totalTime));
@@ -285,6 +408,12 @@ void NnExecutor::forward(NnUint program) {
 
 void NnExecutor::printStepTimes(NnUint nForwards) {
     std::vector<std::pair<std::string, unsigned long long>> byName;
+    if (std::getenv("DLLAMA_STEP_DUMP")) {
+        printf("STEPS");
+        for (NnUint i = 0; i < context.nSteps && i < 64u; i++)
+            printf(" | %s %.1f", steps[i].type == STEP_SYNC_NODES ? "SYNC" : steps[i].opConfig->name, (double)context.stepTime[i] / nForwards);
+        printf("\n");
+    }
     for (NnUint i = 0; i < context.nSteps; i++) {
         std::string name = steps[i].type == STEP_SYNC_NODES ? std::string("SYNC") : std::string(steps[i].opConfig->name);
         bool found = false;

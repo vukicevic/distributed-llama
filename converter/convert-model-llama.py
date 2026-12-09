@@ -1,3 +1,5 @@
+import os
+import torch
 base = __import__('base-model-converter')
 
 
@@ -108,8 +110,21 @@ class LlamaModelPlan(base.BaseModelPlan):
         kvDim = h['n_kv_heads'] * headDim
         isQwen = self.archType in (ArchType.QWEN3, ArchType.QWEN3_MOE)
 
-        self.addTensor('embedding', base.FloatType.F32, 'model.embed_tokens.weight',
-            (h['vocab_size'], dim))
+        # DLLAMA_PAD_VOCAB=n: pad the vocabulary with copies of token 0 so that it divides by more node counts
+        srcVocab = h['vocab_size']
+        padVocab = int(os.environ.get('DLLAMA_PAD_VOCAB', srcVocab))
+        assert padVocab >= srcVocab
+        h['vocab_size'] = padVocab
+        padRows = (lambda t: torch.cat([t, t[:1].expand(padVocab - srcVocab, -1)], dim=0)) if padVocab > srcVocab else None
+        # a tied embedding may be stored only as lm_head.weight
+        self.addTensor('embedding', base.FloatType.F32, ['model.embed_tokens.weight', 'lm_head.weight'],
+            (srcVocab, dim), (padVocab, dim), padRows)
+        hiddenDim = h['hidden_dim']
+        padHidden = int(os.environ.get('DLLAMA_PAD_HIDDEN', hiddenDim))
+        assert padHidden >= hiddenDim
+        h['hidden_dim'] = padHidden
+        padR = (lambda t: torch.cat([t, t.new_zeros(padHidden - hiddenDim, t.shape[1])], dim=0)) if padHidden > hiddenDim else None
+        padC = (lambda t: torch.cat([t, t.new_zeros(t.shape[0], padHidden - hiddenDim)], dim=1)) if padHidden > hiddenDim else None
         for layerIndex in range(h['n_layers']):
             layer = f'model.layers.{layerIndex}'
             qTransform = (lambda tensor, n=h['n_heads']: permute(tensor, n)) \
@@ -136,13 +151,13 @@ class LlamaModelPlan(base.BaseModelPlan):
                     self.addTensor('block_matmul_w3', wt, f'{expert}.up_proj.weight',
                         (moeHiddenDim, dim))
             else:
-                hiddenDim = h['hidden_dim']
+                # DLLAMA_PAD_HIDDEN=n: widen the feed-forward with zero rows/columns (same result, more ways to split)
                 self.addTensor('block_matmul_w1', wt, f'{layer}.mlp.gate_proj.weight',
-                    (hiddenDim, dim))
+                    (hiddenDim, dim), (padHidden, dim), padR)
                 self.addTensor('block_matmul_w2', wt, f'{layer}.mlp.down_proj.weight',
-                    (dim, hiddenDim))
+                    (dim, hiddenDim), (dim, padHidden), padC)
                 self.addTensor('block_matmul_w3', wt, f'{layer}.mlp.up_proj.weight',
-                    (hiddenDim, dim))
+                    (hiddenDim, dim), (padHidden, dim), padR)
 
             if isQwen:
                 self.addTensor('block_norm_q', base.FloatType.F32,
@@ -156,7 +171,7 @@ class LlamaModelPlan(base.BaseModelPlan):
 
         self.addTensor('final_norm', base.FloatType.F32, 'model.norm.weight', (dim,))
         self.addTensor('final_matmul_logits', wt,
-            ['lm_head.weight', 'model.embed_tokens.weight'], (h['vocab_size'], dim))
+            ['lm_head.weight', 'model.embed_tokens.weight'], (srcVocab, dim), (padVocab, dim), padRows)
 
 
 if __name__ == '__main__':

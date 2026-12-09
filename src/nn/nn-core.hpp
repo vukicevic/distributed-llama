@@ -289,6 +289,7 @@ typedef struct {
     NnUint valueCacheBufferIndex;
     NnUint attBufferIndex;
     NnAttentionMask attentionMask;
+    NnUint kvF16; // 1: key/value caches hold 16-bit floats (written by SHIFT with f16 = 1)
 } NnMultiHeadAttOpConfig;
 
 typedef struct {
@@ -321,6 +322,7 @@ typedef struct {
 
 typedef struct {
     NnUint indexPipeIndex;
+    NnUint f16; // 1: store the row as 16-bit floats (half the bytes of the slot)
 } NnShiftOpCodeConfig;
 
 typedef struct {

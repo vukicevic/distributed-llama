@@ -1,3 +1,4 @@
+#include <cstdint>
 #include <atomic>
 #include <cmath>
 #include <cassert>
@@ -1070,6 +1071,41 @@ static void multiheadAtt_F32(
     }
 }
 
+#if defined(__AVX2__) && defined(__F16C__)
+// multiheadAtt_F32 over 16-bit key/value caches (large batches; small ones use the split version)
+static void multiheadAtt_F16(
+    float *y, const float *q, float *att, const std::uint16_t *keyCache, const std::uint16_t *valueCache,
+    const NnUint attentionLength, const NnUint nHeads, const NnUint nHeads0, const NnUint nKvHeads, const NnUint kvDim0, const NnUint headDim, const NnUint seqLen,
+    const NnUint nThreads, const NnUint threadIndex)
+{
+    SPLIT_THREADS(h0Start, h0End, nHeads0, nThreads, threadIndex);
+    const NnUint kvMul = nHeads / nKvHeads;
+    const float headDimRoot = sqrtf(headDim);
+    for (NnUint h0 = h0Start; h0 < h0End; h0++) {
+        const float *hQ = &q[h0 * headDim];
+        const std::uint16_t *hKc = &keyCache[(h0 / kvMul) * headDim];
+        const std::uint16_t *hVc = &valueCache[(h0 / kvMul) * headDim];
+        float *hAtt = &att[h0 * seqLen];
+        for (NnUint t = 0; t < attentionLength; t++) {
+            const std::uint16_t *k = &hKc[(NnSize)t * kvDim0];
+            __m256 u = _mm256_setzero_ps();
+            for (NnUint i = 0; i < headDim; i += 8)
+                u = _mm256_fmadd_ps(_mm256_loadu_ps(&hQ[i]), _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&k[i])), u);
+            hAtt[t] = horizontalSum_avx2(u) / headDimRoot;
+        }
+        softmax_F32(hAtt, attentionLength);
+        float *hY = &y[h0 * headDim];
+        std::memset(hY, 0, headDim * sizeof(float));
+        for (NnUint t = 0; t < attentionLength; t++) {
+            const std::uint16_t *v = &hVc[(NnSize)t * kvDim0];
+            const __m256 a = _mm256_set1_ps(hAtt[t]);
+            for (NnUint i = 0; i < headDim; i += 8)
+                _mm256_storeu_ps(&hY[i], _mm256_fmadd_ps(a, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&v[i])), _mm256_loadu_ps(&hY[i])));
+        }
+    }
+}
+#endif
+
 static void mul_F32(float *y, const float *x, const float *m, const NnUint n, const NnUint nThreads, const NnUint threadIndex) {
     SPLIT_THREADS(start, end, n, nThreads, threadIndex);
     unsigned int i = start;
@@ -2032,6 +2068,33 @@ static bool multiHeadAttSplit_F32(NnUint nThreads, NnUint threadIndex, NnCpuOpCo
         const float *hV = &valueCache[kvIndex * hd];
         float *hAtt = &att[h * config->seqLen];
         float m = -INFINITY;
+#if defined(__AVX2__) && defined(__F16C__)
+        if (config->kvF16) {
+            const std::uint16_t *hK16 = (const std::uint16_t *)keyCache + kvIndex * hd;
+            const std::uint16_t *hV16 = (const std::uint16_t *)valueCache + kvIndex * hd;
+            for (NnUint t = tStart; t < tEnd; t++) {
+                const std::uint16_t *k = &hK16[(NnSize)t * config->kvDim0];
+                __m256 u = _mm256_setzero_ps();
+                for (NnUint i = 0; i < hd; i += 8)
+                    u = _mm256_fmadd_ps(_mm256_loadu_ps(&hQ[i]), _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&k[i])), u);
+                const float sc = horizontalSum_avx2(u) * scale;
+                hAtt[t] = sc;
+                m = std::max(m, sc);
+            }
+            float sum16 = 0.0f;
+            for (NnUint t = tStart; t < tEnd; t++) {
+                const float w = expf(hAtt[t] - m);
+                sum16 += w;
+                const std::uint16_t *v = &hV16[(NnSize)t * config->kvDim0];
+                const __m256 wv = _mm256_set1_ps(w);
+                for (NnUint i = 0; i < hd; i += 8)
+                    _mm256_storeu_ps(&acc[i], _mm256_fmadd_ps(wv, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&v[i])), _mm256_loadu_ps(&acc[i])));
+            }
+            p[0] = m;
+            p[1] = sum16;
+            continue;
+        }
+#endif
         for (NnUint t = tStart; t < tEnd; t++) {
             const float sc = dotProduct_F32(hQ, &hK[(NnSize)t * config->kvDim0], hd) * scale;
             hAtt[t] = sc;
@@ -2124,6 +2187,14 @@ static void multiHeadAttForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnU
         DEBUG_VECTOR(context, "input", y);
         DEBUG_VECTOR(context, "q", q);
 
+#if defined(__AVX2__) && defined(__F16C__)
+        if (config->kvF16) {
+            multiheadAtt_F16(y, q, &att[batchIndex * config->nHeads0 * config->seqLen],
+                (const std::uint16_t *)keyCache, (const std::uint16_t *)valueCache, attentionLength,
+                config->nHeads, config->nHeads0, config->nKvHeads, config->kvDim0, config->headDim, config->seqLen, nThreads, threadIndex);
+            continue;
+        }
+#endif
         multiheadAtt_F32(y, q, 
             &att[batchIndex * config->nHeads0 * config->seqLen],
             keyCache, valueCache, attentionLength,
@@ -2319,6 +2390,23 @@ static void shiftForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnUint bat
     const NnUint nSlots = context->outputSize.x / context->inputSize.x;
     NnByte *output = context->output[0];
 
+#if defined(__AVX2__) && defined(__F16C__)
+    if (config->f16) {
+        if (threadIndex != 0u) return;
+        const NnUint dim = context->inputSize.x;
+        for (NnUint batchIndex = 0; batchIndex < batchSize; batchIndex++) {
+            const NnSize index = floatToUintInRange(indexes[batchIndex], 0u, nSlots, "SHIFT position must be an integer inside the output");
+            const float *in = (const float *)context->input[batchIndex];
+            std::uint16_t *out = (std::uint16_t *)output + index * dim;
+            NnUint i = 0;
+            for (; i + 8u <= dim; i += 8u)
+                _mm_storeu_si128((__m128i *)&out[i], _mm256_cvtps_ph(_mm256_loadu_ps(&in[i]), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+            for (; i < dim; i++)
+                out[i] = _cvtss_sh(in[i], _MM_FROUND_TO_NEAREST_INT);
+        }
+        return;
+    }
+#endif
     for (NnUint batchIndex = 0; batchIndex < batchSize; batchIndex++) {
         const NnSize index = floatToUintInRange(
             indexes[batchIndex], 0u, nSlots,

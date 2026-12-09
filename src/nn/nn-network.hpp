@@ -1,6 +1,7 @@
 #ifndef NN_NETWORK_H
 #define NN_NETWORK_H
 
+#include <vector>
 #include <atomic>
 
 #include "nn-executor.hpp"
@@ -62,9 +63,14 @@ struct NnSocketIo {
     NnSize size;
 };
 
+struct NnShmLink;
+struct NnShmBoard;
+
 class NnNetwork {
 private:
     int *sockets;
+    NnShmLink **shmLinks; // per socket: shared-memory channel to a peer on the same machine, or nullptr
+    void upgradeToShm(const std::vector<bool> &isCreator, bool isRoot);
     NnSize *sentBytes;
     NnSize *recvBytes;
 
@@ -73,6 +79,10 @@ public:
     static std::unique_ptr<NnNetwork> connect(NnUint nSockets, char **hosts, NnUint *ports);
 
     NnUint nSockets;
+    NnShmBoard *board;            // shared by all nodes when they all run on one machine, else nullptr
+    unsigned long long boardRound; // sync rounds done on the board (thread 0 only)
+    bool boardReady();
+    void checkShmPeers();
 
     NnNetwork(std::vector<NnSocket> *sockets);
     ~NnNetwork();

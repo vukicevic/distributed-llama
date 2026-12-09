@@ -1,3 +1,5 @@
+#include <cstdint>
+#include <algorithm>
 #include <cstdlib>
 #include <cstdio>
 #include <atomic>
@@ -28,6 +30,198 @@ typedef SSIZE_T ssize_t;
 #define SOCKET_LAST_ERROR strerror(errno)
 
 #define ACK 23571114
+
+// ---- Shared-memory channel between two nodes on the same machine ------------------------------------------------
+// A TCP send on loopback costs about 10 us; a copy into a shared ring costs well under 1 us. After the TCP mesh is
+// up, every pair of nodes on the same machine (same boot id) moves its traffic to two single-writer rings in one
+// shared segment. The TCP connection stays open and is only used to notice that the peer has gone.
+// DLLAMA_SHM=0 turns this off.
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <sys/stat.h>
+#define NN_SHM_SUPPORTED 1
+#else
+#define NN_SHM_SUPPORTED 0
+#endif
+
+#define NN_SHM_RING_BYTES ((NnSize)8u << 20)
+
+static unsigned long long syncNowNsForName() {
+    return (unsigned long long)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+struct NnShmRing {
+    std::atomic<std::uint64_t> head; // bytes written, owned by the writer
+    char pad0[56];
+    std::atomic<std::uint64_t> tail; // bytes read, owned by the reader
+    char pad1[56];
+};
+
+struct NnShmLink {
+    NnShmRing *tx;
+    NnByte *txData;
+    NnShmRing *rx;
+    NnByte *rxData;
+    int fd; // the TCP socket of this peer
+    unsigned long idleReads;
+};
+
+struct NnShmHello {
+    char hostId[96];
+    char name[64];
+    char board[64]; // from the root only: the board segment
+};
+
+// The board: when every node runs on one machine, a sync step does not exchange messages. Each node copies what it
+// has to share into the board, all nodes meet once, and each copies out what it needs. With n nodes that is n small
+// copies and one meeting instead of n * (n - 1) messages.
+// Round r of a node: wait until everyone consumed round r - 1 (so nothing unread is overwritten), publish, wait
+// until everyone published r, consume. All nodes run the same sync steps, so their rounds stay in step.
+// DLLAMA_SHM_BOARD=0 (on the root) turns it off.
+#define NN_SHM_BOARD_BYTES ((NnSize)32u << 20)
+#define NN_SHM_BOARD_MAX_NODES 64u
+
+struct NnShmBoardNode {
+    std::atomic<std::uint64_t> published;
+    char pad0[56];
+    std::atomic<std::uint64_t> consumed;
+    char pad1[56];
+};
+
+struct NnShmBoard {
+    std::atomic<std::uint32_t> state; // 0: the root has not decided yet, 1: in use, 2: not used
+    char pad[60];
+    NnShmBoardNode nodes[NN_SHM_BOARD_MAX_NODES];
+    NnByte data[NN_SHM_BOARD_BYTES];
+};
+
+static inline void shmRelax() {
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#endif
+}
+
+static NnSize shmWriteSome(NnShmLink *l, const NnByte *data, NnSize size) {
+    const std::uint64_t h = l->tx->head.load(std::memory_order_relaxed);
+    const std::uint64_t t = l->tx->tail.load(std::memory_order_acquire);
+    const NnSize n = std::min(size, NN_SHM_RING_BYTES - (NnSize)(h - t));
+    if (n == 0) return 0;
+    const NnSize offset = (NnSize)(h % NN_SHM_RING_BYTES);
+    const NnSize first = std::min(n, NN_SHM_RING_BYTES - offset);
+    std::memcpy(l->txData + offset, data, first);
+    std::memcpy(l->txData, data + first, n - first);
+    l->tx->head.store(h + n, std::memory_order_release);
+    return n;
+}
+
+static NnSize shmReadSome(NnShmLink *l, NnByte *data, NnSize size) {
+    const std::uint64_t t = l->rx->tail.load(std::memory_order_relaxed);
+    const std::uint64_t h = l->rx->head.load(std::memory_order_acquire);
+    const NnSize n = std::min(size, (NnSize)(h - t));
+    if (n == 0) return 0;
+    const NnSize offset = (NnSize)(t % NN_SHM_RING_BYTES);
+    const NnSize first = std::min(n, NN_SHM_RING_BYTES - offset);
+    std::memcpy(data, l->rxData + offset, first);
+    std::memcpy(data + first, l->rxData, n - first);
+    l->rx->tail.store(t + n, std::memory_order_release);
+    return n;
+}
+
+static inline NnSize shmAvailable(NnShmLink *l) {
+    return (NnSize)(l->rx->head.load(std::memory_order_acquire) - l->rx->tail.load(std::memory_order_relaxed));
+}
+
+// the peer closes its TCP socket when it exits
+static void shmCheckPeer(NnShmLink *l) {
+#if NN_SHM_SUPPORTED
+    char byte;
+    const ssize_t r = recv(l->fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+    if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
+        throw NnTransferSocketException(0, "Socket closed");
+#endif
+}
+
+static void shmWrite(NnShmLink *l, const void *data, NnSize size) {
+    const NnByte *d = (const NnByte *)data;
+    unsigned long spins = 0;
+    while (size > 0) {
+        const NnSize n = shmWriteSome(l, d, size);
+        d += n;
+        size -= n;
+        if (n == 0) {
+            shmRelax();
+            if ((++spins & 0xFFFFFu) == 0u) shmCheckPeer(l);
+        }
+    }
+}
+
+static void shmRead(NnShmLink *l, void *data, NnSize size) {
+    NnByte *d = (NnByte *)data;
+    unsigned long spins = 0;
+    while (size > 0) {
+        const NnSize n = shmReadSome(l, d, size);
+        d += n;
+        size -= n;
+        if (n == 0) {
+            shmRelax();
+            if ((++spins & 0xFFFFFu) == 0u) shmCheckPeer(l);
+        }
+    }
+}
+
+static void shmHostId(char *out, size_t size) {
+    std::memset(out, 0, size);
+#if NN_SHM_SUPPORTED
+    FILE *f = std::fopen("/proc/sys/kernel/random/boot_id", "r");
+    if (f != nullptr) {
+        if (std::fgets(out, (int)size, f) == nullptr) out[0] = '\0';
+        std::fclose(f);
+    }
+#endif
+}
+
+static bool shmEnabled() {
+    const char *v = std::getenv("DLLAMA_SHM");
+    return NN_SHM_SUPPORTED && !(v != nullptr && v[0] == '0');
+}
+
+static void *shmMap(const char *name, bool create, NnSize total = 2u * (sizeof(NnShmRing) + NN_SHM_RING_BYTES)) {
+#if NN_SHM_SUPPORTED
+    const int fd = shm_open(name, create ? (O_CREAT | O_EXCL | O_RDWR) : O_RDWR, 0600);
+    if (fd < 0) return nullptr;
+    if (create && ftruncate(fd, (off_t)total) != 0) {
+        close(fd);
+        shm_unlink(name);
+        return nullptr;
+    }
+    void *map = mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (map == MAP_FAILED) {
+        if (create) shm_unlink(name);
+        return nullptr;
+    }
+    return map;
+#else
+    (void)name; (void)create; (void)total;
+    return nullptr;
+#endif
+}
+
+static NnShmLink *shmLink(void *map, bool isCreator, int fd) {
+    NnByte *base = (NnByte *)map;
+    NnShmRing *a = (NnShmRing *)base;
+    NnByte *aData = base + sizeof(NnShmRing);
+    NnShmRing *b = (NnShmRing *)(aData + NN_SHM_RING_BYTES);
+    NnByte *bData = (NnByte *)b + sizeof(NnShmRing);
+    NnShmLink *l = new NnShmLink();
+    l->tx = isCreator ? a : b;
+    l->txData = isCreator ? aData : bData;
+    l->rx = isCreator ? b : a;
+    l->rxData = isCreator ? bData : aData;
+    l->fd = fd;
+    l->idleReads = 0;
+    return l;
+}
 #define MAX_CHUNK_SIZE 4096
 #define MAX_WIRE_STRING 4096
 
@@ -439,6 +633,7 @@ std::unique_ptr<NnNetwork> NnNetwork::serve(const char *host, const int port) {
     printf("⭕ NodeIndex: %d\n", nodeIndex);
 
     std::vector<NnSocket> sockets(nSockets);
+    std::vector<bool> shmCreator(nSockets, false);
     sockets[0].assign(rootSocket.release());
 
     printf("⭕ Socket[0]: accepted root node\n");
@@ -468,6 +663,7 @@ std::unique_ptr<NnNetwork> NnNetwork::serve(const char *host, const int port) {
         if (i >= nodeIndex) {
             printf("⭕ Socket[%d]: connecting to %s:%d worker\n", socketIndex, host, port);
             sockets[socketIndex].assign(connectSocket(host, port));
+            shmCreator[socketIndex] = true;
             printf("⭕ Socket[%d]: connected\n", socketIndex);
         } else {
             printf("⭕ Socket[%d]: wait for %s:%d worker\n", socketIndex, host, port);
@@ -477,7 +673,9 @@ std::unique_ptr<NnNetwork> NnNetwork::serve(const char *host, const int port) {
     }
 
     printf("⭕ Network is initialized\n");
-    return std::unique_ptr<NnNetwork>(new NnNetwork(&sockets));
+    std::unique_ptr<NnNetwork> network(new NnNetwork(&sockets));
+    network->upgradeToShm(shmCreator, false);
+    return network;
 }
 
 std::unique_ptr<NnNetwork> NnNetwork::connect(NnUint nSockets, char **hosts, NnUint *ports) {
@@ -506,7 +704,104 @@ std::unique_ptr<NnNetwork> NnNetwork::connect(NnUint nSockets, char **hosts, NnU
         writeAckPacket(sockets[i].fd);
     }
     printf("⭕ Network is initialized\n");
-    return std::unique_ptr<NnNetwork>(new NnNetwork(&sockets));
+    std::unique_ptr<NnNetwork> network(new NnNetwork(&sockets));
+    network->upgradeToShm(std::vector<bool>(nSockets, true), true);
+    return network;
+}
+
+// One side of every connection (the one that opened it) creates the segment and names it; the other maps it if it is
+// on the same machine. All sides first send on the sockets they created, then answer the others, then read answers.
+void NnNetwork::upgradeToShm(const std::vector<bool> &isCreator, bool isRoot) {
+    char hostId[96];
+    shmHostId(hostId, sizeof(hostId));
+    const bool enabled = shmEnabled() && hostId[0] != '\0';
+    std::vector<void *> maps(nSockets, nullptr);
+    std::vector<NnShmHello> hellos(nSockets);
+    char boardName[64] = {0};
+    NnShmBoard *myBoard = nullptr;
+    const char *boardEnv = std::getenv("DLLAMA_SHM_BOARD");
+    if (isRoot && enabled && nSockets + 1u <= NN_SHM_BOARD_MAX_NODES && !(boardEnv != nullptr && boardEnv[0] == '0')) {
+        std::snprintf(boardName, sizeof(boardName), "/dllama-board-%d-%llx", (int)getpid(), syncNowNsForName());
+        myBoard = (NnShmBoard *)shmMap(boardName, true, sizeof(NnShmBoard));
+        if (myBoard == nullptr) boardName[0] = '\0';
+    }
+    bool everyoneHasBoard = myBoard != nullptr;
+    for (NnUint i = 0; i < nSockets; i++) {
+        if (!isCreator[i]) continue;
+        NnShmHello &h = hellos[i];
+        std::memset(&h, 0, sizeof(h));
+        std::memcpy(h.hostId, hostId, sizeof(h.hostId));
+        if (enabled) {
+            std::snprintf(h.name, sizeof(h.name), "/dllama-%d-%u-%llx", (int)getpid(), i, syncNowNsForName());
+            maps[i] = shmMap(h.name, true);
+            if (maps[i] == nullptr) h.name[0] = '\0';
+        }
+        std::memcpy(h.board, boardName, sizeof(h.board));
+        writeSocket(sockets[i], &h, sizeof(h));
+    }
+    for (NnUint i = 0; i < nSockets; i++) {
+        if (isCreator[i]) continue;
+        NnShmHello h;
+        readSocket(sockets[i], &h, sizeof(h));
+        h.hostId[sizeof(h.hostId) - 1] = '\0';
+        h.name[sizeof(h.name) - 1] = '\0';
+        NnByte ok = 0;
+        if (enabled && h.name[0] != '\0' && std::strcmp(h.hostId, hostId) == 0) {
+            maps[i] = shmMap(h.name, false);
+            ok = maps[i] != nullptr ? 1 : 0;
+        }
+        h.board[sizeof(h.board) - 1] = '\0';
+        if (enabled && h.board[0] != '\0' && board == nullptr && std::strcmp(h.hostId, hostId) == 0) {
+            board = (NnShmBoard *)shmMap(h.board, false, sizeof(NnShmBoard));
+            if (board != nullptr) ok |= 2;
+        }
+        writeSocket(sockets[i], &ok, sizeof(ok));
+        if (ok & 1) shmLinks[i] = shmLink(maps[i], false, sockets[i]);
+    }
+    NnUint nLinks = 0;
+    for (NnUint i = 0; i < nSockets; i++) {
+        if (isCreator[i]) {
+            NnByte ok = 0;
+            readSocket(sockets[i], &ok, sizeof(ok));
+#if NN_SHM_SUPPORTED
+            if (hellos[i].name[0] != '\0') shm_unlink(hellos[i].name);
+            if (!(ok & 2)) everyoneHasBoard = false;
+            if ((ok & 1) && maps[i] != nullptr)
+                shmLinks[i] = shmLink(maps[i], true, sockets[i]);
+            else if (maps[i] != nullptr)
+                munmap(maps[i], 2u * (sizeof(NnShmRing) + NN_SHM_RING_BYTES));
+#endif
+        }
+        if (shmLinks[i] != nullptr) nLinks++;
+    }
+#if NN_SHM_SUPPORTED
+    if (myBoard != nullptr) {
+        shm_unlink(boardName);
+        myBoard->state.store(everyoneHasBoard ? 1u : 2u, std::memory_order_release);
+        if (everyoneHasBoard)
+            board = myBoard;
+        else
+            munmap(myBoard, sizeof(NnShmBoard));
+    }
+#endif
+    if (nLinks > 0)
+        printf("⭕ Shared memory: %u of %u connections%s\n", nLinks, nSockets, board != nullptr ? ", sync board" : "");
+}
+
+// workers learn the root's decision the first time they sync
+bool NnNetwork::boardReady() {
+    if (board == nullptr) return false;
+    std::uint32_t state = board->state.load(std::memory_order_acquire);
+    for (unsigned long spins = 0; state == 0u; state = board->state.load(std::memory_order_acquire)) {
+        shmRelax();
+        if ((++spins & 0xFFFFFu) == 0u) checkShmPeers();
+    }
+    return state == 1u;
+}
+
+void NnNetwork::checkShmPeers() {
+    for (NnUint i = 0; i < nSockets; i++)
+        if (shmLinks[i] != nullptr) shmCheckPeer(shmLinks[i]);
 }
 
 NnNetwork::NnNetwork(std::vector<NnSocket> *sockets) {
@@ -516,11 +811,20 @@ NnNetwork::NnNetwork(std::vector<NnSocket> *sockets) {
         this->sockets[i] = sockets->at(i).release();
     this->sentBytes = new NnSize[nSockets]();
     this->recvBytes = new NnSize[nSockets]();
+    this->shmLinks = new NnShmLink*[nSockets]();
+    this->board = nullptr;
+    this->boardRound = 0u;
 }
 
 NnNetwork::~NnNetwork() {
     delete[] sentBytes;
     delete[] recvBytes;
+    for (NnUint i = 0; i < nSockets; i++)
+        delete shmLinks[i];
+    delete[] shmLinks;
+#if NN_SHM_SUPPORTED
+    if (board != nullptr) munmap(board, sizeof(NnShmBoard));
+#endif
     for (NnUint i = 0; i < nSockets; i++)
         destroySocket(sockets[i]);
     delete[] sockets;
@@ -536,6 +840,11 @@ void NnNetwork::setTurbo(bool enabled) {
 void NnNetwork::write(const NnUint socketIndex, const void *data, const NnSize size) {
     assert(socketIndex < nSockets);
 
+    if (shmLinks[socketIndex] != nullptr) {
+        shmWrite(shmLinks[socketIndex], data, size);
+        sentBytes[socketIndex] += size;
+        return;
+    }
     NnByte *current = (NnByte *)data;
     int s = sockets[socketIndex];
     for (NnSize chunk = 0; chunk < size; chunk += MAX_CHUNK_SIZE) {
@@ -549,6 +858,11 @@ void NnNetwork::write(const NnUint socketIndex, const void *data, const NnSize s
 void NnNetwork::read(const NnUint socketIndex, void *data, const NnSize size) {
     assert(socketIndex < nSockets);
 
+    if (shmLinks[socketIndex] != nullptr) {
+        shmRead(shmLinks[socketIndex], data, size);
+        recvBytes[socketIndex] += size;
+        return;
+    }
     NnByte *current = (NnByte *)data;
     int s = sockets[socketIndex];
     for (NnSize chunk = 0; chunk < size; chunk += MAX_CHUNK_SIZE) {
@@ -561,16 +875,46 @@ void NnNetwork::read(const NnUint socketIndex, void *data, const NnSize size) {
 
 void NnNetwork::writeAck(const NnUint socketIndex) {
     assert(socketIndex >= 0 && socketIndex < nSockets);
+    if (shmLinks[socketIndex] != nullptr) {
+        NnUint packet = ACK;
+        shmWrite(shmLinks[socketIndex], &packet, sizeof(packet));
+        return;
+    }
     writeAckPacket(sockets[socketIndex]);
 }
 
 void NnNetwork::readAck(const NnUint socketIndex) {
     assert(socketIndex >= 0 && socketIndex < nSockets);
+    if (shmLinks[socketIndex] != nullptr) {
+        NnUint packet;
+        shmRead(shmLinks[socketIndex], &packet, sizeof(packet));
+        if (packet != ACK)
+            throw std::runtime_error("Invalid ack packet");
+        return;
+    }
     readAckPacket(sockets[socketIndex]);
 }
 
 bool NnNetwork::tryReadWithMaxAttempts(NnUint socketIndex, void *data, NnSize size, unsigned long maxAttempts) {
     assert(socketIndex >= 0 && socketIndex < nSockets);
+    if (shmLinks[socketIndex] != nullptr) {
+        NnShmLink *l = shmLinks[socketIndex];
+        for (unsigned long attempt = 0; shmAvailable(l) < size; attempt++) {
+            if (maxAttempts > 0 && attempt >= maxAttempts) {
+                // nothing to do: after a while stop burning the core, and notice a peer that has gone
+                if (++l->idleReads > 200u) {
+                    shmCheckPeer(l);
+                    usleep(200);
+                }
+                return false;
+            }
+            shmRelax();
+        }
+        l->idleReads = 0;
+        shmRead(l, data, size);
+        recvBytes[socketIndex] += size;
+        return true;
+    }
     if (tryReadSocket(sockets[socketIndex], data, size, maxAttempts)) {
         recvBytes[socketIndex] += size;
         return true;
@@ -591,6 +935,11 @@ void NnNetwork::writeMany(NnUint n, NnSocketIo *ios) {
         for (NnUint i = 0; i < n; i++) {
             NnSocketIo *io = &ios[i];
             if (io->size > 0) {
+                if (shmLinks[io->socketIndex] != nullptr) {
+                    shmWrite(shmLinks[io->socketIndex], io->data, io->size);
+                    io->size = 0;
+                    continue;
+                }
                 isWriting = true;
                 int socket = sockets[io->socketIndex];
                 ssize_t chunkSize = io->size > MAX_CHUNK_SIZE ? MAX_CHUNK_SIZE : io->size;
@@ -623,6 +972,7 @@ void NnNetwork::writeAll(void *data, NnSize size) {
 
 void NnNetwork::readMany(NnUint n, NnSocketIo *ios) {
     bool isReading;
+    unsigned long shmSpins = 0;
     NnSize nBytes = 0;
     for (NnUint i = 0; i < n; i++) {
         NnSocketIo *io = &ios[i];
@@ -635,6 +985,17 @@ void NnNetwork::readMany(NnUint n, NnSocketIo *ios) {
             NnSocketIo *io = &ios[i];
             if (io->size > 0) {
                 isReading = true;
+                if (shmLinks[io->socketIndex] != nullptr) {
+                    NnShmLink *l = shmLinks[io->socketIndex];
+                    const NnSize got = shmReadSome(l, (NnByte *)io->data, io->size);
+                    io->size -= got;
+                    io->data = (char*)io->data + got;
+                    if (got == 0) {
+                        shmRelax();
+                        if ((++shmSpins & 0xFFFFFu) == 0u) shmCheckPeer(l);
+                    }
+                    continue;
+                }
                 int socket = sockets[io->socketIndex];
                 ssize_t r = recv(socket, (char*)io->data, io->size, 0);
                 if (r < 0) {
@@ -816,6 +1177,110 @@ static void syncNodeSlicesBatched(NnNetwork *network, NnUint nodeIndex, NnUint n
     }
 }
 
+static void boardWait(NnNetwork *network, NnUint nNodes, bool published, std::uint64_t round) {
+    NnShmBoard *board = network->board;
+    unsigned long spins = 0;
+    for (NnUint j = 0; j < nNodes; j++) {
+        const std::atomic<std::uint64_t> &counter = published ? board->nodes[j].published : board->nodes[j].consumed;
+        while (counter.load(std::memory_order_acquire) < round) {
+            shmRelax();
+            if ((++spins & 0xFFFFFu) == 0u) network->checkShmPeers();
+        }
+    }
+}
+
+// One sync step on the board; false if this step does not fit (every node decides the same from the same sizes).
+static bool syncOnBoard(NnNetwork *network, NnNetExecution *execution, NnNetConfig *netConfig, NnNodeConfig *nodeConfig, NnSegmentConfig *segmentConfig) {
+    const NnUint nNodes = netConfig->nNodes;
+    const NnUint me = nodeConfig->nodeIndex;
+    const NnUint batchSize = execution->batchSize;
+    NnSize total = 0;
+    for (NnUint i = 0; i < segmentConfig->nSyncs; i++) {
+        NnPipeConfig *pipeConfig = &netConfig->pipes[segmentConfig->syncs[i].pipeIndex];
+        total += getBytes(pipeConfig->size.floatType, pipeConfig->size.x) * batchSize;
+    }
+    if (total > NN_SHM_BOARD_BYTES)
+        return false;
+    NnShmBoard *board = network->board;
+    const std::uint64_t round = ++network->boardRound;
+    const bool compactLogits = logitsArgmaxEnabled();
+
+    boardWait(network, nNodes, false, round - 1u);
+    NnSize offset = 0;
+    for (NnUint i = 0; i < segmentConfig->nSyncs; i++) {
+        NnSyncConfig *syncConfig = &segmentConfig->syncs[i];
+        NnPipeConfig *pipeConfig = &netConfig->pipes[syncConfig->pipeIndex];
+        NnByte *pipe = execution->pipes[syncConfig->pipeIndex];
+        const NnSize rowBytes = getBytes(pipeConfig->size.floatType, pipeConfig->size.x);
+        const NnSize sliceBytes = rowBytes / nNodes;
+        NnByte *shared = &board->data[offset];
+        offset += rowBytes * batchSize;
+        if (syncConfig->syncType == SYNC_WITH_ROOT) {
+            if (me == 0u) std::memcpy(shared, pipe, rowBytes * batchSize);
+        } else if (syncConfig->syncType == SYNC_NODE_SLICES) {
+            for (NnUint b = 0; b < batchSize; b++)
+                std::memcpy(&shared[b * rowBytes + me * sliceBytes], &pipe[b * rowBytes + me * sliceBytes], sliceBytes);
+        } else if (syncConfig->syncType == SYNC_NODE_SLICES_EXCEPT_ROOT) {
+            if (me == 0u) continue;
+            for (NnUint b = 0; b < batchSize; b++) {
+                NnByte *mine = &pipe[b * rowBytes + me * sliceBytes];
+                NnSize sendBytes = sliceBytes;
+                if (compactLogits) { // as in syncNodeSlices: best value, its global index, second best value
+                    float *slice = (float *)mine;
+                    const NnSize n = sliceBytes / sizeof(float);
+                    NnSize best = 0;
+                    float second = -1e30f;
+                    for (NnSize k = 1; k < n; k++) {
+                        if (slice[k] > slice[best]) {
+                            second = slice[best];
+                            best = k;
+                        } else if (slice[k] > second) {
+                            second = slice[k];
+                        }
+                    }
+                    const float value = slice[best];
+                    slice[0] = value;
+                    slice[1] = (float)(n * me + best);
+                    slice[2] = second;
+                    sendBytes = 3u * sizeof(float);
+                }
+                std::memcpy(&shared[b * rowBytes + me * sliceBytes], mine, sendBytes);
+            }
+        } else {
+            throw std::invalid_argument("Unknown sync type");
+        }
+    }
+    board->nodes[me].published.store(round, std::memory_order_release);
+
+    boardWait(network, nNodes, true, round);
+    offset = 0;
+    for (NnUint i = 0; i < segmentConfig->nSyncs; i++) {
+        NnSyncConfig *syncConfig = &segmentConfig->syncs[i];
+        NnPipeConfig *pipeConfig = &netConfig->pipes[syncConfig->pipeIndex];
+        NnByte *pipe = execution->pipes[syncConfig->pipeIndex];
+        const NnSize rowBytes = getBytes(pipeConfig->size.floatType, pipeConfig->size.x);
+        const NnSize sliceBytes = rowBytes / nNodes;
+        const NnByte *shared = &board->data[offset];
+        offset += rowBytes * batchSize;
+        if (syncConfig->syncType == SYNC_WITH_ROOT) {
+            if (me != 0u) std::memcpy(pipe, shared, rowBytes * batchSize);
+        } else if (syncConfig->syncType == SYNC_NODE_SLICES) {
+            const NnSize before = me * sliceBytes, after = (me + 1u) * sliceBytes;
+            for (NnUint b = 0; b < batchSize; b++) {
+                std::memcpy(&pipe[b * rowBytes], &shared[b * rowBytes], before);
+                std::memcpy(&pipe[b * rowBytes + after], &shared[b * rowBytes + after], rowBytes - after);
+            }
+        } else if (me == 0u) {
+            const NnSize recvBytes = compactLogits ? 3u * sizeof(float) : sliceBytes;
+            for (NnUint b = 0; b < batchSize; b++)
+                for (NnUint j = 1; j < nNodes; j++)
+                    std::memcpy(&pipe[b * rowBytes + j * sliceBytes], &shared[b * rowBytes + j * sliceBytes], recvBytes);
+        }
+    }
+    board->nodes[me].consumed.store(round, std::memory_order_release);
+    return true;
+}
+
 NnNetworkNodeSynchronizer::NnNetworkNodeSynchronizer(NnNetwork *network, NnNetExecution *execution, NnNetConfig *netConfig, NnNodeConfig *nodeConfig) {
     this->network = network;
     this->execution = execution;
@@ -825,6 +1290,19 @@ NnNetworkNodeSynchronizer::NnNetworkNodeSynchronizer(NnNetwork *network, NnNetEx
 
 void NnNetworkNodeSynchronizer::sync(NnUint segmentIndex, NnUint nThreads, NnUint threadIndex) {
     NnSegmentConfig *segmentConfig = &nodeConfig->segments[segmentIndex];
+    if (network->boardReady()) {
+        // thread 0 does the whole step; the decision is the same on every thread
+        NnSize total = 0;
+        for (NnUint i = 0; i < segmentConfig->nSyncs; i++) {
+            NnPipeConfig *pipeConfig = &netConfig->pipes[segmentConfig->syncs[i].pipeIndex];
+            total += getBytes(pipeConfig->size.floatType, pipeConfig->size.x) * execution->batchSize;
+        }
+        if (total <= NN_SHM_BOARD_BYTES) {
+            if (threadIndex == 0u)
+                syncOnBoard(network, execution, netConfig, nodeConfig, segmentConfig);
+            return;
+        }
+    }
     const unsigned long long stepStart = (syncStatsEnabled() && threadIndex == 0u) ? syncNowNs() : 0u;
     struct StepEnd {
         unsigned long long start; NnNodeConfig *node; NnNetwork *net;
