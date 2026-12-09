@@ -349,26 +349,35 @@ static void gatedDeltaNet_F32(
         const float g = -expf(aLog[valueHead]) * softplus_F32(a[valueHead] + dtBias[valueHead]);
         const float decay = expf(g);
 
+        // The state is [key][value]. Every loop below runs along a state row (contiguous, no reduction),
+        // so the compiler vectorizes it: decay + read, then write + query.
+        assert(valueHeadDim <= 1024u);
+        float memory[1024];
+        float delta[1024];
+        for (NnUint valueIndex = 0u; valueIndex < valueHeadDim; valueIndex++)
+            memory[valueIndex] = 0.0f;
         for (NnUint keyIndex = 0u; keyIndex < keyHeadDim; keyIndex++) {
-            float *stateRow = &headState[keyIndex * valueHeadDim];
-            for (NnUint valueIndex = 0u; valueIndex < valueHeadDim; valueIndex++)
-                stateRow[valueIndex] *= decay;
+            float *__restrict__ stateRow = &headState[keyIndex * valueHeadDim];
+            const float kn = k[keyIndex] * kScale;
+            for (NnUint valueIndex = 0u; valueIndex < valueHeadDim; valueIndex++) {
+                const float decayed = stateRow[valueIndex] * decay;
+                stateRow[valueIndex] = decayed;
+                memory[valueIndex] += decayed * kn;
+            }
         }
-
         for (NnUint valueIndex = 0u; valueIndex < valueHeadDim; valueIndex++) {
-            float memoryValue = 0.0f;
-            for (NnUint keyIndex = 0u; keyIndex < keyHeadDim; keyIndex++)
-                memoryValue += headState[keyIndex * valueHeadDim + valueIndex] * (k[keyIndex] * kScale);
-            const float delta = (v[valueIndex] - memoryValue) * beta;
-            for (NnUint keyIndex = 0u; keyIndex < keyHeadDim; keyIndex++)
-                headState[keyIndex * valueHeadDim + valueIndex] += (k[keyIndex] * kScale) * delta;
+            delta[valueIndex] = (v[valueIndex] - memory[valueIndex]) * beta;
+            headOutput[valueIndex] = 0.0f;
         }
-
-        for (NnUint valueIndex = 0u; valueIndex < valueHeadDim; valueIndex++) {
-            float result = 0.0f;
-            for (NnUint keyIndex = 0u; keyIndex < keyHeadDim; keyIndex++)
-                result += headState[keyIndex * valueHeadDim + valueIndex] * (q[keyIndex] * qScale);
-            headOutput[valueIndex] = result;
+        for (NnUint keyIndex = 0u; keyIndex < keyHeadDim; keyIndex++) {
+            float *__restrict__ stateRow = &headState[keyIndex * valueHeadDim];
+            const float kn = k[keyIndex] * kScale;
+            const float qn = q[keyIndex] * qScale;
+            for (NnUint valueIndex = 0u; valueIndex < valueHeadDim; valueIndex++) {
+                const float updated = stateRow[valueIndex] + kn * delta[valueIndex];
+                stateRow[valueIndex] = updated;
+                headOutput[valueIndex] += updated * qn;
+            }
         }
     }
 }
@@ -2551,6 +2560,30 @@ static void hcMixForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnUint bat
     const NnUint dim = context->outputSize.x;
     const NnUint hcDim = context->inputSize.x;
     const float scale = 1.0f / (float)config->nStreams;
+#if defined(__AVX2__)
+    if (dim % 8u == 0u) {
+        // threads take whole groups of 8, so the result does not depend on the thread count
+        SPLIT_THREADS(groupStart, groupEnd, dim / 8u, nThreads, threadIndex);
+        const __m256 ones = _mm256_set1_ps(1.0f);
+        const __m256 zero = _mm256_setzero_ps();
+        const __m256 vScale = _mm256_set1_ps(scale);
+        for (NnUint batchIndex = 0u; batchIndex < batchSize; batchIndex++) {
+            const float *xn = (float *)context->input[batchIndex];
+            const float *gate = &gates[(NnSize)batchIndex * hcDim];
+            float *output = (float *)context->output[batchIndex];
+            for (NnUint i = groupStart * 8u; i < groupEnd * 8u; i += 8u) {
+                __m256 sum = zero;
+                for (NnUint c = 0u; c < config->nStreams; c++) {
+                    const __m256 g = _mm256_loadu_ps(&gate[c * dim + i]);
+                    const __m256 denominator = _mm256_add_ps(ones, expf_avx2(_mm256_sub_ps(zero, g)));
+                    sum = _mm256_add_ps(sum, _mm256_div_ps(_mm256_loadu_ps(&xn[c * dim + i]), denominator));
+                }
+                _mm256_storeu_ps(&output[i], _mm256_mul_ps(sum, vScale));
+            }
+        }
+        return;
+    }
+#endif
     SPLIT_THREADS(start, end, dim, nThreads, threadIndex);
     for (NnUint batchIndex = 0u; batchIndex < batchSize; batchIndex++) {
         const float *xn = (float *)context->input[batchIndex];
