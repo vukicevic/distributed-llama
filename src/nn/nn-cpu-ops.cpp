@@ -1083,11 +1083,12 @@ static void multiheadAtt_F16(
     const float headDimRoot = sqrtf(headDim);
     for (NnUint h0 = h0Start; h0 < h0End; h0++) {
         const float *hQ = &q[h0 * headDim];
-        const std::uint16_t *hKc = &keyCache[(h0 / kvMul) * headDim];
-        const std::uint16_t *hVc = &valueCache[(h0 / kvMul) * headDim];
+        (void)kvDim0;
+        const std::uint16_t *hKc = &keyCache[(NnSize)(h0 / kvMul) * seqLen * headDim];
+        const std::uint16_t *hVc = &valueCache[(NnSize)(h0 / kvMul) * seqLen * headDim];
         float *hAtt = &att[h0 * seqLen];
         for (NnUint t = 0; t < attentionLength; t++) {
-            const std::uint16_t *k = &hKc[(NnSize)t * kvDim0];
+            const std::uint16_t *k = &hKc[(NnSize)t * headDim];
             __m256 u = _mm256_setzero_ps();
             for (NnUint i = 0; i < headDim; i += 8)
                 u = _mm256_fmadd_ps(_mm256_loadu_ps(&hQ[i]), _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&k[i])), u);
@@ -1097,7 +1098,7 @@ static void multiheadAtt_F16(
         float *hY = &y[h0 * headDim];
         std::memset(hY, 0, headDim * sizeof(float));
         for (NnUint t = 0; t < attentionLength; t++) {
-            const std::uint16_t *v = &hVc[(NnSize)t * kvDim0];
+            const std::uint16_t *v = &hVc[(NnSize)t * headDim];
             const __m256 a = _mm256_set1_ps(hAtt[t]);
             for (NnUint i = 0; i < headDim; i += 8)
                 _mm256_storeu_ps(&hY[i], _mm256_fmadd_ps(a, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&v[i])), _mm256_loadu_ps(&hY[i])));
@@ -2116,33 +2117,36 @@ static void initMultiHeadAttForward(NnCpuOpContext *context) {
 static std::vector<float> gAttPartials;
 static std::atomic_uint gAttArrived[ATT_SPLIT_MAX_ROWS];
 
+static inline NnSize attPartialStride(NnUint hd) {
+    return ((NnSize)hd + 2u + 15u) & ~(NnSize)15u;
+}
+
 static void initMultiHeadAttSplit(const NnMultiHeadAttOpConfig *config) {
-    const NnSize need = (NnSize)ATT_SPLIT_MAX_ROWS * ATT_SPLIT_MAX_THREADS * config->nHeads0 * (config->headDim + 2u);
+    const NnSize stride = attPartialStride(config->headDim);
+    const NnSize need = (NnSize)ATT_SPLIT_MAX_ROWS * ATT_SPLIT_MAX_THREADS * config->nHeads0 * stride + 16u;
     if (gAttPartials.size() < need)
         gAttPartials.resize(need);
 }
 
-// exp(score - max) for a range of positions, in place; returns the sum. The scalar expf was about half of the
-// attention time for short heads. Opt-in with DLLAMA_ATT_VEC_EXP=1: it changes the output slightly and measured only 1-3%.
-static inline float attWeights(float *hAtt, const NnUint tStart, const NnUint tEnd, const float m) {
-    NnUint t = tStart;
+static inline float attWeightsLen(float *scores, const NnUint len, const float m) {
+    NnUint i = 0u;
     float sum = 0.0f;
 #if defined(__AVX2__)
     static const bool vectorExp = envSet("DLLAMA_ATT_VEC_EXP");
     if (vectorExp) {
         const __m256 mv = _mm256_set1_ps(m);
         __m256 sv = _mm256_setzero_ps();
-        for (; t + 8u <= tEnd; t += 8u) {
-            const __m256 w = expf_avx2(_mm256_sub_ps(_mm256_loadu_ps(&hAtt[t]), mv));
-            _mm256_storeu_ps(&hAtt[t], w);
+        for (; i + 8u <= len; i += 8u) {
+            const __m256 w = expf_avx2(_mm256_sub_ps(_mm256_loadu_ps(&scores[i]), mv));
+            _mm256_storeu_ps(&scores[i], w);
             sv = _mm256_add_ps(sv, w);
         }
         sum = horizontalSum_avx2(sv);
     }
 #endif
-    for (; t < tEnd; t++) {
-        const float w = expf(hAtt[t] - m);
-        hAtt[t] = w;
+    for (; i < len; i++) {
+        const float w = expf(scores[i] - m);
+        scores[i] = w;
         sum += w;
     }
     return sum;
@@ -2150,50 +2154,132 @@ static inline float attWeights(float *hAtt, const NnUint tStart, const NnUint tE
 
 static bool multiHeadAttSplit_F32(NnUint nThreads, NnUint threadIndex, NnCpuOpContext *context, const NnMultiHeadAttOpConfig *config,
     float *y, const float *q, float *att, const float *keyCache, const float *valueCache, const NnUint attentionLength, const NnUint row) {
+    (void)context;
     const NnUint hd = config->headDim;
     const NnUint nH = config->nHeads0;
-    const NnSize stride = (NnSize)hd + 2u;
+    const NnSize stride = attPartialStride(hd);
     if (nThreads > ATT_SPLIT_MAX_THREADS || row >= ATT_SPLIT_MAX_ROWS || hd > 512u)
         return false;
-    float *rowPartials = &gAttPartials[(NnSize)row * ATT_SPLIT_MAX_THREADS * nH * stride];
+    uintptr_t rawAddr = (uintptr_t)gAttPartials.data();
+    float *alignedBase = (float *)((rawAddr + 63u) & ~(uintptr_t)63u);
+    float *rowPartials = &alignedBase[(NnSize)row * ATT_SPLIT_MAX_THREADS * nH * stride];
     const NnUint kvMul = config->nHeads / config->nKvHeads;
     const float scale = 1.0f / sqrtf((float)hd);
     SPLIT_THREADS(tStart, tEnd, attentionLength, nThreads, threadIndex);
+    const NnUint len = tEnd > tStart ? tEnd - tStart : 0u;
     float *mine = &rowPartials[(NnSize)threadIndex * nH * stride];
+    float localScores[2048];
     for (NnUint h = 0; h < nH; h++) {
         float *p = &mine[h * stride];
         float *acc = p + 2;
-        std::memset(acc, 0, hd * sizeof(float));
-        if (tStart >= tEnd) {
+        if (len == 0u) {
             p[0] = -INFINITY;
             p[1] = 0.0f;
             continue;
         }
         const float *hQ = &q[h * hd];
         const NnUint kvIndex = h / kvMul;
-        const float *hK = &keyCache[kvIndex * hd];
-        const float *hV = &valueCache[kvIndex * hd];
-        float *hAtt = &att[h * config->seqLen];
+        float *scores = len <= 2048u ? localScores : (&att[h * config->seqLen] + tStart);
         float m = -INFINITY;
 #if defined(__AVX2__) && defined(__F16C__)
         if (config->kvF16) {
-            const std::uint16_t *hK16 = (const std::uint16_t *)keyCache + kvIndex * hd;
-            const std::uint16_t *hV16 = (const std::uint16_t *)valueCache + kvIndex * hd;
-            for (NnUint t = tStart; t < tEnd; t++) {
-                const std::uint16_t *k = &hK16[(NnSize)t * config->kvDim0];
-                __m256 u = _mm256_setzero_ps();
-                for (NnUint i = 0; i < hd; i += 8)
-                    u = _mm256_fmadd_ps(_mm256_loadu_ps(&hQ[i]), _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&k[i])), u);
-                const float sc = horizontalSum_avx2(u) * scale;
-                hAtt[t] = sc;
+            const std::uint16_t *hK16 = (const std::uint16_t *)keyCache + (NnSize)kvIndex * config->seqLen * hd;
+            const std::uint16_t *hV16 = (const std::uint16_t *)valueCache + (NnSize)kvIndex * config->seqLen * hd;
+            if (hd == 64u) {
+                const __m256 sv = _mm256_set1_ps(scale);
+                const __m256 q0 = _mm256_mul_ps(_mm256_loadu_ps(hQ + 0), sv);
+                const __m256 q1 = _mm256_mul_ps(_mm256_loadu_ps(hQ + 8), sv);
+                const __m256 q2 = _mm256_mul_ps(_mm256_loadu_ps(hQ + 16), sv);
+                const __m256 q3 = _mm256_mul_ps(_mm256_loadu_ps(hQ + 24), sv);
+                const __m256 q4 = _mm256_mul_ps(_mm256_loadu_ps(hQ + 32), sv);
+                const __m256 q5 = _mm256_mul_ps(_mm256_loadu_ps(hQ + 40), sv);
+                const __m256 q6 = _mm256_mul_ps(_mm256_loadu_ps(hQ + 48), sv);
+                const __m256 q7 = _mm256_mul_ps(_mm256_loadu_ps(hQ + 56), sv);
+                NnUint idx = 0u;
+                for (; idx + 1u < len; idx += 2u) {
+                    const std::uint16_t *k0 = &hK16[(NnSize)(tStart + idx) * 64u];
+                    const std::uint16_t *k1 = k0 + 64u;
+                    __m256 a0 = _mm256_mul_ps(q0, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k0 + 0))));
+                    __m256 a1 = _mm256_mul_ps(q1, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k0 + 8))));
+                    __m256 b0 = _mm256_mul_ps(q0, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k1 + 0))));
+                    __m256 b1 = _mm256_mul_ps(q1, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k1 + 8))));
+                    a0 = _mm256_fmadd_ps(q2, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k0 + 16))), a0);
+                    a1 = _mm256_fmadd_ps(q3, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k0 + 24))), a1);
+                    b0 = _mm256_fmadd_ps(q2, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k1 + 16))), b0);
+                    b1 = _mm256_fmadd_ps(q3, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k1 + 24))), b1);
+                    a0 = _mm256_fmadd_ps(q4, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k0 + 32))), a0);
+                    a1 = _mm256_fmadd_ps(q5, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k0 + 40))), a1);
+                    b0 = _mm256_fmadd_ps(q4, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k1 + 32))), b0);
+                    b1 = _mm256_fmadd_ps(q5, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k1 + 40))), b1);
+                    a0 = _mm256_fmadd_ps(q6, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k0 + 48))), a0);
+                    a1 = _mm256_fmadd_ps(q7, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k0 + 56))), a1);
+                    b0 = _mm256_fmadd_ps(q6, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k1 + 48))), b0);
+                    b1 = _mm256_fmadd_ps(q7, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k1 + 56))), b1);
+                    const float sc0 = horizontalSum_avx2(_mm256_add_ps(a0, a1));
+                    const float sc1 = horizontalSum_avx2(_mm256_add_ps(b0, b1));
+                    scores[idx] = sc0;
+                    scores[idx + 1u] = sc1;
+                    m = std::max(m, std::max(sc0, sc1));
+                }
+                if (idx < len) {
+                    const std::uint16_t *k0 = &hK16[(NnSize)(tStart + idx) * 64u];
+                    __m256 a0 = _mm256_mul_ps(q0, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k0 + 0))));
+                    __m256 a1 = _mm256_mul_ps(q1, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k0 + 8))));
+                    a0 = _mm256_fmadd_ps(q2, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k0 + 16))), a0);
+                    a1 = _mm256_fmadd_ps(q3, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k0 + 24))), a1);
+                    a0 = _mm256_fmadd_ps(q4, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k0 + 32))), a0);
+                    a1 = _mm256_fmadd_ps(q5, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k0 + 40))), a1);
+                    a0 = _mm256_fmadd_ps(q6, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k0 + 48))), a0);
+                    a1 = _mm256_fmadd_ps(q7, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k0 + 56))), a1);
+                    const float sc0 = horizontalSum_avx2(_mm256_add_ps(a0, a1));
+                    scores[idx] = sc0;
+                    m = std::max(m, sc0);
+                }
+                const float sum16 = attWeightsLen(scores, len, m);
+                __m256 v0 = _mm256_setzero_ps(), v1 = _mm256_setzero_ps();
+                __m256 v2 = _mm256_setzero_ps(), v3 = _mm256_setzero_ps();
+                __m256 v4 = _mm256_setzero_ps(), v5 = _mm256_setzero_ps();
+                __m256 v6 = _mm256_setzero_ps(), v7 = _mm256_setzero_ps();
+                for (NnUint i = 0u; i < len; i++) {
+                    const __m256 wv = _mm256_set1_ps(scores[i]);
+                    const std::uint16_t *v = &hV16[(NnSize)(tStart + i) * 64u];
+                    v0 = _mm256_fmadd_ps(wv, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(v + 0))), v0);
+                    v1 = _mm256_fmadd_ps(wv, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(v + 8))), v1);
+                    v2 = _mm256_fmadd_ps(wv, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(v + 16))), v2);
+                    v3 = _mm256_fmadd_ps(wv, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(v + 24))), v3);
+                    v4 = _mm256_fmadd_ps(wv, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(v + 32))), v4);
+                    v5 = _mm256_fmadd_ps(wv, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(v + 40))), v5);
+                    v6 = _mm256_fmadd_ps(wv, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(v + 48))), v6);
+                    v7 = _mm256_fmadd_ps(wv, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(v + 56))), v7);
+                }
+                _mm256_storeu_ps(acc + 0, v0);  _mm256_storeu_ps(acc + 8, v1);
+                _mm256_storeu_ps(acc + 16, v2); _mm256_storeu_ps(acc + 24, v3);
+                _mm256_storeu_ps(acc + 32, v4); _mm256_storeu_ps(acc + 40, v5);
+                _mm256_storeu_ps(acc + 48, v6); _mm256_storeu_ps(acc + 56, v7);
+                p[0] = m;
+                p[1] = sum16;
+                continue;
+            }
+            std::memset(acc, 0, hd * sizeof(float));
+            for (NnUint idx = 0u; idx < len; idx++) {
+                const std::uint16_t *k = &hK16[(NnSize)(tStart + idx) * hd];
+                __m256 u0 = _mm256_setzero_ps(), u1 = _mm256_setzero_ps();
+                NnUint i = 0u;
+                for (; i + 16u <= hd; i += 16u) {
+                    u0 = _mm256_fmadd_ps(_mm256_loadu_ps(&hQ[i]), _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&k[i])), u0);
+                    u1 = _mm256_fmadd_ps(_mm256_loadu_ps(&hQ[i + 8u]), _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&k[i + 8u])), u1);
+                }
+                for (; i < hd; i += 8u)
+                    u0 = _mm256_fmadd_ps(_mm256_loadu_ps(&hQ[i]), _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&k[i])), u0);
+                const float sc = horizontalSum_avx2(_mm256_add_ps(u0, u1)) * scale;
+                scores[idx] = sc;
                 m = std::max(m, sc);
             }
-            const float sum16 = attWeights(hAtt, tStart, tEnd, m);
-            for (NnUint t = tStart; t < tEnd; t++) {
-                const float w = hAtt[t];
-                const std::uint16_t *v = &hV16[(NnSize)t * config->kvDim0];
-                const __m256 wv = _mm256_set1_ps(w);
-                for (NnUint i = 0; i < hd; i += 8)
+            const float sum16 = attWeightsLen(scores, len, m);
+            for (NnUint idx = 0u; idx < len; idx++) {
+                const __m256 wv = _mm256_set1_ps(scores[idx]);
+                const std::uint16_t *v = &hV16[(NnSize)(tStart + idx) * hd];
+                for (NnUint i = 0u; i < hd; i += 8u)
                     _mm256_storeu_ps(&acc[i], _mm256_fmadd_ps(wv, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&v[i])), _mm256_loadu_ps(&acc[i])));
             }
             p[0] = m;
@@ -2201,15 +2287,18 @@ static bool multiHeadAttSplit_F32(NnUint nThreads, NnUint threadIndex, NnCpuOpCo
             continue;
         }
 #endif
-        for (NnUint t = tStart; t < tEnd; t++) {
-            const float sc = dotProduct_F32(hQ, &hK[(NnSize)t * config->kvDim0], hd) * scale;
-            hAtt[t] = sc;
+        std::memset(acc, 0, hd * sizeof(float));
+        const float *hK = &keyCache[kvIndex * hd];
+        const float *hV = &valueCache[kvIndex * hd];
+        for (NnUint idx = 0u; idx < len; idx++) {
+            const float sc = dotProduct_F32(hQ, &hK[(NnSize)(tStart + idx) * config->kvDim0], hd) * scale;
+            scores[idx] = sc;
             m = std::max(m, sc);
         }
-        const float sum = attWeights(hAtt, tStart, tEnd, m);
-        for (NnUint t = tStart; t < tEnd; t++) {
-            const float w = hAtt[t];
-            const float *v = &hV[(NnSize)t * config->kvDim0];
+        const float sum = attWeightsLen(scores, len, m);
+        for (NnUint idx = 0u; idx < len; idx++) {
+            const float w = scores[idx];
+            const float *v = &hV[(NnSize)(tStart + idx) * config->kvDim0];
             NnUint i = 0;
 #if defined(__AVX2__)
             const __m256 wv = _mm256_set1_ps(w);
@@ -2224,25 +2313,69 @@ static bool multiHeadAttSplit_F32(NnUint nThreads, NnUint threadIndex, NnCpuOpCo
     }
     if (gAttArrived[row].fetch_add(1u, std::memory_order_acq_rel) != nThreads - 1u)
         return true;
-    // last thread: combine partials of all threads
     for (NnUint h = 0; h < nH; h++) {
         float M = -INFINITY;
         for (NnUint c = 0; c < nThreads; c++)
             M = std::max(M, rowPartials[((NnSize)c * nH + h) * stride]);
         float S = 0.0f;
         float *hY = &y[h * hd];
+#if defined(__AVX2__)
+        if (hd == 64u) {
+            __m256 y0 = _mm256_setzero_ps(), y1 = _mm256_setzero_ps();
+            __m256 y2 = _mm256_setzero_ps(), y3 = _mm256_setzero_ps();
+            __m256 y4 = _mm256_setzero_ps(), y5 = _mm256_setzero_ps();
+            __m256 y6 = _mm256_setzero_ps(), y7 = _mm256_setzero_ps();
+            for (NnUint c = 0; c < nThreads; c++) {
+                const float *p = &rowPartials[((NnSize)c * nH + h) * stride];
+                if (p[1] == 0.0f) continue;
+                const float f = expf(p[0] - M);
+                S += p[1] * f;
+                const __m256 fv = _mm256_set1_ps(f);
+                const float *pa = p + 2;
+                y0 = _mm256_fmadd_ps(fv, _mm256_loadu_ps(pa + 0), y0);
+                y1 = _mm256_fmadd_ps(fv, _mm256_loadu_ps(pa + 8), y1);
+                y2 = _mm256_fmadd_ps(fv, _mm256_loadu_ps(pa + 16), y2);
+                y3 = _mm256_fmadd_ps(fv, _mm256_loadu_ps(pa + 24), y3);
+                y4 = _mm256_fmadd_ps(fv, _mm256_loadu_ps(pa + 32), y4);
+                y5 = _mm256_fmadd_ps(fv, _mm256_loadu_ps(pa + 40), y5);
+                y6 = _mm256_fmadd_ps(fv, _mm256_loadu_ps(pa + 48), y6);
+                y7 = _mm256_fmadd_ps(fv, _mm256_loadu_ps(pa + 56), y7);
+            }
+            const __m256 invv = _mm256_set1_ps(1.0f / S);
+            _mm256_storeu_ps(hY + 0,  _mm256_mul_ps(y0, invv));
+            _mm256_storeu_ps(hY + 8,  _mm256_mul_ps(y1, invv));
+            _mm256_storeu_ps(hY + 16, _mm256_mul_ps(y2, invv));
+            _mm256_storeu_ps(hY + 24, _mm256_mul_ps(y3, invv));
+            _mm256_storeu_ps(hY + 32, _mm256_mul_ps(y4, invv));
+            _mm256_storeu_ps(hY + 40, _mm256_mul_ps(y5, invv));
+            _mm256_storeu_ps(hY + 48, _mm256_mul_ps(y6, invv));
+            _mm256_storeu_ps(hY + 56, _mm256_mul_ps(y7, invv));
+            continue;
+        }
+#endif
         std::memset(hY, 0, hd * sizeof(float));
         for (NnUint c = 0; c < nThreads; c++) {
             const float *p = &rowPartials[((NnSize)c * nH + h) * stride];
-            if (p[1] == 0.0f)
-                continue;
+            if (p[1] == 0.0f) continue;
             const float f = expf(p[0] - M);
             S += p[1] * f;
-            for (NnUint i = 0; i < hd; i++)
+            NnUint i = 0;
+#if defined(__AVX2__)
+            const __m256 fv = _mm256_set1_ps(f);
+            for (; i + 8u <= hd; i += 8u)
+                _mm256_storeu_ps(&hY[i], _mm256_fmadd_ps(fv, _mm256_loadu_ps(&p[2 + i]), _mm256_loadu_ps(&hY[i])));
+#endif
+            for (; i < hd; i++)
                 hY[i] += f * p[2 + i];
         }
         const float inv = 1.0f / S;
-        for (NnUint i = 0; i < hd; i++)
+        NnUint i = 0;
+#if defined(__AVX2__)
+        const __m256 invv = _mm256_set1_ps(inv);
+        for (; i + 8u <= hd; i += 8u)
+            _mm256_storeu_ps(&hY[i], _mm256_mul_ps(_mm256_loadu_ps(&hY[i]), invv));
+#endif
+        for (; i < hd; i++)
             hY[i] *= inv;
     }
     gAttArrived[row].store(0u, std::memory_order_release);
@@ -2499,15 +2632,29 @@ static void shiftForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnUint bat
     if (config->f16) {
         if (threadIndex != 0u) return;
         const NnUint dim = context->inputSize.x;
+        const NnUint hd = config->headDim;
         for (NnUint batchIndex = 0; batchIndex < batchSize; batchIndex++) {
             const NnSize index = floatToUintInRange(indexes[batchIndex], 0u, nSlots, "SHIFT position must be an integer inside the output");
             const float *in = (const float *)context->input[batchIndex];
-            std::uint16_t *out = (std::uint16_t *)output + index * dim;
-            NnUint i = 0;
-            for (; i + 8u <= dim; i += 8u)
-                _mm_storeu_si128((__m128i *)&out[i], _mm256_cvtps_ph(_mm256_loadu_ps(&in[i]), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
-            for (; i < dim; i++)
-                out[i] = _cvtss_sh(in[i], _MM_FROUND_TO_NEAREST_INT);
+            if (hd > 0u && dim % hd == 0u) {
+                const NnUint nKvH = dim / hd;
+                for (NnUint h = 0u; h < nKvH; h++) {
+                    const float *hin = in + (NnSize)h * hd;
+                    std::uint16_t *hout = (std::uint16_t *)output + ((NnSize)h * nSlots + index) * hd;
+                    NnUint i = 0u;
+                    for (; i + 8u <= hd; i += 8u)
+                        _mm_storeu_si128((__m128i *)&hout[i], _mm256_cvtps_ph(_mm256_loadu_ps(&hin[i]), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+                    for (; i < hd; i++)
+                        hout[i] = _cvtss_sh(hin[i], _MM_FROUND_TO_NEAREST_INT);
+                }
+            } else {
+                std::uint16_t *out = (std::uint16_t *)output + index * dim;
+                NnUint i = 0u;
+                for (; i + 8u <= dim; i += 8u)
+                    _mm_storeu_si128((__m128i *)&out[i], _mm256_cvtps_ph(_mm256_loadu_ps(&in[i]), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+                for (; i < dim; i++)
+                    out[i] = _cvtss_sh(in[i], _MM_FROUND_TO_NEAREST_INT);
+            }
         }
         return;
     }

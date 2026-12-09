@@ -322,7 +322,8 @@ typedef struct {
 
 typedef struct {
     NnUint indexPipeIndex;
-    NnUint f16; // 1: store the row as 16-bit floats (half the bytes of the slot)
+    NnUint f16;     // 1: store the row as 16-bit floats (half the bytes of the slot)
+    NnUint headDim; // >0 with f16: store head-major [nKvHeads0][seqLen][headDim] for contiguous per-head attention scans
 } NnShiftOpCodeConfig;
 
 typedef struct {

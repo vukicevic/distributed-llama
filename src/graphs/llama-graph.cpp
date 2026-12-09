@@ -364,13 +364,13 @@ std::unique_ptr<LlmGraph> LlamaLlmModel::buildGraph(
                 pointerBatchConfig(SRC_BUFFER, kTempBufferIndex),
                 pointerRawConfig(SRC_BUFFER, kBufferIndex),
                 size0(),
-                NnShiftOpCodeConfig{n.positionPipeIndex, kvF16});
+                NnShiftOpCodeConfig{n.positionPipeIndex, kvF16, kvF16 ? h->headDim : 0u});
             att.addOp(
                 OP_SHIFT, "block_shift_v", layerIndex,
                 pointerBatchConfig(SRC_BUFFER, vTempBufferIndex),
                 pointerRawConfig(SRC_BUFFER, vBufferIndex),
                 size0(),
-                NnShiftOpCodeConfig{n.positionPipeIndex, kvF16});
+                NnShiftOpCodeConfig{n.positionPipeIndex, kvF16, kvF16 ? h->headDim : 0u});
             att.addOp(
                 OP_MULTIHEAD_ATT, "block_multihead_att", layerIndex,
                 pointerBatchedSliceConfig(SRC_BUFFER, zBufferIndex),
