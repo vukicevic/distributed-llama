@@ -271,9 +271,7 @@ void runInferenceApp(AppCliArgs *args, void (*handler)(AppInferenceContext *cont
     const LlmModel &model = resolveLlmModel(magic);
     std::unique_ptr<LlmHeader> header = loadLlmHeader(
         model, magic, args->modelPath, args->maxSeqLen, args->syncType);
-    if (nNodes > header->nKvHeads)
-        // TODO: https://github.com/b4rtaz/distributed-llama/issues/70
-        throw std::runtime_error("This version does not support more nodes than the number of KV heads in the model");
+    // More nodes than KV heads: groups of nodes share a KV head (see kvSliceNodes); the graph rejects unsupported cases.
     if (header->weightType == F_Q40 && header->syncType != F_Q80)
         throw std::runtime_error("This version supports only Q40 weights with Q80 sync type");
 

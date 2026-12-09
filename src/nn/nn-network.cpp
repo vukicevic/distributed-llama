@@ -1127,7 +1127,8 @@ NnSize NnRootWeightLoader::loadRowMatmulSlices(const char *opName, const NnUint 
     } else {
         allocate(slice->sliceSize.nBytes);
         for (NnUint nodeIndex = 0; nodeIndex < nNodes; nodeIndex++) {
-            splitRowMatmulWeight(slice, nodeIndex, weight, temp);
+            // a slice cut into fewer parts than nodes is shared by groups of nodes (KV heads)
+            splitRowMatmulWeight(slice, nodeIndex * slice->nNodes / nNodes, weight, temp);
             if (nodeIndex == 0u)
                 executor->loadWeight(opName, opIndex, offset, slice->sliceSize.nBytes, temp);
             else

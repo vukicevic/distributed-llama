@@ -226,6 +226,16 @@ NnUint Timer::elapsedMicroseconds() {
 
 // slicers
 
+// Number of K/V slices. With more nodes than KV heads, groups of nodes share one KV head: each node of a group
+// computes that head itself (node i uses slice i * nKvSlices / nNodes), so K/V are cut into nKvHeads slices only.
+NnUint kvSliceNodes(NnUint nKvHeads, NnUint nNodes) {
+    if (nKvHeads % nNodes == 0u)
+        return nNodes;
+    if (nNodes % nKvHeads != 0u)
+        throw std::invalid_argument("The number of nodes must divide, or be a multiple of, the number of KV heads");
+    return nKvHeads;
+}
+
 NnKvCacheSlice sliceKvCache(NnUint kvDim, NnUint seqLen, NnUint nNodes) {
     NnKvCacheSlice s;
     assert(kvDim % nNodes == 0);
@@ -260,11 +270,14 @@ NnColMatmulSlice sliceColMatmul(NnFloatType type, NnUint nNodes, NnUint n, NnUin
     return s;
 }
 
-NnRopeSlice sliceRope(NnRopeType type, NnUint qDim, NnUint kvDim, NnUint nKvHeads, NnUint nNodes, NnUint seqLen, NnUint headDim, float ropeTheta, NnUint nodeIndex) {
+NnRopeSlice sliceRope(NnRopeType type, NnUint qDim, NnUint kvDim, NnUint nKvHeads, NnUint nNodes, NnUint seqLen, NnUint headDim, float ropeTheta, NnUint nodeIndex, NnUint nKvNodes) {
     NnRopeSlice s;
+    if (nKvNodes == 0u) nKvNodes = nNodes;
     assert(qDim >= kvDim);
     assert(qDim % nNodes == 0);
-    assert(kvDim % nNodes == 0);
+    assert(kvDim % nKvNodes == 0);
+    if (nKvNodes != nNodes && type != ROPE_FALCON)
+        throw std::invalid_argument("Shared KV heads are supported only with per-head (falcon) rope");
 
     s.kvDim = kvDim;
     s.nKvHeads = nKvHeads;
@@ -273,7 +286,7 @@ NnRopeSlice sliceRope(NnRopeType type, NnUint qDim, NnUint kvDim, NnUint nKvHead
     s.ropeTheta = ropeTheta;
 
     s.qDim0 = qDim / nNodes;
-    s.kvDim0 = kvDim / nNodes;
+    s.kvDim0 = kvDim / nKvNodes;
     assert(s.qDim0 % 2 == 0);
     assert(s.kvDim0 % 2 == 0);
 
@@ -310,7 +323,8 @@ NnUint splitRowMatmulWeight(NnRowMatmulSlice *slice, NnUint nodeIndex, NnByte *w
     assert(slice->n % blockSize == 0);
 
     NnSize n = slice->n / blockSize;
-    NnSize offset = slice->d0 * nodeIndex * n * batchBytes;
+    assert(nodeIndex < slice->nNodes);
+    NnSize offset = (NnSize)slice->d0 * nodeIndex * n * batchBytes;
     NnSize copiedBytes = 0;
     for (NnUint d = 0; d < slice->d0; d++) {
         for (NnUint j = 0; j < n; j++) {

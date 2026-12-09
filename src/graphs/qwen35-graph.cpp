@@ -140,6 +140,8 @@ std::unique_ptr<LlmGraph> Qwen35LlmModel::buildGraph(
         ? BATCH_MODE_LAST
         : BATCH_MODE_ALL;
 
+    if (h->nKvHeads % nNodes != 0u)
+        throw std::runtime_error("This graph does not support more nodes than the number of KV heads in the model");
     assert(h->linearNKeyHeads % nNodes == 0);
     assert(h->linearNValueHeads % nNodes == 0);
 

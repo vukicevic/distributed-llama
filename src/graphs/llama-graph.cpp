@@ -143,12 +143,13 @@ std::unique_ptr<LlmGraph> LlamaLlmModel::buildGraph(
     n.qkRmsNormSize = size1D(F_32, h->headDim);
     n.moeGateSize = size2D(F_32, h->dim, h->nExperts);
 
-    NnKvCacheSlice kvCacheSlice = sliceKvCache(h->kvDim, h->seqLen, nNodes);
+    const NnUint nKvNodes = kvSliceNodes(h->nKvHeads, nNodes);
+    NnKvCacheSlice kvCacheSlice = sliceKvCache(h->kvDim, h->seqLen, nKvNodes);
     NnMultiHeadAttSlice multiHeadAttSlice = sliceMultiHeadAtt(h->nHeads, h->seqLen, nNodes, nBatches);
 
     n.qSlice = sliceRowMatmul(h->weightType, nNodes, h->dim, h->qDim);
-    n.kSlice = sliceRowMatmul(h->weightType, nNodes, h->dim, h->kvDim);
-    n.vSlice = sliceRowMatmul(h->weightType, nNodes, h->dim, h->kvDim);
+    n.kSlice = sliceRowMatmul(h->weightType, nKvNodes, h->dim, h->kvDim);
+    n.vSlice = sliceRowMatmul(h->weightType, nKvNodes, h->dim, h->kvDim);
     n.woSlice = sliceColMatmul(h->weightType, nNodes, h->qDim, h->dim);
 
     n.w1Slice = sliceRowMatmul(h->weightType, nNodes, h->dim, ffDim);
@@ -182,7 +183,7 @@ std::unique_ptr<LlmGraph> LlamaLlmModel::buildGraph(
     n.nodeConfigs = new NnNodeConfig[nNodes]();
 
     for (NnUint nodeIndex = 0; nodeIndex < nNodes; nodeIndex++) {
-        NnRopeSlice ropeSlice = sliceRope(h->ropeType, h->qDim, h->kvDim, h->nKvHeads, nNodes, h->seqLen, h->headDim, h->ropeTheta, nodeIndex);
+        NnRopeSlice ropeSlice = sliceRope(h->ropeType, h->qDim, h->kvDim, h->nKvHeads, nNodes, h->seqLen, h->headDim, h->ropeTheta, nodeIndex, nKvNodes);
         NnNodeConfigBuilder nodeBuilder(nodeIndex);
 
         const NnUint xBufferIndex = nodeBuilder.addBuffer("x", size2D(F_32, nBatches, h->dim));
