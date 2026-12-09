@@ -93,6 +93,14 @@ enum NnOpCode {
     OP_CAUSAL_CONV1D,
     OP_GATED_DELTA_NET,
     OP_RMS_NORM_ZERO_CENTERED,
+    OP_HC_NORM,
+    OP_HC_MIX,
+    OP_HC_COMBINE,
+    OP_SCALE_SILU,
+    OP_SIGMOID,
+    OP_NGRAM_EMBED,
+    OP_PLE_GATE,
+    OP_DILATED_CONV1D,
 };
 
 enum NnOpQuantType {
@@ -107,7 +115,7 @@ enum NnOpQuantType {
     Q80_F32_F32,
 };
 
-#define N_OP_CODES (OP_RMS_NORM_ZERO_CENTERED + 1)
+#define N_OP_CODES (OP_DILATED_CONV1D + 1)
 #define N_OP_QUANTS (Q80_F32_F32 + 1)
 
 enum NnPointerSource {
@@ -351,6 +359,61 @@ typedef struct {
     NnUint keyHeadDim;
     NnUint valueHeadDim;
 } NnGatedDeltaNetOpConfig;
+
+#define NN_HC_MAX_STREAMS 8
+#define NN_NGRAM_MAX_GRAM 8
+#define NN_NGRAM_MAX_HEADS 32
+
+typedef struct {
+    NnUint nStreams;
+    float epsilon;
+} NnHcNormOpConfig;
+
+typedef struct {
+    NnUint gateBufferIndex;
+    NnUint nStreams;
+} NnHcMixOpConfig;
+
+typedef struct {
+    NnUint injectBufferIndex;
+    NnUint nStreams;
+    float injectScale;
+    NnUint isInit; // 1: every stream becomes a copy of the input
+} NnHcCombineOpConfig;
+
+typedef struct {
+    float scale;
+} NnScaleSiluOpConfig;
+
+typedef struct {
+    // empty
+} NnSigmoidOpConfig;
+
+typedef struct {
+    NnUint positionPipeIndex;
+    NnUint historyBufferIndex;
+    NnUint nGram;
+    NnUint headsPerGram;
+    NnUint headDim;
+    NnUint eosToken;
+    std::uint64_t multipliers[NN_NGRAM_MAX_GRAM];
+    std::uint64_t offsets[NN_NGRAM_MAX_HEADS];
+    std::uint64_t vocabSizes[NN_NGRAM_MAX_HEADS];
+} NnNgramEmbedOpConfig;
+
+typedef struct {
+    NnUint queryBufferIndex;
+    NnUint valueBufferIndex;
+    NnUint nStreams;
+} NnPleGateOpConfig;
+
+typedef struct {
+    NnUint stateBufferIndex;
+    NnUint positionPipeIndex;
+    NnUint kernelSize;
+    NnUint dilation;
+    NnUint applySilu;
+} NnDilatedConv1DOpConfig;
 
 // utility functions
 

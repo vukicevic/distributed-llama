@@ -2492,7 +2492,305 @@ void printCpuInstructionSet() {
     printf("\n");
 }
 
+// ---- Qwen4 ops: hyper-connections, n-gram embeddings, PLE ----
+
+// Grouped RMS norm: every stream is normalized on its own, the weight covers all streams.
+static void hcNormForward_F32_F32_F32(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
+    const NnHcNormOpConfig *config = (NnHcNormOpConfig *)context->opConfig;
+    const float *weight = (float *)context->weight;
+    const NnUint dim = context->inputSize.x / config->nStreams;
+    SPLIT_THREADS(start, end, config->nStreams, nThreads, threadIndex);
+    for (NnUint batchIndex = 0u; batchIndex < batchSize; batchIndex++) {
+        const float *input = (float *)context->input[batchIndex];
+        float *output = (float *)context->output[batchIndex];
+        for (NnUint c = start; c < end; c++) {
+            const float *in = &input[c * dim];
+            const float *w = &weight[c * dim];
+            float *out = &output[c * dim];
+            const float inv = invRms_F32(in, dim, config->epsilon);
+            for (NnUint i = 0u; i < dim; i++)
+                out[i] = in[i] * inv * w[i];
+        }
+    }
+}
+
+static void initHcNormForward(NnCpuOpContext *context) {
+    const NnHcNormOpConfig *config = (NnHcNormOpConfig *)context->opConfig;
+    ASSERT_EQ(context->inputSize.x, context->outputSize.x);
+    ASSERT_EQ(context->weightSize.x, context->inputSize.x);
+    ASSERT_EQ(context->inputSize.x % config->nStreams, 0u);
+}
+
+static void scaleSiluForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
+    const NnScaleSiluOpConfig *config = (NnScaleSiluOpConfig *)context->opConfig;
+    SPLIT_THREADS(start, end, context->inputSize.x, nThreads, threadIndex);
+    for (NnUint batchIndex = 0u; batchIndex < batchSize; batchIndex++) {
+        const float *input = (float *)context->input[batchIndex];
+        float *output = (float *)context->output[batchIndex];
+        for (NnUint i = start; i < end; i++) {
+            const float v = input[i] * config->scale;
+            output[i] = v * sigmoid_F32(v);
+        }
+    }
+}
+
+static void sigmoidForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
+    SPLIT_THREADS(start, end, context->inputSize.x, nThreads, threadIndex);
+    for (NnUint batchIndex = 0u; batchIndex < batchSize; batchIndex++) {
+        const float *input = (float *)context->input[batchIndex];
+        float *output = (float *)context->output[batchIndex];
+        for (NnUint i = start; i < end; i++)
+            output[i] = sigmoid_F32(input[i]);
+    }
+}
+
+// mixed[i] = mean over streams of xn[c][i] * sigmoid(gate[c][i])
+static void hcMixForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
+    const NnHcMixOpConfig *config = (NnHcMixOpConfig *)context->opConfig;
+    const float *gates = (float *)context->buffers[config->gateBufferIndex];
+    const NnUint dim = context->outputSize.x;
+    const NnUint hcDim = context->inputSize.x;
+    const float scale = 1.0f / (float)config->nStreams;
+    SPLIT_THREADS(start, end, dim, nThreads, threadIndex);
+    for (NnUint batchIndex = 0u; batchIndex < batchSize; batchIndex++) {
+        const float *xn = (float *)context->input[batchIndex];
+        const float *gate = &gates[(NnSize)batchIndex * hcDim];
+        float *output = (float *)context->output[batchIndex];
+        for (NnUint i = start; i < end; i++) {
+            float sum = 0.0f;
+            for (NnUint c = 0u; c < config->nStreams; c++)
+                sum += xn[c * dim + i] * sigmoid_F32(gate[c * dim + i]);
+            output[i] = sum * scale;
+        }
+    }
+}
+
+static void initHcMixForward(NnCpuOpContext *context) {
+    const NnHcMixOpConfig *config = (NnHcMixOpConfig *)context->opConfig;
+    ASSERT_EQ(context->inputSize.x, context->outputSize.x * config->nStreams);
+    ASSERT_EQ(context->bufferConfigs[config->gateBufferIndex].size.x, context->inputSize.x);
+}
+
+static void initHcCombineForward(NnCpuOpContext *context) {
+    const NnHcCombineOpConfig *config = (NnHcCombineOpConfig *)context->opConfig;
+    ASSERT_EQ(context->outputSize.x % config->nStreams, 0u);
+    ASSERT_EQ(context->inputSize.x % (context->outputSize.x / config->nStreams), 0u);
+    ASSERT_EQ(context->outputSize.floatType, F_32);
+}
+
+// res[c] += blockOut * 2 * sigmoid(inject[c] * injectScale); blockOut is the sum of the node slices of the input.
+// With isInit every stream becomes a copy of the input.
+static void hcCombineForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
+    const NnHcCombineOpConfig *config = (NnHcCombineOpConfig *)context->opConfig;
+    const NnUint dim = context->outputSize.x / config->nStreams;
+    const NnUint nSlices = context->inputSize.x / dim;
+    const float *injects = config->isInit ? nullptr : (float *)context->buffers[config->injectBufferIndex];
+    const NnUint injectSize = config->isInit ? 0u : context->bufferConfigs[config->injectBufferIndex].size.x;
+    SPLIT_THREADS(start, end, dim, nThreads, threadIndex);
+    for (NnUint batchIndex = 0u; batchIndex < batchSize; batchIndex++) {
+        const float *input = (float *)context->input[batchIndex];
+        float *output = (float *)context->output[batchIndex];
+        float w[NN_HC_MAX_STREAMS];
+        for (NnUint c = 0u; c < config->nStreams; c++)
+            w[c] = config->isInit ? 0.0f : 2.0f * sigmoid_F32(injects[batchIndex * injectSize + c] * config->injectScale);
+        for (NnUint i = start; i < end; i++) {
+            float v = 0.0f;
+            for (NnUint s = 0u; s < nSlices; s++)
+                v += input[s * dim + i];
+            for (NnUint c = 0u; c < config->nStreams; c++) {
+                if (config->isInit) output[c * dim + i] = v;
+                else output[c * dim + i] += v * w[c];
+            }
+        }
+    }
+}
+
+static void hcCombineForward_Q80_F32(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
+    const NnHcCombineOpConfig *config = (NnHcCombineOpConfig *)context->opConfig;
+    const NnUint dim = context->outputSize.x / config->nStreams;
+    const NnUint nSlices = context->inputSize.x / dim;
+    const NnUint nBlocks = dim / Q80_BLOCK_SIZE;
+    const float *injects = config->isInit ? nullptr : (float *)context->buffers[config->injectBufferIndex];
+    const NnUint injectSize = config->isInit ? 0u : context->bufferConfigs[config->injectBufferIndex].size.x;
+    SPLIT_THREADS(start, end, nBlocks, nThreads, threadIndex);
+    for (NnUint batchIndex = 0u; batchIndex < batchSize; batchIndex++) {
+        const NnBlockQ80 *input = (NnBlockQ80 *)context->input[batchIndex];
+        float *output = (float *)context->output[batchIndex];
+        float w[NN_HC_MAX_STREAMS];
+        for (NnUint c = 0u; c < config->nStreams; c++)
+            w[c] = config->isInit ? 0.0f : 2.0f * sigmoid_F32(injects[batchIndex * injectSize + c] * config->injectScale);
+        for (NnUint b = start; b < end; b++) {
+            float v[Q80_BLOCK_SIZE];
+            for (NnUint j = 0u; j < Q80_BLOCK_SIZE; j++)
+                v[j] = 0.0f;
+            for (NnUint s = 0u; s < nSlices; s++) {
+                const NnBlockQ80 *block = &input[s * nBlocks + b];
+                const float d = CONVERT_F16_TO_F32(block->d);
+                for (NnUint j = 0u; j < Q80_BLOCK_SIZE; j++)
+                    v[j] += d * (float)block->qs[j];
+            }
+            for (NnUint c = 0u; c < config->nStreams; c++) {
+                float *out = &output[c * dim + b * Q80_BLOCK_SIZE];
+                for (NnUint j = 0u; j < Q80_BLOCK_SIZE; j++) {
+                    if (config->isInit) out[j] = v[j];
+                    else out[j] += v[j] * w[c];
+                }
+            }
+        }
+    }
+}
+
+static void initNgramEmbedForward(NnCpuOpContext *context) {
+    const NnNgramEmbedOpConfig *config = (NnNgramEmbedOpConfig *)context->opConfig;
+    const NnUint nHeads = (config->nGram - 1u) * config->headsPerGram;
+    assert(config->nGram >= 2u && config->nGram <= NN_NGRAM_MAX_GRAM);
+    assert(nHeads <= NN_NGRAM_MAX_HEADS);
+    ASSERT_EQ(context->weightSize.floatType, F_Q40);
+    ASSERT_EQ(context->weightSize.x, config->headDim);
+    ASSERT_EQ(config->headDim % Q40_BLOCK_SIZE, 0u);
+    ASSERT_EQ(context->outputSize.x, nHeads * config->headDim);
+    ASSERT_EQ(context->outputSize.floatType, F_32);
+}
+
+// N-gram hash embedding: for n in 2..nGram, hash the last n tokens and gather headsPerGram rows of a Q40 table.
+//   mixed_n = (t[p] * m[0]) ^ ... ^ (t[p-n+1] * m[n-1]);  row = mixed_n % vocab[h] + offset[h]
+// A missing predecessor or an EOS in the window cuts the context: everything from there back reads as EOS.
+// Tokens are remembered by position, so the op works across batches and when positions are replayed.
+static void ngramEmbedForward_F32_Q40_F32(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
+    if (threadIndex != 0u)
+        return;
+    const NnNgramEmbedOpConfig *config = (NnNgramEmbedOpConfig *)context->opConfig;
+    const float *positions = (float *)context->pipes[config->positionPipeIndex];
+    float *history = (float *)context->buffers[config->historyBufferIndex];
+    const NnUint historySize = context->bufferConfigs[config->historyBufferIndex].size.x;
+    const NnBlockQ40 *table = (const NnBlockQ40 *)context->weight;
+    const NnUint blocksPerRow = config->headDim / Q40_BLOCK_SIZE;
+
+    for (NnUint batchIndex = 0u; batchIndex < batchSize; batchIndex++) {
+        const NnUint position = floatToUintInRange(
+            positions[batchIndex], 0u, historySize, "NGRAM_EMBED position must be inside the context");
+        const float tokenValue = *(float *)context->input[batchIndex];
+        history[position] = tokenValue;
+        float *output = (float *)context->output[batchIndex];
+
+        std::uint64_t ctx[NN_NGRAM_MAX_GRAM];
+        ctx[0] = (std::uint64_t)tokenValue;
+        bool cut = false;
+        for (NnUint s = 1u; s < config->nGram; s++) {
+            if (!cut) {
+                if (position < s) cut = true;
+                else {
+                    const std::uint64_t t = (std::uint64_t)history[position - s];
+                    if (t == config->eosToken) cut = true;
+                    else ctx[s] = t;
+                }
+            }
+            if (cut) ctx[s] = config->eosToken;
+        }
+
+        for (NnUint n = 2u; n <= config->nGram; n++) {
+            std::uint64_t mixed = ctx[0] * config->multipliers[0];
+            for (NnUint j = 1u; j < n; j++)
+                mixed ^= ctx[j] * config->multipliers[j];
+            for (NnUint g = 0u; g < config->headsPerGram; g++) {
+                const NnUint head = (n - 2u) * config->headsPerGram + g;
+                const std::uint64_t row = mixed % config->vocabSizes[head] + config->offsets[head];
+                const NnBlockQ40 *blocks = &table[row * blocksPerRow];
+                float *out = &output[head * config->headDim];
+                for (NnUint b = 0u; b < blocksPerRow; b++) {
+                    const float d = CONVERT_F16_TO_F32(blocks[b].d);
+                    for (NnUint j = 0u; j < Q40_BLOCK_SIZE / 2u; j++) {
+                        const std::uint8_t q = blocks[b].qs[j];
+                        out[b * Q40_BLOCK_SIZE + j] = (float)((int)(q & 0x0F) - 8) * d;
+                        out[b * Q40_BLOCK_SIZE + j + Q40_BLOCK_SIZE / 2u] = (float)((int)(q >> 4) - 8) * d;
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void initPleGateForward(NnCpuOpContext *context) {
+    const NnPleGateOpConfig *config = (NnPleGateOpConfig *)context->opConfig;
+    ASSERT_EQ(context->inputSize.x, context->outputSize.x);
+    ASSERT_EQ(context->bufferConfigs[config->queryBufferIndex].size.x, context->inputSize.x);
+    ASSERT_EQ(context->bufferConfigs[config->valueBufferIndex].size.x * config->nStreams, context->inputSize.x);
+}
+
+// Per stream: s = sum(key * query) / sqrt(dim); gate = sigmoid(sign(s) * sqrt(max(|s|, 1e-6))); out = value * gate
+static void pleGateForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
+    const NnPleGateOpConfig *config = (NnPleGateOpConfig *)context->opConfig;
+    const NnUint hcDim = context->inputSize.x;
+    const NnUint dim = hcDim / config->nStreams;
+    const float *queries = (float *)context->buffers[config->queryBufferIndex];
+    const float *values = (float *)context->buffers[config->valueBufferIndex];
+    const float scale = 1.0f / sqrtf((float)dim);
+    SPLIT_THREADS(start, end, config->nStreams, nThreads, threadIndex);
+    for (NnUint batchIndex = 0u; batchIndex < batchSize; batchIndex++) {
+        const float *key = (float *)context->input[batchIndex];
+        const float *query = &queries[(NnSize)batchIndex * hcDim];
+        const float *value = &values[(NnSize)batchIndex * dim];
+        float *output = (float *)context->output[batchIndex];
+        for (NnUint c = start; c < end; c++) {
+            float s = 0.0f;
+            for (NnUint i = 0u; i < dim; i++)
+                s += key[c * dim + i] * query[c * dim + i];
+            s *= scale;
+            const float mag = sqrtf(std::max(fabsf(s), 1e-6f));
+            const float gate = sigmoid_F32(s > 0.0f ? mag : (s < 0.0f ? -mag : 0.0f));
+            for (NnUint i = 0u; i < dim; i++)
+                output[c * dim + i] = value[i] * gate;
+        }
+    }
+}
+
+static void initDilatedConv1dForward(NnCpuOpContext *context) {
+    const NnDilatedConv1DOpConfig *config = (NnDilatedConv1DOpConfig *)context->opConfig;
+    const NnBufferConfig *stateConfig = &context->bufferConfigs[config->stateBufferIndex];
+    ASSERT_EQ(context->inputSize.x, context->outputSize.x);
+    ASSERT_EQ(context->weightSize.floatType, F_32);
+    ASSERT_EQ(context->weightSize.x, config->kernelSize);
+    ASSERT_EQ(context->weightSize.y, context->inputSize.x);
+    ASSERT_EQ(stateConfig->size.x, (config->kernelSize - 1u) * config->dilation + 1u);
+    ASSERT_EQ(stateConfig->size.y, context->inputSize.x);
+}
+
+// Depthwise causal convolution with dilation: out[c, t] = sum_k w[c][k] * x[c, t - (K-1-k) * dilation]
+// The inputs of the last (K-1) * dilation + 1 positions are kept in a ring; positions before 0 read as zero.
+static void dilatedConv1dForward_F32_F32_F32(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
+    const NnDilatedConv1DOpConfig *config = (NnDilatedConv1DOpConfig *)context->opConfig;
+    const float *positions = (float *)context->pipes[config->positionPipeIndex];
+    float *state = (float *)context->buffers[config->stateBufferIndex];
+    const float *weight = (float *)context->weight;
+    const NnUint ring = (config->kernelSize - 1u) * config->dilation + 1u;
+    SPLIT_THREADS(start, end, context->inputSize.x, nThreads, threadIndex);
+    for (NnUint batchIndex = 0u; batchIndex < batchSize; batchIndex++) {
+        const NnUint position = floatToUintInRange(
+            positions[batchIndex], 0u, UINT32_MAX, "DILATED_CONV1D position must be a non-negative integer");
+        const float *input = (float *)context->input[batchIndex];
+        float *output = (float *)context->output[batchIndex];
+        for (NnUint c = start; c < end; c++) {
+            float *channelState = &state[c * ring];
+            const float *w = &weight[c * config->kernelSize];
+            channelState[position % ring] = input[c];
+            float value = 0.0f;
+            for (NnUint k = 0u; k < config->kernelSize; k++) {
+                const NnUint lag = (config->kernelSize - 1u - k) * config->dilation;
+                if (position >= lag)
+                    value += w[k] * channelState[(position - lag) % ring];
+            }
+            output[c] = config->applySilu == 1u ? value * sigmoid_F32(value) : value;
+        }
+    }
+}
+
 NnCpuOpForwardInit getCpuOpForwardInit(NnOpCode code, NnOpQuantType quantType) {
+    if (code == OP_HC_NORM) return initHcNormForward;
+    if (code == OP_HC_MIX) return initHcMixForward;
+    if (code == OP_HC_COMBINE) return initHcCombineForward;
+    if (code == OP_NGRAM_EMBED) return initNgramEmbedForward;
+    if (code == OP_PLE_GATE) return initPleGateForward;
+    if (code == OP_DILATED_CONV1D) return initDilatedConv1dForward;
     if (code == OP_EMBEDDING)
         return initEmbeddingForward;
     if (code == OP_INV_RMS)
@@ -2529,6 +2827,15 @@ NnCpuOpForwardInit getCpuOpForwardInit(NnOpCode code, NnOpQuantType quantType) {
 }
 
 NnCpuOpForward getCpuOpForward(NnOpCode code, NnOpQuantType quantType) {
+    if (code == OP_HC_NORM && quantType == F32_F32_F32) return hcNormForward_F32_F32_F32;
+    if (code == OP_HC_MIX && quantType == F32_F32_F32) return hcMixForward_F32_F32;
+    if (code == OP_HC_COMBINE && quantType == F32_F32_F32) return hcCombineForward_F32_F32;
+    if (code == OP_HC_COMBINE && quantType == Q80_Q80_F32) return hcCombineForward_Q80_F32;
+    if (code == OP_SCALE_SILU && quantType == F32_F32_F32) return scaleSiluForward_F32_F32;
+    if (code == OP_SIGMOID && quantType == F32_F32_F32) return sigmoidForward_F32_F32;
+    if (code == OP_NGRAM_EMBED && quantType == F32_Q40_F32) return ngramEmbedForward_F32_Q40_F32;
+    if (code == OP_PLE_GATE && quantType == F32_F32_F32) return pleGateForward_F32_F32;
+    if (code == OP_DILATED_CONV1D && quantType == F32_F32_F32) return dilatedConv1dForward_F32_F32_F32;
     if (code == OP_MERGE_ADD) {
         if (quantType == F32_F32_F32) return mergeAddForward_F32_F32;
         if (quantType == Q80_Q80_F32) return mergeAddForward_Q80_F32;

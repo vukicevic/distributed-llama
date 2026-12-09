@@ -81,6 +81,12 @@ static void inference(AppInferenceContext *context) {
         throw std::runtime_error("DLLAMA_ARGMAX_LOGITS=1 requires --temperature 0");
     if (logitsArgmaxEnabled() && context->args->specDraft == 0u)
         context->args->specDraft = 0u; // plain greedy path below also uses the compact argmax
+    if (context->args->specDraft > 0u &&
+        (context->header->magic == LLM_MAGIC_QWEN35 || context->header->magic == LLM_MAGIC_QWEN4)) {
+        // a rejected draft would leave the linear attention state (and conv histories) advanced
+        printf("⚠️ Speculative drafting is off: the recurrent state of this model cannot be rolled back\n");
+        context->args->specDraft = 0u;
+    }
     if ((context->args->specDraft > 0u || logitsArgmaxEnabled()) && context->args->temperature == 0.0f) {
         // Prompt-lookup speculative decoding (greedy): propose the tokens that followed the latest earlier
         // occurrence of the last n tokens, verify them in one batch, keep the prefix the model agrees with.
@@ -266,6 +272,12 @@ static void perplexity(AppInferenceContext *context) {
     context->tokenizer->encode(context->args->prompt, inputTokens, &nInputTokens, true, true);
 
     printf("Evaluating %d tokens...\n", nInputTokens);
+    if (std::getenv("DLLAMA_PRINT_TOKENS") != nullptr) {
+        printf("Tokens:");
+        for (int i = 0; i < nInputTokens; i++)
+            printf(" %d", inputTokens[i]);
+        printf("\n");
+    }
 
     float totalLogProb = 0.0f;
     NnUint pos = 0;

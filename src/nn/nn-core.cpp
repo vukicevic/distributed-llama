@@ -93,6 +93,14 @@ const char *opCodeToString(NnOpCode code) {
     if (code == OP_CAUSAL_CONV1D) return "CAUSAL_CONV1D";
     if (code == OP_GATED_DELTA_NET) return "GATED_DELTA_NET";
     if (code == OP_RMS_NORM_ZERO_CENTERED) return "RMS_NORM_ZERO_CENTERED";
+    if (code == OP_HC_NORM) return "HC_NORM";
+    if (code == OP_HC_MIX) return "HC_MIX";
+    if (code == OP_HC_COMBINE) return "HC_COMBINE";
+    if (code == OP_SCALE_SILU) return "SCALE_SILU";
+    if (code == OP_SIGMOID) return "SIGMOID";
+    if (code == OP_NGRAM_EMBED) return "NGRAM_EMBED";
+    if (code == OP_PLE_GATE) return "PLE_GATE";
+    if (code == OP_DILATED_CONV1D) return "DILATED_CONV1D";
     throw std::invalid_argument("Unknown op code: " + std::to_string(code));
 }
 

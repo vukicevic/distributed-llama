@@ -14,6 +14,7 @@
 enum LlmMagic {
     LLM_MAGIC_LLAMA = 0xA00ABCD,
     LLM_MAGIC_QWEN35 = 0xA00ABCE,
+    LLM_MAGIC_QWEN4 = 0xA00ABCF,
 };
 
 inline float convertNormEpsilon(int value) {
@@ -81,6 +82,7 @@ public:
 
 const LlmModel &getLlamaLlmModel();
 const LlmModel &getQwen35LlmModel();
+const LlmModel &getQwen4LlmModel();
 
 int loadLlmMagic(const char *path);
 const LlmModel &resolveLlmModel(int magic);

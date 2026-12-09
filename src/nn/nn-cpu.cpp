@@ -234,8 +234,34 @@ void NnCpuDeviceSegment::loadWeight(NnUint opIndex, NnSize offset, NnSize nBytes
 #endif
 }
 
+static FILE *openDumpFile() {
+    const char *path = std::getenv("DLLAMA_DUMP");
+    return path != nullptr && path[0] != 0 ? fopen(path, "wb") : nullptr;
+}
+
+// Debug aid: DLLAMA_DUMP=<file> records the F32 output of every op, to compare runs or other implementations.
+static FILE *dumpFile = openDumpFile();
+
+static void dumpOpOutput(NnCpuOpContext *context, NnUint batchSize) {
+    FILE *file = dumpFile;
+    if (file == nullptr || context->outputSize.floatType != F_32 || context->outputSize.z != 1u ||
+        context->outputSize.y != context->nBatches || context->outputSize.x > (1u << 20))
+        return;
+    const std::uint32_t head[4] = {0x444C4431u, (std::uint32_t)std::strlen(context->name), batchSize, context->outputSize.x};
+    fwrite(head, sizeof(head), 1, file);
+    fwrite(context->name, 1, head[1], file);
+    for (NnUint y = 0u; y < batchSize; y++)
+        fwrite(context->output[y], sizeof(float), context->outputSize.x, file);
+    fflush(file);
+}
+
 void NnCpuDeviceSegment::forward(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize) {
     NnCpuOpContext *context = &opContexts[opIndex];
     // printf("forward: %d %s (%d/%d)\n", opIndex, context->name, threadIndex + 1, nThreads); fflush(stdout);
     opForward[opIndex](nThreads, threadIndex, batchSize, context);
+}
+
+void NnCpuDeviceSegment::afterForward(NnUint opIndex, NnUint batchSize) {
+    if (dumpFile != nullptr)
+        dumpOpOutput(&opContexts[opIndex], batchSize);
 }

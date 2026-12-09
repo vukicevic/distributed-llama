@@ -186,6 +186,8 @@ static void runSteps(NnExecutorThread *thread) {
 
         NnUint currentCount = context->doneThreadCount.fetch_add(1);
         if (currentCount == doneCount) {
+            if (step->type == STEP_EXECUTE_OP)
+                step->segment->afterForward(step->arg0, context->batchSize);
             if (context->timer != nullptr) {
                 NnUint time = context->timer->elapsedMicroseconds();
                 context->totalTime[step->type] += time;

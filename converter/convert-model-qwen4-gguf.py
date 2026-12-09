@@ -8,6 +8,10 @@ ones llama.cpp runs. The GGUF must have every matmul weight as Q4_0, output head
 
 File: header (magic, size, int32 key/value pairs), then tensors in the order built by plan() below.
 Main part: embedding, PLE, layers 0..n-1, head mixer, logits. Trailing parts: indexer, MTP block.
+
+Linear attention value heads are reordered. The GGUF pairs value head i with key head i % nKeyHeads; the file
+pairs value head i with key head i // (nValueHeads / nKeyHeads), as distributed-llama's gated delta net does,
+so that a node which owns a run of key heads also owns their value heads.
 """
 import json, os, struct, sys
 import numpy as np
@@ -80,7 +84,7 @@ class Plan:
         self.header = {}
 
     # entry: (name, layer, type, shape, producer) ; producer() yields byte chunks
-    def addQ40(self, name, layer, source, nRows, nCols, rowStart=None, rowEnd=None, rowIndex=None):
+    def addQ40(self, name, layer, source, nRows, nCols, rowStart=None, rowEnd=None, rowIndex=None, colBlockIndex=None):
         t = self.src.tensor(source)
         rows = q4Rows(t, nCols)
         total = rows.shape[0]
@@ -95,6 +99,10 @@ class Plan:
                 raise Exception(f'{source}: rows {a}:{b} out of {total}')
         if n != nRows:
             raise Exception(f'{name}: expected {nRows} rows, selected {n} from {source} ({total} rows)')
+        if colBlockIndex is not None:  # reorder columns in units of whole Q4 blocks (32 columns)
+            assert len(colBlockIndex) == nCols // 32
+            pick = sel
+            sel = lambda: np.ascontiguousarray(pick().reshape(n, nCols // 32, Q4_BLOCK)[:, colBlockIndex, :])
         self.items.append((name, layer, Q40, (nRows, nCols), source, lambda: chunks(sel())))
 
     def addF32(self, name, layer, source, shape, transform=None):
@@ -196,23 +204,33 @@ def plan(src):
         p.addF32('block_norm_q', layer, f'{b}.attn_q_norm.weight', (headDim,))
         p.addF32('block_norm_k', layer, f'{b}.attn_k_norm.weight', (headDim,))
 
+    # value head order: file head j is GGUF head (j % rep) * nKeyHeads + j // rep (see the note at the top)
+    rep = nValHeads // nKeyHeads
+    valHeads = np.array([(j % rep) * nKeyHeads + j // rep for j in range(nValHeads)])
+    valRows = (valHeads[:, None] * kDim + np.arange(kDim)[None, :]).reshape(-1)
+    valBlocks = (valHeads[:, None] * (kDim // 32) + np.arange(kDim // 32)[None, :]).reshape(-1)
+
     def linearAttention(layer, b):
         qkvz = f'{b}.attn_qkv_gate.weight'
         o = [0, linKey, 2 * linKey, 2 * linKey + linVal, 2 * linKey + 2 * linVal]
-        for i, n in enumerate(['q', 'k', 'v', 'z']):
+        for i, n in enumerate(['q', 'k']):
             p.addQ40(f'block_linear_matmul_{n}', layer, qkvz, o[i + 1] - o[i], dim, o[i], o[i + 1])
+        p.addQ40('block_linear_matmul_v', layer, qkvz, linVal, dim, rowIndex=o[2] + valRows)
+        p.addQ40('block_linear_matmul_z', layer, qkvz, linVal, dim, rowIndex=o[3] + valRows)
         ba = f'{b}.ssm_beta_alpha.weight'
-        p.addQ40('block_linear_matmul_b', layer, ba, nValHeads, dim, 0, nValHeads)
-        p.addQ40('block_linear_matmul_a', layer, ba, nValHeads, dim, nValHeads, 2 * nValHeads)
+        p.addQ40('block_linear_matmul_b', layer, ba, nValHeads, dim, rowIndex=valHeads)
+        p.addQ40('block_linear_matmul_a', layer, ba, nValHeads, dim, rowIndex=nValHeads + valHeads)
         conv = f'{b}.ssm_conv1d.weight'  # [kernel, channels]: one kernel per channel
-        for i, n in enumerate(['q', 'k', 'v']):
+        for i, n in enumerate(['q', 'k']):
             a, e = o[i], o[i + 1]
             p.addF32(f'block_linear_conv_{n}', layer, conv, (e - a, convK),
                 (lambda a, e: lambda d: d.reshape(-1, convK)[a:e].reshape(-1))(a, e))
-        p.addF32('block_linear_delta.a', layer, f'{b}.ssm_a', (nValHeads,))       # -exp(A_log), as llama.cpp stores it
-        p.addF32('block_linear_delta.dt_bias', layer, f'{b}.ssm_dt.bias', (nValHeads,))
+        p.addF32('block_linear_conv_v', layer, conv, (linVal, convK),
+            lambda d: d.reshape(-1, convK)[o[2] + valRows].reshape(-1))
+        p.addF32('block_linear_delta.a', layer, f'{b}.ssm_a', (nValHeads,), lambda d: d[valHeads])  # -exp(A_log), as llama.cpp stores it
+        p.addF32('block_linear_delta.dt_bias', layer, f'{b}.ssm_dt.bias', (nValHeads,), lambda d: d[valHeads])
         p.addF32('block_linear_norm', layer, f'{b}.ssm_norm.weight', (kDim,))
-        p.addQ40('block_matmul_wo', layer, f'{b}.ssm_out.weight', dim, linVal)
+        p.addQ40('block_matmul_wo', layer, f'{b}.ssm_out.weight', dim, linVal, colBlockIndex=valBlocks)
 
     def moe(layer, b):
         p.addF32('block_moe_gate', layer, f'{b}.ffn_gate_inp.weight', (nExperts, dim))
