@@ -112,7 +112,9 @@ class TokensResolver:
         if (cls == 'PreTrainedTokenizer' or
             cls == 'PreTrainedTokenizerFast' or
             cls == 'LlamaTokenizerFast' or
-            cls == 'Qwen2Tokenizer'):
+            cls == 'Qwen2Tokenizer' or
+            cls == 'GPT2Tokenizer' or
+            cls == 'GPT2TokenizerFast'):
             self.resolvePreTrainedTokenizerFast()
         elif (cls == 'LlamaTokenizer'):
             self.resolveLlamaTokenizer()
