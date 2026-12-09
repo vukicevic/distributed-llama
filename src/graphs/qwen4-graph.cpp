@@ -15,7 +15,7 @@
 // n-gram hash embeddings (PLE) added before one layer.
 //
 // Split between nodes: attention heads, experts' hidden units and the shared expert are sliced as in the
-// other graphs. The wide residual and both mixers of a layer run on every node in full, so a layer still
+// other graphs. More nodes than KV heads is allowed: nodes then share KV heads. The wide residual and both mixers of a layer run on every node in full, so a layer still
 // needs only two syncs. The sparse attention indexer and the MTP block are not used.
 
 #define BUF(i) pointerBatchConfig(SRC_BUFFER, i)
@@ -201,8 +201,10 @@ std::unique_ptr<LlmGraph> Qwen4LlmModel::buildGraph(
     const NnUint localLinearValueHeads = h->linearNValueHeads / nNodes;
     const float injectScale = 1.0f / (float)h->hcCount;
 
-    if (h->nKvHeads % nNodes != 0u)
-        throw std::runtime_error("The Qwen4 graph does not support more nodes than KV heads yet");
+    // with more nodes than KV heads, K and V are cut into nKvHeads slices and several nodes hold the same one
+    const NnUint nKvNodes = kvSliceNodes(h->nKvHeads, nNodes);
+    if (h->nHeads % nNodes != 0u)
+        throw std::runtime_error("The number of nodes must divide the number of attention heads");
     if (h->linearNKeyHeads % nNodes != 0u || h->linearNValueHeads % nNodes != 0u)
         throw std::runtime_error("The number of nodes must divide the number of linear attention heads");
 
@@ -225,8 +227,8 @@ std::unique_ptr<LlmGraph> Qwen4LlmModel::buildGraph(
 
     n.qSlice = sliceRowMatmul(wt, nNodes, h->dim, h->qDim);
     n.gateSlice = sliceRowMatmul(wt, nNodes, h->dim, h->qDim);
-    n.kSlice = sliceRowMatmul(wt, nNodes, h->dim, h->kvDim);
-    n.vSlice = sliceRowMatmul(wt, nNodes, h->dim, h->kvDim);
+    n.kSlice = sliceRowMatmul(wt, nKvNodes, h->dim, h->kvDim);
+    n.vSlice = sliceRowMatmul(wt, nKvNodes, h->dim, h->kvDim);
     n.woSlice = sliceColMatmul(wt, nNodes, h->qDim, h->dim);
     n.linearQSlice = sliceRowMatmul(wt, nNodes, h->dim, linearKeyDim);
     n.linearKSlice = sliceRowMatmul(wt, nNodes, h->dim, linearKeyDim);
@@ -243,7 +245,7 @@ std::unique_ptr<LlmGraph> Qwen4LlmModel::buildGraph(
     n.shared3Slice = sliceRowMatmul(wt, nNodes, h->dim, h->sharedHiddenDim);
     n.wclsSlice = sliceRowMatmul(wt, nNodes, h->dim, h->vocabSize);
 
-    const NnKvCacheSlice kvCacheSlice = sliceKvCache(h->kvDim, h->seqLen, nNodes);
+    const NnKvCacheSlice kvCacheSlice = sliceKvCache(h->kvDim, h->seqLen, nKvNodes);
     const NnMultiHeadAttSlice multiHeadAttSlice = sliceMultiHeadAtt(h->nHeads, h->seqLen, nNodes, nBatches);
 
     NnNetConfigBuilder netBuilder(nNodes, nBatches);
@@ -372,7 +374,7 @@ std::unique_ptr<LlmGraph> Qwen4LlmModel::buildGraph(
             if (isFullAttentionLayer(h, layerIndex)) {
                 const NnRopeSlice ropeSlice = sliceRope(
                     ROPE_FALCON, h->qDim, h->kvDim, h->nKvHeads, nNodes,
-                    h->seqLen, h->headDim, h->ropeTheta, nodeIndex);
+                    h->seqLen, h->headDim, h->ropeTheta, nodeIndex, nKvNodes);
                 const NnUint qBufferIndex = nodeBuilder.addBuffer("full_q", size2D(F_32, nBatches, n.qSlice.d0));
                 const NnUint kTempBufferIndex = nodeBuilder.addBuffer("full_k_temp", size2D(F_32, nBatches, n.kSlice.d0));
                 const NnUint vTempBufferIndex = nodeBuilder.addBuffer("full_v_temp", size2D(F_32, nBatches, n.vSlice.d0));
@@ -384,7 +386,7 @@ std::unique_ptr<LlmGraph> Qwen4LlmModel::buildGraph(
                 const NnUint ropeCacheBufferIndex = nodeBuilder.addBuffer("partial_rope_cache", ropeSlice.cacheSize);
                 const NnUint attentionBufferIndex = nodeBuilder.addBuffer("full_att", multiHeadAttSlice.attSize);
                 const NnUint localQHeads = h->nHeads / nNodes;
-                const NnUint localKvHeads = h->nKvHeads / nNodes;
+                const NnUint localKvHeads = h->nKvHeads / nKvNodes;
 
                 mixer.addOp(OP_MATMUL, "block_matmul_q", layerIndex, BUF(yqBufferIndex), BUF(qBufferIndex),
                     size2D(wt, n.qSlice.n, n.qSlice.d0), plain);
