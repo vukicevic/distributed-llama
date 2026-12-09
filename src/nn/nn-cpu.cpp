@@ -30,7 +30,7 @@ struct ThpArena {
         enabled = !(e != nullptr && e[0] == '1');
     }
     NnByte *alloc(NnSize size) {
-        if (!enabled || size == 0) return nullptr;
+        if (!enabled || size < 65536u) return nullptr;
         const NnSize aligned = (size + BUFFER_ALIGNMENT - 1u) & ~((NnSize)BUFFER_ALIGNMENT - 1u);
         std::lock_guard<std::mutex> lock(mu);
         if (aligned > rem) {
@@ -47,6 +47,7 @@ struct ThpArena {
             if (tail > 0) munmap((void *)(alignedAddr + rawSize), tail);
             void *base = (void *)alignedAddr;
             madvise(base, rawSize, MADV_HUGEPAGE);
+            mlock(base, rawSize);
             slabs.push_back(std::make_pair(base, rawSize));
             cur = (NnByte *)base;
             rem = rawSize;

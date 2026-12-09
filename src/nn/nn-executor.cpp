@@ -150,7 +150,7 @@ NnExecutor::NnExecutor(NnNetConfig *netConfig, NnNodeConfig *nodeConfig, std::ve
         const char *batchEnv = std::getenv("DLLAMA_FUSE_BATCH");
         const char *tailEnv = std::getenv("DLLAMA_FUSE_TAIL");
         context.fuseTail = fuse && tailEnv != nullptr && tailEnv[0] == '1'; // opt-in: measured no gain
-        context.fuseMaxBatch = fuse ? (batchEnv != nullptr ? (NnUint)std::atoi(batchEnv) : 1u) : 0u;
+        context.fuseMaxBatch = fuse ? (batchEnv != nullptr ? (NnUint)std::atoi(batchEnv) : 16u) : 0u;
         auto isTiny = [](const NnExecutorStep &s) {
             if (s.type != STEP_EXECUTE_OP) return false;
             switch (s.opConfig->code) {
