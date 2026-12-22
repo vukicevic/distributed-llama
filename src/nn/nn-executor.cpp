@@ -156,6 +156,8 @@ NnExecutor::NnExecutor(NnNetConfig *netConfig, NnNodeConfig *nodeConfig, std::ve
             switch (s.opConfig->code) {
                 case OP_MERGE_ADD: case OP_EMBEDDING: case OP_INV_RMS: case OP_RMS_NORM: case OP_ROPE: case OP_GELU:
                 case OP_SILU: case OP_MUL: case OP_SCALE: case OP_CAST: case OP_SHIFT:
+                case OP_SCALE_SILU: case OP_SIGMOID:
+                case OP_PARTIAL_ROPE: case OP_MOE_GATE:
                     return true;
                 default:
                     return false;
@@ -288,6 +290,7 @@ static void runSteps(NnExecutorThread *thread) {
         NnUint groupLen = serial ? step->serialLen : step->parallelLen;
         bool fusedW13 = false;
         bool fusedSyncSerial = false;
+        NnUint fusedQwen4Kind = 0u; // 1=HcNorm+Cast, 2=HcMix+Cast, 3=MoeMergeSum+MergeAdd+Cast
         // 1. Fuse [W1, W3, SILU, MUL, CAST(Q80)] into a single parallel step (no barrier, parallel silu*mul->Q80)
         if (context->fuseSerial && !serial && step->parallelLen == 2u &&
             currentStepIndex + 5u <= context->stepEnd &&
@@ -298,6 +301,24 @@ static void runSteps(NnExecutorThread *thread) {
             step[0].segment == step[4].segment && step[0].arg0 + 4u == step[4].arg0) {
             fusedW13 = true;
             groupLen = 5u;
+        }
+        // 1b. Fuse Qwen4 parallel pairs/triples: [HC_NORM, CAST], [HC_MIX, CAST], [MERGE_SUM, MERGE_ADD, CAST]
+        if (context->fuseSerial && !serial && !fusedW13 && step[0].type == STEP_EXECUTE_OP) {
+            const NnOpCode c0 = step[0].opConfig->code;
+            if ((c0 == OP_HC_NORM || c0 == OP_HC_MIX) &&
+                currentStepIndex + 2u <= context->stepEnd &&
+                step[1].type == STEP_EXECUTE_OP && step[1].opConfig->code == OP_CAST && !step[1].entry &&
+                step[0].segment == step[1].segment && step[0].arg0 + 1u == step[1].arg0) {
+                fusedQwen4Kind = (c0 == OP_HC_NORM) ? 1u : 2u;
+                groupLen = 2u;
+            } else if (c0 == OP_MERGE_SUM &&
+                currentStepIndex + 3u <= context->stepEnd &&
+                step[1].type == STEP_EXECUTE_OP && step[1].opConfig->code == OP_MERGE_ADD && !step[1].entry &&
+                step[2].type == STEP_EXECUTE_OP && step[2].opConfig->code == OP_CAST && !step[2].entry &&
+                step[0].segment == step[2].segment && step[0].arg0 + 2u == step[2].arg0) {
+                fusedQwen4Kind = 3u;
+                groupLen = 3u;
+            }
         }
         // 2. Collapse local-board SYNC + following serial chain into 1 leader step (saves 25 barriers/tok!)
         if (context->fuseSerial && step->type == STEP_SYNC_NODES &&
@@ -310,14 +331,14 @@ static void runSteps(NnExecutorThread *thread) {
         // 3. Fold single tiny cast right after OP_MULTIHEAD_ATT (block_cast_y2) into the finishing thread (saves 12 barriers/tok!)
         NnUint tailLen = 0u;
         bool finishRunsTail = false;
-        if (context->fuseSerial && !serial && !fusedW13 && !fusedSyncSerial &&
+        if (context->fuseSerial && !serial && !fusedW13 && !fusedSyncSerial && fusedQwen4Kind == 0u &&
             step->type == STEP_EXECUTE_OP && step->opConfig->code == OP_MULTIHEAD_ATT &&
             currentStepIndex + groupLen < context->stepEnd &&
             step[groupLen].type == STEP_EXECUTE_OP && step[groupLen].opConfig->code == OP_CAST &&
             step[groupLen].serialLen == 1u && !step[groupLen].entry) {
             tailLen = 1u;
             finishRunsTail = true;
-        } else if (context->fuseSerial && context->fuseTail && !serial && !fusedW13 && !fusedSyncSerial &&
+        } else if (context->fuseSerial && context->fuseTail && !serial && !fusedW13 && !fusedSyncSerial && fusedQwen4Kind == 0u &&
                    currentStepIndex + groupLen < context->stepEnd) {
             const NnExecutorStep *next = &step[groupLen];
             if (next->type == STEP_EXECUTE_OP && next->tiny && !next->entry)
@@ -347,6 +368,21 @@ static void runSteps(NnExecutorThread *thread) {
                     executeStep(&step[0], nThreads, thread, context);
                     executeStep(&step[1], nThreads, thread, context);
                     groupLen = 2u;
+                }
+            } else if (fusedQwen4Kind == 1u) {
+                if (!step[0].segment->forwardHcNormCast(step[0].arg0, nThreads, thread->threadIndex, context->batchSize)) {
+                    executeStep(&step[0], nThreads, thread, context);
+                    groupLen = 1u;
+                }
+            } else if (fusedQwen4Kind == 2u) {
+                if (!step[0].segment->forwardHcMixCast(step[0].arg0, nThreads, thread->threadIndex, context->batchSize)) {
+                    executeStep(&step[0], nThreads, thread, context);
+                    groupLen = 1u;
+                }
+            } else if (fusedQwen4Kind == 3u) {
+                if (!step[0].segment->forwardMoeMergeAddCast(step[0].arg0, nThreads, thread->threadIndex, context->batchSize)) {
+                    executeStep(&step[0], nThreads, thread, context);
+                    groupLen = 1u;
                 }
             } else if (serial) {
                 if (isLeader)

@@ -37,6 +37,9 @@ public:
     bool forwardGroup(NnUint opIndex, NnUint nOps, NnUint nThreads, NnUint threadIndex, NnUint batchSize) override;
     bool forwardSerialChain(NnUint opIndex, NnUint nOps, NnUint batchSize) override;
     bool forwardW13ActQ80(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize) override;
+    bool forwardHcNormCast(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize) override;
+    bool forwardHcMixCast(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize) override;
+    bool forwardMoeMergeAddCast(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize) override;
     void afterForward(NnUint opIndex, NnUint batchSize) override;
 };
 

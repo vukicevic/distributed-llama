@@ -428,8 +428,8 @@ std::unique_ptr<LlmGraph> Qwen4LlmModel::buildGraph(
             ff.addOp(OP_SCALE, "block_shared_scale", layerIndex, BUF(sharedOutBufferIndex), BUF(sharedOutBufferIndex),
                 size0(), NnScaleOpCodeConfig{sharedGateBufferIndex});
 
-            // routed experts
-            ff.addOp(OP_REPEAT_Z, "block_moe_y_repeat", layerIndex, BUF(yBufferIndex), BUF(moeYqBufferIndex),
+            // routed experts (reuse already-quantized yqBufferIndex instead of re-quantizing 8x)
+            ff.addOp(OP_REPEAT_Z, "block_moe_y_repeat", layerIndex, BUF(yqBufferIndex), BUF(moeYqBufferIndex),
                 size0(), NnRepeatZOpCodeConfig{});
             ff.addOp(OP_MATMUL, "block_moe_gate", layerIndex, BUF(yBufferIndex), BUF(moeGtBufferIndex),
                 n.moeGateSize, NnMatmulOpConfig{0, 0, moeExpertIndexesBufferIndex});

@@ -183,6 +183,7 @@ NnDeviceSegment *NnCpuDevice::createSegment(NnUint segmentIndex) {
         opContext->isMatmul = opConfig->code == OP_MATMUL;
         opContext->weightRepacked = false;
         opContext->weightF16 = false;
+        opContext->weightQ80 = false;
         opContext->nBatches = netConfig->nBatches;
         opContext->pipes = netExecution->pipes;
         opContext->pipeConfigs = netConfig->pipes;
@@ -332,6 +333,18 @@ bool NnCpuDeviceSegment::forwardSerialChain(NnUint opIndex, NnUint nOps, NnUint 
 
 bool NnCpuDeviceSegment::forwardW13ActQ80(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize) {
     return fusedW13ActQ80_Q80_Q40x8_Q80(&opContexts[opIndex], nThreads, threadIndex, batchSize);
+}
+
+bool NnCpuDeviceSegment::forwardHcNormCast(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize) {
+    return fusedHcNormCast_F32_Q80(&opContexts[opIndex], nThreads, threadIndex, batchSize);
+}
+
+bool NnCpuDeviceSegment::forwardHcMixCast(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize) {
+    return fusedHcMixCast_F32_Q80(&opContexts[opIndex], nThreads, threadIndex, batchSize);
+}
+
+bool NnCpuDeviceSegment::forwardMoeMergeAddCast(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize) {
+    return fusedMoeMergeAddCast_F32_Q80(&opContexts[opIndex], nThreads, threadIndex, batchSize);
 }
 
 void NnCpuDeviceSegment::afterForward(NnUint opIndex, NnUint batchSize) {

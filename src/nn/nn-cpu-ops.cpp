@@ -192,13 +192,24 @@ static float invRms_F32(const float *x, const unsigned int size, const float eps
     sum = vaddvq_f32(fs);
 #elif defined(__AVX2__)
     assert(size % 8 == 0);
-    __m256 a;
-    __m256 u = _mm256_set1_ps(0.0f);
-    for (unsigned int j = 0; j < size; j += 8) {
-        a = _mm256_loadu_ps(&x[j]);
-        u = _mm256_fmadd_ps(a, a, u);
+    __m256 u0 = _mm256_setzero_ps(), u1 = _mm256_setzero_ps();
+    __m256 u2 = _mm256_setzero_ps(), u3 = _mm256_setzero_ps();
+    unsigned int j = 0;
+    for (; j + 32 <= size; j += 32) {
+        const __m256 a0 = _mm256_loadu_ps(&x[j]);
+        const __m256 a1 = _mm256_loadu_ps(&x[j + 8]);
+        const __m256 a2 = _mm256_loadu_ps(&x[j + 16]);
+        const __m256 a3 = _mm256_loadu_ps(&x[j + 24]);
+        u0 = _mm256_fmadd_ps(a0, a0, u0);
+        u1 = _mm256_fmadd_ps(a1, a1, u1);
+        u2 = _mm256_fmadd_ps(a2, a2, u2);
+        u3 = _mm256_fmadd_ps(a3, a3, u3);
     }
-    sum = horizontalSum_avx2(u);
+    for (; j < size; j += 8) {
+        const __m256 a = _mm256_loadu_ps(&x[j]);
+        u0 = _mm256_fmadd_ps(a, a, u0);
+    }
+    sum = horizontalSum_avx2(_mm256_add_ps(_mm256_add_ps(u0, u1), _mm256_add_ps(u2, u3)));
 #else
     sum = 0;
     for (unsigned int j = 0; j < size; j++) {
@@ -264,6 +275,19 @@ static inline float softplus_F32(float x) {
 static void sigmoidMul_F32(
     float *output, const float *input, const float *multiplier, NnUint size,
     NnUint nThreads, NnUint threadIndex) {
+#if defined(__AVX2__)
+    if (size % 8u == 0u) {
+        SPLIT_THREADS(gStart, gEnd, size / 8u, nThreads, threadIndex);
+        const __m256 ones = _mm256_set1_ps(1.0f);
+        const __m256 zero = _mm256_setzero_ps();
+        for (NnUint i = gStart * 8u; i < gEnd * 8u; i += 8u) {
+            const __m256 m = _mm256_loadu_ps(&multiplier[i]);
+            const __m256 denom = _mm256_add_ps(ones, expf_avx2(_mm256_sub_ps(zero, m)));
+            _mm256_storeu_ps(&output[i], _mm256_div_ps(_mm256_loadu_ps(&input[i]), denom));
+        }
+        return;
+    }
+#endif
     SPLIT_THREADS(start, end, size, nThreads, threadIndex);
     for (NnUint i = start; i < end; i++)
         output[i] = input[i] * sigmoid_F32(multiplier[i]);
@@ -300,6 +324,39 @@ static void causalConv1d_F32(
     assert(kernelSize > 0u && ringSize >= kernelSize);
     // The ring keeps the inputs of the last ringSize positions, by position. A ring longer than the kernel lets
     // positions be replayed: the inputs before the replayed range are still there.
+#if defined(__AVX2__)
+    if (applySilu && nChannels % 8u == 0u) {
+        SPLIT_THREADS(gStart, gEnd, nChannels / 8u, nThreads, threadIndex);
+        const __m256 ones = _mm256_set1_ps(1.0f);
+        const __m256 zero = _mm256_setzero_ps();
+        const NnUint posSlot = position % ringSize;
+        NnUint slots[8];
+        const NnUint kLim = kernelSize < 8u ? kernelSize : 8u;
+        for (NnUint ki = 0u; ki < kLim; ki++) {
+            const NnUint lag = kernelSize - 1u - ki;
+            slots[ki] = position >= lag ? (position - lag) % ringSize : UINT32_MAX;
+        }
+        for (NnUint g = gStart; g < gEnd; g++) {
+            float vals[8];
+            for (NnUint u = 0u; u < 8u; u++) {
+                const NnUint ch = g * 8u + u;
+                float *cs = &state[ch * ringSize];
+                const float *cw = &weight[ch * kernelSize];
+                cs[posSlot] = input[ch];
+                float v = 0.0f;
+                for (NnUint ki = 0u; ki < kernelSize; ki++) {
+                    const NnUint sl = ki < kLim ? slots[ki] : (position >= (kernelSize - 1u - ki) ? (position - (kernelSize - 1u - ki)) % ringSize : UINT32_MAX);
+                    if (sl != UINT32_MAX) v += cw[ki] * cs[sl];
+                }
+                vals[u] = v;
+            }
+            const __m256 vv = _mm256_loadu_ps(vals);
+            const __m256 denom = _mm256_add_ps(ones, expf_avx2(_mm256_sub_ps(zero, vv)));
+            _mm256_storeu_ps(&output[g * 8u], _mm256_div_ps(vv, denom));
+        }
+        return;
+    }
+#endif
     SPLIT_THREADS(channelStart, channelEnd, nChannels, nThreads, threadIndex);
     for (NnUint channel = channelStart; channel < channelEnd; channel++) {
         float *channelState = &state[channel * ringSize];
@@ -309,7 +366,7 @@ static void causalConv1d_F32(
         float value = 0.0f;
         for (NnUint kernelIndex = 0u; kernelIndex < kernelSize; kernelIndex++) {
             const NnUint lag = kernelSize - 1u - kernelIndex;
-            if (position >= lag) // positions before the start of the sequence read as zero
+            if (position >= lag)
                 value += channelWeight[kernelIndex] * channelState[(position - lag) % ringSize];
         }
         output[channel] = applySilu ? value * sigmoid_F32(value) : value;
@@ -329,6 +386,113 @@ static void gatedDeltaNet_F32(
     const float queryScale = 1.0f / sqrtf((float)keyHeadDim);
     const NnSize stateSize = (NnSize)keyHeadDim * valueHeadDim;
     const NnSize headSize = nStateSlots == 0u ? stateSize : (NnSize)nStateSlots * stateSize + valueHeadDim;
+#if defined(__AVX2__)
+    const NnUint nChunks = (valueHeadDim % 32u == 0u && (nStateSlots == 0u || (valueHeadDim / 32u) * nStateSlots <= valueHeadDim))
+        ? (valueHeadDim / 32u) : 1u;
+    if (nChunks > 1u) {
+        SPLIT_THREADS(workStart, workEnd, nValueHeads * nChunks, nThreads, threadIndex);
+        for (NnUint w = workStart; w < workEnd; w++) {
+            const NnUint valueHead = w / nChunks;
+            const NnUint chunk = w % nChunks;
+            const NnUint v0 = chunk * 32u;
+            const NnUint keyHead = valueHead / keyRepeat;
+            const float *q = &query[keyHead * keyHeadDim];
+            const float *k = &key[keyHead * keyHeadDim];
+            const float *v = &value[valueHead * valueHeadDim + v0];
+            float *headState = &state[valueHead * headSize];
+            float *headOutput = &output[valueHead * valueHeadDim + v0];
+
+            const float *source = nullptr;
+            float *target = headState;
+            if (nStateSlots == 0u) {
+                if (position > 0u)
+                    source = headState;
+            } else {
+                float *slotTable = &headState[(NnSize)nStateSlots * stateSize + (NnSize)chunk * nStateSlots];
+                NnUint sourceSlot = nStateSlots;
+                for (NnUint slot = 0u; slot < nStateSlots && position > 0u; slot++)
+                    if (slotTable[slot] == (float)position) sourceSlot = slot;
+                const NnUint targetSlot = sourceSlot == nStateSlots ? 0u : (sourceSlot + 1u) % nStateSlots;
+                for (NnUint slot = 0u; slot < nStateSlots; slot++)
+                    if (slot != sourceSlot && slotTable[slot] > (float)position) slotTable[slot] = 0.0f;
+                slotTable[targetSlot] = (float)position + 1.0f;
+                if (sourceSlot != nStateSlots)
+                    source = &headState[(NnSize)sourceSlot * stateSize];
+                target = &headState[(NnSize)targetSlot * stateSize];
+            }
+
+            __m256 vqs = _mm256_setzero_ps(), vks = _mm256_setzero_ps();
+            NnUint ki = 0u;
+            for (; ki + 8u <= keyHeadDim; ki += 8u) {
+                const __m256 qv = _mm256_loadu_ps(&q[ki]);
+                const __m256 kv = _mm256_loadu_ps(&k[ki]);
+                vqs = _mm256_fmadd_ps(qv, qv, vqs);
+                vks = _mm256_fmadd_ps(kv, kv, vks);
+            }
+            float qSquared = horizontalSum_avx2(vqs);
+            float kSquared = horizontalSum_avx2(vks);
+            for (; ki < keyHeadDim; ki++) { qSquared += q[ki] * q[ki]; kSquared += k[ki] * k[ki]; }
+            const float qScale = queryScale / sqrtf(qSquared + 1e-6f);
+            const float kScale = 1.0f / sqrtf(kSquared + 1e-6f);
+            const float beta = sigmoid_F32(b[valueHead]);
+            const float g = -expf(aLog[valueHead]) * softplus_F32(a[valueHead] + dtBias[valueHead]);
+            const float decay = expf(g);
+            const float kScaleDecay = kScale * decay;
+
+            __m256 m0 = _mm256_setzero_ps(), m1 = _mm256_setzero_ps();
+            __m256 m2 = _mm256_setzero_ps(), m3 = _mm256_setzero_ps();
+            if (source != nullptr) {
+                for (NnUint keyIndex = 0u; keyIndex < keyHeadDim; keyIndex++) {
+                    const float *sr = &source[keyIndex * valueHeadDim + v0];
+                    const __m256 vkn = _mm256_set1_ps(k[keyIndex] * kScaleDecay);
+                    m0 = _mm256_fmadd_ps(_mm256_loadu_ps(sr), vkn, m0);
+                    m1 = _mm256_fmadd_ps(_mm256_loadu_ps(sr + 8), vkn, m1);
+                    m2 = _mm256_fmadd_ps(_mm256_loadu_ps(sr + 16), vkn, m2);
+                    m3 = _mm256_fmadd_ps(_mm256_loadu_ps(sr + 24), vkn, m3);
+                }
+            }
+            const __m256 vbeta = _mm256_set1_ps(beta);
+            const __m256 d0 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(v), m0), vbeta);
+            const __m256 d1 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(v + 8), m1), vbeta);
+            const __m256 d2 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(v + 16), m2), vbeta);
+            const __m256 d3 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(v + 24), m3), vbeta);
+            __m256 o0 = _mm256_setzero_ps(), o1 = _mm256_setzero_ps();
+            __m256 o2 = _mm256_setzero_ps(), o3 = _mm256_setzero_ps();
+            const __m256 vdec = _mm256_set1_ps(decay);
+            if (source != nullptr) {
+                for (NnUint keyIndex = 0u; keyIndex < keyHeadDim; keyIndex++) {
+                    const float *sr = &source[keyIndex * valueHeadDim + v0];
+                    float *tr = &target[keyIndex * valueHeadDim + v0];
+                    const __m256 vkn = _mm256_set1_ps(k[keyIndex] * kScale);
+                    const __m256 vqn = _mm256_set1_ps(q[keyIndex] * qScale);
+                    const __m256 u0 = _mm256_fmadd_ps(_mm256_loadu_ps(sr), vdec, _mm256_mul_ps(vkn, d0));
+                    const __m256 u1 = _mm256_fmadd_ps(_mm256_loadu_ps(sr + 8), vdec, _mm256_mul_ps(vkn, d1));
+                    const __m256 u2 = _mm256_fmadd_ps(_mm256_loadu_ps(sr + 16), vdec, _mm256_mul_ps(vkn, d2));
+                    const __m256 u3 = _mm256_fmadd_ps(_mm256_loadu_ps(sr + 24), vdec, _mm256_mul_ps(vkn, d3));
+                    _mm256_storeu_ps(tr, u0); _mm256_storeu_ps(tr + 8, u1);
+                    _mm256_storeu_ps(tr + 16, u2); _mm256_storeu_ps(tr + 24, u3);
+                    o0 = _mm256_fmadd_ps(u0, vqn, o0); o1 = _mm256_fmadd_ps(u1, vqn, o1);
+                    o2 = _mm256_fmadd_ps(u2, vqn, o2); o3 = _mm256_fmadd_ps(u3, vqn, o3);
+                }
+            } else {
+                for (NnUint keyIndex = 0u; keyIndex < keyHeadDim; keyIndex++) {
+                    float *tr = &target[keyIndex * valueHeadDim + v0];
+                    const __m256 vkn = _mm256_set1_ps(k[keyIndex] * kScale);
+                    const __m256 vqn = _mm256_set1_ps(q[keyIndex] * qScale);
+                    const __m256 u0 = _mm256_mul_ps(vkn, d0); const __m256 u1 = _mm256_mul_ps(vkn, d1);
+                    const __m256 u2 = _mm256_mul_ps(vkn, d2); const __m256 u3 = _mm256_mul_ps(vkn, d3);
+                    _mm256_storeu_ps(tr, u0); _mm256_storeu_ps(tr + 8, u1);
+                    _mm256_storeu_ps(tr + 16, u2); _mm256_storeu_ps(tr + 24, u3);
+                    o0 = _mm256_fmadd_ps(u0, vqn, o0); o1 = _mm256_fmadd_ps(u1, vqn, o1);
+                    o2 = _mm256_fmadd_ps(u2, vqn, o2); o3 = _mm256_fmadd_ps(u3, vqn, o3);
+                }
+            }
+            _mm256_storeu_ps(headOutput, o0); _mm256_storeu_ps(headOutput + 8, o1);
+            _mm256_storeu_ps(headOutput + 16, o2); _mm256_storeu_ps(headOutput + 24, o3);
+        }
+        return;
+    }
+#endif
     SPLIT_THREADS(headStart, headEnd, nValueHeads, nThreads, threadIndex);
 
     for (NnUint valueHead = headStart; valueHead < headEnd; valueHead++) {
@@ -339,7 +503,6 @@ static void gatedDeltaNet_F32(
         float *headState = &state[valueHead * headSize];
         float *headOutput = &output[valueHead * valueHeadDim];
 
-        // Source state (after position - 1) and destination state (after this position).
         const float *source = nullptr;
         float *target = headState;
         if (nStateSlots == 0u) {
@@ -347,13 +510,11 @@ static void gatedDeltaNet_F32(
                 std::memset(headState, 0, stateSize * sizeof(float));
             source = headState;
         } else {
-            // slotTable[s] = 1 + the position whose state slot s holds, 0 = empty
             float *slotTable = &headState[(NnSize)nStateSlots * stateSize];
             NnUint sourceSlot = nStateSlots;
             for (NnUint slot = 0u; slot < nStateSlots && position > 0u; slot++)
                 if (slotTable[slot] == (float)position) sourceSlot = slot;
             const NnUint targetSlot = sourceSlot == nStateSlots ? 0u : (sourceSlot + 1u) % nStateSlots;
-            // states of this or later positions come from a branch that is being replaced
             for (NnUint slot = 0u; slot < nStateSlots; slot++)
                 if (slot != sourceSlot && slotTable[slot] > (float)position) slotTable[slot] = 0.0f;
             slotTable[targetSlot] = (float)position + 1.0f;
@@ -374,8 +535,6 @@ static void gatedDeltaNet_F32(
         const float g = -expf(aLog[valueHead]) * softplus_F32(a[valueHead] + dtBias[valueHead]);
         const float decay = expf(g);
 
-        // The state is [key][value]. Every loop runs along a state row (contiguous, no reduction), so the
-        // compiler vectorizes it: read the decayed state, then write the new state and query it.
         float memory[1024];
         float delta[1024];
         for (NnUint valueIndex = 0u; valueIndex < valueHeadDim; valueIndex++)
@@ -1575,7 +1734,25 @@ static bool matmulForward_llamafile(NnUint nThreads, NnUint threadIndex, NnUint 
 #if defined(__AVX2__) && defined(__F16C__)
 static void matmul_F32_F16w_F32(float *output, const float *x, const std::uint16_t *w, const NnUint n, const NnUint d, const NnUint nThreads, const NnUint threadIndex) {
     SPLIT_THREADS(start, end, d, nThreads, threadIndex);
-    for (NnUint r = start; r < end; r++) {
+    NnUint r = start;
+    for (; r + 3u < end; r += 4u) {
+        const std::uint16_t *r0 = &w[(NnSize)r * n];
+        const std::uint16_t *r1 = &w[(NnSize)(r + 1u) * n];
+        const std::uint16_t *r2 = &w[(NnSize)(r + 2u) * n];
+        const std::uint16_t *r3 = &w[(NnSize)(r + 3u) * n];
+        __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+        __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+        for (NnUint j = 0u; j < n; j += 8u) {
+            const __m256 xv = _mm256_loadu_ps(&x[j]);
+            a0 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&r0[j])), xv, a0);
+            a1 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&r1[j])), xv, a1);
+            a2 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&r2[j])), xv, a2);
+            a3 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&r3[j])), xv, a3);
+        }
+        output[r] = horizontalSum_avx2(a0); output[r + 1u] = horizontalSum_avx2(a1);
+        output[r + 2u] = horizontalSum_avx2(a2); output[r + 3u] = horizontalSum_avx2(a3);
+    }
+    for (; r < end; r++) {
         const std::uint16_t *row = &w[(NnSize)r * n];
         __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
         NnUint j = 0;
@@ -1585,17 +1762,70 @@ static void matmul_F32_F16w_F32(float *output, const float *x, const std::uint16
         }
         for (; j < n; j += 8)
             a0 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&row[j])), _mm256_loadu_ps(&x[j]), a0);
-        const __m256 a = _mm256_add_ps(a0, a1);
-        __m128 t = _mm_add_ps(_mm256_castps256_ps128(a), _mm256_extractf128_ps(a, 1));
-        t = _mm_add_ps(t, _mm_movehl_ps(t, t));
-        t = _mm_add_ss(t, _mm_movehdup_ps(t));
-        output[r] = _mm_cvtss_f32(t);
+        output[r] = horizontalSum_avx2(_mm256_add_ps(a0, a1));
+    }
+}
+
+static void matmul_F32_Q80w_F32(float *output, const float *x, const NnBlockQ80 *w, const NnUint n, const NnUint d, const NnUint nThreads, const NnUint threadIndex) {
+    SPLIT_THREADS(start, end, d, nThreads, threadIndex);
+    if (start >= end) return;
+    const NnUint nb = n / Q80_BLOCK_SIZE;
+    NnBlockQ80 xqStack[256];
+    float xdStack[256];
+    std::vector<NnBlockQ80> xqHeap;
+    std::vector<float> xdHeap;
+    NnBlockQ80 *xq = xqStack;
+    float *xd = xdStack;
+    if (nb > 256u) { xqHeap.resize(nb); xdHeap.resize(nb); xq = xqHeap.data(); xd = xdHeap.data(); }
+    quantizeF32toQ80(x, xq, n, 1u, 0u);
+    for (NnUint j = 0u; j < nb; j++) xd[j] = CONVERT_F16_TO_F32(xq[j].d);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    auto dotBlock = [&](const NnBlockQ80 &wb, const __m256i xqv) -> float {
+        const __m256i wq = _mm256_loadu_si256((const __m256i *)wb.qs);
+        const __m256i aw = _mm256_sign_epi8(wq, wq);
+        const __m256i sx = _mm256_sign_epi8(xqv, wq);
+        const __m256i s32 = _mm256_madd_epi16(_mm256_maddubs_epi16(aw, sx), ones16);
+        return (float)horizontalSumI32_avx2(s32) * CONVERT_F16_TO_F32(wb.d);
+    };
+    NnUint r = start;
+    for (; r + 3u < end; r += 4u) {
+        const NnBlockQ80 *r0 = &w[(NnSize)r * nb];
+        const NnBlockQ80 *r1 = &w[(NnSize)(r + 1u) * nb];
+        const NnBlockQ80 *r2 = &w[(NnSize)(r + 2u) * nb];
+        const NnBlockQ80 *r3 = &w[(NnSize)(r + 3u) * nb];
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        for (NnUint j = 0u; j < nb; j++) {
+            const __m256i xqv = _mm256_loadu_si256((const __m256i *)xq[j].qs);
+            const float xdj = xd[j];
+            a0 += dotBlock(r0[j], xqv) * xdj;
+            a1 += dotBlock(r1[j], xqv) * xdj;
+            a2 += dotBlock(r2[j], xqv) * xdj;
+            a3 += dotBlock(r3[j], xqv) * xdj;
+        }
+        output[r] = a0; output[r + 1u] = a1; output[r + 2u] = a2; output[r + 3u] = a3;
+    }
+    for (; r < end; r++) {
+        const NnBlockQ80 *row = &w[(NnSize)r * nb];
+        float a0 = 0.0f;
+        for (NnUint j = 0u; j < nb; j++) {
+            const __m256i xqv = _mm256_loadu_si256((const __m256i *)xq[j].qs);
+            a0 += dotBlock(row[j], xqv) * xd[j];
+        }
+        output[r] = a0;
     }
 }
 #endif
 
 static void matmulForward_F32_F32_F32(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
 #if defined(__AVX2__) && defined(__F16C__)
+    if (context->weightQ80) {
+        const NnMatmulOpConfig *config = (NnMatmulOpConfig *)context->opConfig;
+        const NnBatchRange batchRange = getBatchRange(batchSize, config->batchMode);
+        for (NnUint y = batchRange.begin; y < batchRange.end; y++)
+            matmul_F32_Q80w_F32((float *)context->output[y], (const float *)context->input[y],
+                (const NnBlockQ80 *)context->weight, context->weightSize.y, context->weightSize.x, nThreads, threadIndex);
+        return;
+    }
     if (context->weightF16) {
         const NnMatmulOpConfig *config = (NnMatmulOpConfig *)context->opConfig;
         const NnBatchRange batchRange = getBatchRange(batchSize, config->batchMode);
@@ -1649,6 +1879,21 @@ static bool envSet(const char *name) {
 
 void repackWeightIfPossible(NnCpuOpContext *context) {
 #if defined(__AVX2__) && defined(__F16C__)
+    if (context->isMatmul && context->weightSize.floatType == F_32 && context->inputSize.floatType == F_32 &&
+        std::strstr(context->name, "moe_gate") != nullptr && context->weightSize.y % Q80_BLOCK_SIZE == 0u && envSet("DLLAMA_ROUTER_Q80")) {
+        const NnUint d = context->weightSize.x;
+        const NnUint n = context->weightSize.y;
+        const NnUint nb = n / Q80_BLOCK_SIZE;
+        const float *src = (const float *)context->weight;
+        NnBlockQ80 *dst = (NnBlockQ80 *)context->weight;
+        std::vector<NnBlockQ80> rowTmp(nb);
+        for (NnUint r = 0u; r < d; r++) {
+            quantizeF32toQ80(&src[(NnSize)r * n], rowTmp.data(), n, 1u, 0u);
+            std::memcpy(&dst[(NnSize)r * nb], rowTmp.data(), (NnSize)nb * sizeof(NnBlockQ80));
+        }
+        context->weightQ80 = true;
+        return;
+    }
     if (context->isMatmul && context->weightSize.floatType == F_32 && context->inputSize.floatType == F_32 &&
         std::strstr(context->name, "moe_gate") != nullptr && context->weightSize.y % 8u == 0u && envSet("DLLAMA_ROUTER_F16")) {
         // Opt-in (DLLAMA_ROUTER_F16=1): MoE router F32 -> F16 in place. Measured slower on Haswell-EP (router is not bandwidth bound).
@@ -2223,50 +2468,143 @@ bool fusedW13ActQ80_Q80_Q40x8_Q80(NnCpuOpContext *contexts, NnUint nThreads, NnU
 #endif
 }
 
-bool matmulGroupForward_Q80_Q40_F32(NnCpuOpContext *contexts, NnUint nOps, NnUint nThreads, NnUint threadIndex, NnUint batchSize) {
 #if defined(__AVX2__) && defined(__F16C__)
-    if (batchSize != 1u || nOps < 2u) return false;
-    const NnBlockQ80 *sharedX = (const NnBlockQ80 *)contexts[0].input[0];
-    const NnUint sharedN = contexts[0].weightSize.y;
-    NnUint totalGroups = 0u;
+static inline float q40RowDot_avx2(const NnBlockQ40 *wRow, const NnBlockQ80 *x, const float *xd, const int32_t *xbias, NnUint nb) {
+    const __m128i m4b128 = _mm_set1_epi8(0x0F);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    __m256 acc = _mm256_setzero_ps();
+    float biasAcc0 = 0.0f, biasAcc1 = 0.0f;
+    for (NnUint j = 0u; j < nb; j++) {
+        const __m128i q = _mm_loadu_si128((const __m128i *)wRow[j].qs);
+        const __m128i lo = _mm_and_si128(q, m4b128);
+        const __m128i hi = _mm_and_si128(_mm_srli_epi16(q, 4), m4b128);
+        const __m256i w8 = _mm256_insertf128_si256(_mm256_castsi128_si256(lo), hi, 1);
+        const __m256i xq = _mm256_loadu_si256((const __m256i *)x[j].qs);
+        const __m256i s32 = _mm256_madd_epi16(_mm256_maddubs_epi16(w8, xq), ones16);
+        const float sc = CONVERT_F16_TO_F32(wRow[j].d) * xd[j];
+        acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s32), _mm256_set1_ps(sc), acc);
+        if (j & 1u) biasAcc1 += (float)xbias[j] * sc;
+        else biasAcc0 += (float)xbias[j] * sc;
+    }
+    return horizontalSum_avx2(acc) - (biasAcc0 + biasAcc1);
+}
+
+__attribute__((noinline))
+static void matmulGroupBatched_Q80_Q40_F32(NnCpuOpContext *contexts, NnUint nOps, NnUint nb,
+    NnUint uStart, NnUint uEnd, NnUint rStart, NnUint rEnd, NnUint batchSize) {
+    const NnBlockQ80 *xs[16];
+    float xdStack[4096];
+    int32_t xbStack[4096];
+    std::vector<float> xdHeap;
+    std::vector<int32_t> xbHeap;
+    float *xdBuf = xdStack;
+    int32_t *xbBuf = xbStack;
+    if ((NnSize)batchSize * nb > 4096u) { xdHeap.resize((NnSize)batchSize * nb); xbHeap.resize((NnSize)batchSize * nb); xdBuf = xdHeap.data(); xbBuf = xbHeap.data(); }
+    const float *xds[16];
+    const int32_t *xbs[16];
+    for (NnUint m = 0u; m < batchSize; m++) {
+        xs[m] = (const NnBlockQ80 *)contexts[0].input[m];
+        float *dm = xdBuf + (NnSize)m * nb;
+        int32_t *bm = xbBuf + (NnSize)m * nb;
+        for (NnUint j = 0u; j < nb; j++) {
+            dm[j] = CONVERT_F16_TO_F32(xs[m][j].d);
+            bm[j] = q80BlockSum8_avx2(&xs[m][j]);
+        }
+        xds[m] = dm;
+        xbs[m] = bm;
+    }
+    NnUint gBase = 0u, rBase = 0u;
     for (NnUint k = 0u; k < nOps; k++) {
         const NnCpuOpContext &c = contexts[k];
-        if (!c.isMatmul || !c.weightRepacked) return false;
+        if (c.weightRepacked) {
+            const NnUint ng = c.weightSize.x / 8u;
+            const NnUint lo = std::max(uStart, gBase), hi = std::min(uEnd, gBase + ng);
+            for (NnUint g = lo; g < hi; g++) {
+                const NnUint lg = g - gBase;
+                float *outs[16];
+                for (NnUint m = 0u; m < batchSize; m++) outs[m] = &((float *)c.output[m])[lg * 8u];
+                matmulRepackedMultiPre_Q80_Q40x8_F32(&((const NnBlockQ40x8 *)c.weight)[(NnSize)lg * nb], nb, xs, xds, xbs, outs, batchSize);
+            }
+            gBase += ng;
+        } else {
+            const NnUint nr = c.weightSize.x;
+            const NnUint lo = std::max(rStart, rBase), hi = std::min(rEnd, rBase + nr);
+            for (NnUint r = lo; r < hi; r++) {
+                const NnUint lr = r - rBase;
+                const NnBlockQ40 *wRow = &((const NnBlockQ40 *)c.weight)[(NnSize)lr * nb];
+                for (NnUint m = 0u; m < batchSize; m++)
+                    ((float *)c.output[m])[lr] = q40RowDot_avx2(wRow, xs[m], xds[m], xbs[m], nb);
+            }
+            rBase += nr;
+        }
+    }
+}
+#endif
+
+bool matmulGroupForward_Q80_Q40_F32(NnCpuOpContext *contexts, NnUint nOps, NnUint nThreads, NnUint threadIndex, NnUint batchSize) {
+#if defined(__AVX2__) && defined(__F16C__)
+    if (batchSize == 0u || batchSize > 16u || nOps < 2u) return false;
+    const NnByte *sharedX0 = contexts[0].input[0];
+    const NnUint sharedN = contexts[0].weightSize.y;
+    if (sharedN % Q80_BLOCK_SIZE != 0u) return false;
+    NnUint totalGroups = 0u;
+    NnUint totalSmallRows = 0u;
+    for (NnUint k = 0u; k < nOps; k++) {
+        const NnCpuOpContext &c = contexts[k];
+        if (!c.isMatmul) return false;
         const NnMatmulOpConfig *cfg = (const NnMatmulOpConfig *)c.opConfig;
-        if (cfg->nActiveExperts != 0u || cfg->nExperts != 0u) return false;
-        if (c.input[0] != (const NnByte *)sharedX || c.weightSize.y != sharedN) return false;
-        totalGroups += c.weightSize.x / 8u;
+        if (cfg->nActiveExperts != 0u || cfg->nExperts != 0u || cfg->batchMode != BATCH_MODE_ALL) return false;
+        if (c.input[0] != sharedX0 || c.weightSize.y != sharedN) return false;
+        if (c.weightRepacked) {
+            totalGroups += c.weightSize.x / 8u;
+        } else if (batchSize > 1u && c.weightSize.floatType == F_Q40 && c.inputSize.floatType == F_Q80 && c.weightSize.x < 8u) {
+            totalSmallRows += c.weightSize.x;
+        } else {
+            return false;
+        }
     }
     SPLIT_THREADS(uStart, uEnd, totalGroups, nThreads, threadIndex);
-    if (uStart >= uEnd) return true;
+    const NnUint rSlice = totalSmallRows / nThreads;
+    const NnUint rRest = totalSmallRows % nThreads;
+    const NnUint rStart = threadIndex * rSlice + (threadIndex < rRest ? threadIndex : rRest);
+    const NnUint rEnd = rStart + rSlice + (threadIndex < rRest ? 1u : 0u);
+    if (uStart >= uEnd && rStart >= rEnd) return true;
     const NnUint nb = sharedN / Q80_BLOCK_SIZE;
+    if (batchSize > 1u) {
+        matmulGroupBatched_Q80_Q40_F32(contexts, nOps, nb, uStart, uEnd, rStart, rEnd, batchSize);
+        return true;
+    }
+    const NnBlockQ80 *sharedX = (const NnBlockQ80 *)sharedX0;
     float xdStack[1024];
     int32_t xbiasStack[1024];
     std::vector<float> xdHeap;
     std::vector<int32_t> xbiasHeap;
     float *xd = xdStack;
     int32_t *xbias = xbiasStack;
-    if (nb > 1024u) {
-        xdHeap.resize(nb);
-        xbiasHeap.resize(nb);
-        xd = xdHeap.data();
-        xbias = xbiasHeap.data();
-    }
+    if (nb > 1024u) { xdHeap.resize(nb); xbiasHeap.resize(nb); xd = xdHeap.data(); xbias = xbiasHeap.data(); }
     for (NnUint j = 0u; j < nb; j++) {
         xd[j] = CONVERT_F16_TO_F32(sharedX[j].d);
         xbias[j] = q80BlockSum8_avx2(&sharedX[j]);
     }
-    NnUint base = 0u;
+    NnUint gBase = 0u, rBase = 0u;
     for (NnUint k = 0u; k < nOps; k++) {
         const NnCpuOpContext &c = contexts[k];
-        const NnUint ng = c.weightSize.x / 8u;
-        const NnUint lo = std::max(uStart, base);
-        const NnUint hi = std::min(uEnd, base + ng);
-        if (lo < hi) {
-            matmulRepackedCore_Q80_Q40x8_F32((float *)c.output[0], sharedX, xd, xbias,
-                (const NnBlockQ40x8 *)c.weight, nb, lo - base, hi - base);
+        if (c.weightRepacked) {
+            const NnUint ng = c.weightSize.x / 8u;
+            const NnUint lo = std::max(uStart, gBase), hi = std::min(uEnd, gBase + ng);
+            if (lo < hi)
+                matmulRepackedCore_Q80_Q40x8_F32((float *)c.output[0], sharedX, xd, xbias,
+                    (const NnBlockQ40x8 *)c.weight, nb, lo - gBase, hi - gBase);
+            gBase += ng;
+        } else {
+            const NnUint nr = c.weightSize.x;
+            const NnUint lo = std::max(rStart, rBase), hi = std::min(rEnd, rBase + nr);
+            for (NnUint r = lo; r < hi; r++) {
+                const NnUint lr = r - rBase;
+                ((float *)c.output[0])[lr] = q40RowDot_avx2(&((const NnBlockQ40 *)c.weight)[(NnSize)lr * nb], sharedX, xd, xbias, nb);
+            }
+            rBase += nr;
         }
-        base += ng;
     }
     return true;
 #else
@@ -2891,6 +3229,19 @@ static void initRepeatZForward(NnCpuOpContext *context) {
     assert(context->inputSize.z > 0u);
 }
 
+static void repeatZForward_Q80_Q80(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
+    ASSERT_EQ(context->inputSize.floatType, F_Q80);
+    ASSERT_EQ(context->outputSize.floatType, F_Q80);
+    const NnSize rowBytes = getBytes(F_Q80, context->outputSize.x);
+    const NnUint total = context->outputSize.z * batchSize;
+    SPLIT_THREADS(start, end, total, nThreads, threadIndex);
+    for (NnUint idx = start; idx < end; idx++) {
+        const NnUint z = idx / batchSize;
+        const NnUint y = idx % batchSize;
+        std::memcpy(context->output[z * context->outputSize.y + y], context->input[y], rowBytes);
+    }
+}
+
 static void repeatZForward_F32_Q80(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
     ASSERT_EQ(context->inputSize.floatType, F_32);
     ASSERT_EQ(context->outputSize.floatType, F_Q80);
@@ -3211,6 +3562,24 @@ static void initHcNormForward(NnCpuOpContext *context) {
 
 static void scaleSiluForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
     const NnScaleSiluOpConfig *config = (NnScaleSiluOpConfig *)context->opConfig;
+#if defined(__AVX2__)
+    if (context->inputSize.x % 8u == 0u) {
+        SPLIT_THREADS(gStart, gEnd, context->inputSize.x / 8u, nThreads, threadIndex);
+        const __m256 vScale = _mm256_set1_ps(config->scale);
+        const __m256 ones = _mm256_set1_ps(1.0f);
+        const __m256 zero = _mm256_setzero_ps();
+        for (NnUint batchIndex = 0u; batchIndex < batchSize; batchIndex++) {
+            const float *input = (float *)context->input[batchIndex];
+            float *output = (float *)context->output[batchIndex];
+            for (NnUint i = gStart * 8u; i < gEnd * 8u; i += 8u) {
+                const __m256 v = _mm256_mul_ps(_mm256_loadu_ps(&input[i]), vScale);
+                const __m256 denom = _mm256_add_ps(ones, expf_avx2(_mm256_sub_ps(zero, v)));
+                _mm256_storeu_ps(&output[i], _mm256_div_ps(v, denom));
+            }
+        }
+        return;
+    }
+#endif
     SPLIT_THREADS(start, end, context->inputSize.x, nThreads, threadIndex);
     for (NnUint batchIndex = 0u; batchIndex < batchSize; batchIndex++) {
         const float *input = (float *)context->input[batchIndex];
@@ -3317,6 +3686,173 @@ static void hcCombineForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnUint
     }
 }
 
+#if defined(__AVX2__) && defined(__F16C__)
+static inline void quantize4YmmToQ80_avx2(__m256 v0, __m256 v1, __m256 v2, __m256 v3, NnBlockQ80 *outBlk) {
+    const __m256 absMask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+    const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    __m256 maxAbs = _mm256_max_ps(_mm256_max_ps(_mm256_and_ps(v0, absMask), _mm256_and_ps(v1, absMask)),
+                                  _mm256_max_ps(_mm256_and_ps(v2, absMask), _mm256_and_ps(v3, absMask)));
+    __m128 m128 = _mm_max_ps(_mm256_extractf128_ps(maxAbs, 1), _mm256_castps256_ps128(maxAbs));
+    m128 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
+    m128 = _mm_max_ss(m128, _mm_shuffle_ps(m128, m128, _MM_SHUFFLE(1, 1, 1, 1)));
+    const float dScale = _mm_cvtss_f32(m128) / 127.0f;
+    const float id = (dScale != 0.0f) ? 1.0f / dScale : 0.0f;
+    outBlk->d = CONVERT_F32_TO_F16(dScale);
+    const __m256 idVec = _mm256_set1_ps(id);
+    const __m256i i0 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v0, idVec), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+    const __m256i i1 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v1, idVec), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+    const __m256i i2 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v2, idVec), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+    const __m256i i3 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v3, idVec), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+    _mm256_storeu_si256((__m256i *)outBlk->qs, _mm256_permutevar8x32_epi32(_mm256_packs_epi16(_mm256_packs_epi32(i0, i1), _mm256_packs_epi32(i2, i3)), perm));
+}
+#endif
+
+bool fusedHcNormCast_F32_Q80(NnCpuOpContext *contexts, NnUint nThreads, NnUint threadIndex, NnUint batchSize) {
+#if defined(__AVX2__) && defined(__F16C__)
+    const NnCpuOpContext &cn = contexts[0];
+    const NnCpuOpContext &cc = contexts[1];
+    if (cn.inputSize.floatType != F_32 || cn.outputSize.floatType != F_32 || cc.outputSize.floatType != F_Q80) return false;
+    if (cn.input[0] == cn.output[0] || cc.input[0] != cn.output[0] || cc.outputSize.x != cn.outputSize.x) return false;
+    const NnHcNormOpConfig *cfg = (const NnHcNormOpConfig *)cn.opConfig;
+    if (cfg->nStreams == 0u || cfg->nStreams > NN_HC_MAX_STREAMS) return false;
+    const NnUint dim = cn.inputSize.x / cfg->nStreams;
+    if (dim % Q80_BLOCK_SIZE != 0u) return false;
+    const NnUint blocksPerStream = dim / Q80_BLOCK_SIZE;
+    const NnUint totalBlocks = cfg->nStreams * blocksPerStream;
+    SPLIT_THREADS(bStart, bEnd, totalBlocks, nThreads, threadIndex);
+    if (bStart >= bEnd) return true;
+    const float *weight = (const float *)cn.weight;
+    const NnUint cFirst = bStart / blocksPerStream;
+    const NnUint cLast = (bEnd - 1u) / blocksPerStream;
+    for (NnUint y = 0u; y < batchSize; y++) {
+        const float *input = (const float *)cn.input[y];
+        float *outF = (float *)cn.output[y];
+        NnBlockQ80 *outQ = (NnBlockQ80 *)cc.output[y];
+        float invs[NN_HC_MAX_STREAMS];
+        for (NnUint c = cFirst; c <= cLast; c++)
+            invs[c] = invRms_F32(&input[c * dim], dim, cfg->epsilon);
+        for (NnUint b = bStart; b < bEnd; b++) {
+            const NnUint c = b / blocksPerStream;
+            const NnUint off = b * Q80_BLOCK_SIZE;
+            const __m256 vInv = _mm256_set1_ps(invs[c]);
+            const __m256 v0 = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(&input[off]), vInv), _mm256_loadu_ps(&weight[off]));
+            const __m256 v1 = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(&input[off + 8u]), vInv), _mm256_loadu_ps(&weight[off + 8u]));
+            const __m256 v2 = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(&input[off + 16u]), vInv), _mm256_loadu_ps(&weight[off + 16u]));
+            const __m256 v3 = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(&input[off + 24u]), vInv), _mm256_loadu_ps(&weight[off + 24u]));
+            _mm256_storeu_ps(&outF[off], v0); _mm256_storeu_ps(&outF[off + 8u], v1);
+            _mm256_storeu_ps(&outF[off + 16u], v2); _mm256_storeu_ps(&outF[off + 24u], v3);
+            quantize4YmmToQ80_avx2(v0, v1, v2, v3, &outQ[b]);
+        }
+    }
+    return true;
+#else
+    (void)contexts; (void)nThreads; (void)threadIndex; (void)batchSize;
+    return false;
+#endif
+}
+
+bool fusedHcMixCast_F32_Q80(NnCpuOpContext *contexts, NnUint nThreads, NnUint threadIndex, NnUint batchSize) {
+#if defined(__AVX2__) && defined(__F16C__)
+    const NnCpuOpContext &cm = contexts[0];
+    const NnCpuOpContext &cc = contexts[1];
+    if (cm.inputSize.floatType != F_32 || cm.outputSize.floatType != F_32 || cc.outputSize.floatType != F_Q80) return false;
+    if (cc.input[0] != cm.output[0] || cc.outputSize.x != cm.outputSize.x) return false;
+    const NnUint dim = cm.outputSize.x;
+    if (dim % Q80_BLOCK_SIZE != 0u) return false;
+    const NnHcMixOpConfig *cfg = (const NnHcMixOpConfig *)cm.opConfig;
+    const float *gates = (const float *)cm.buffers[cfg->gateBufferIndex];
+    const NnUint hcDim = cm.inputSize.x;
+    const NnUint nBlocks = dim / Q80_BLOCK_SIZE;
+    SPLIT_THREADS(bStart, bEnd, nBlocks, nThreads, threadIndex);
+    if (bStart >= bEnd) return true;
+    const __m256 ones = _mm256_set1_ps(1.0f);
+    const __m256 zero = _mm256_setzero_ps();
+    const __m256 vScale = _mm256_set1_ps(1.0f / (float)cfg->nStreams);
+    for (NnUint y = 0u; y < batchSize; y++) {
+        const float *xn = (const float *)cm.input[y];
+        const float *gate = &gates[(NnSize)y * hcDim];
+        float *outF = (float *)cm.output[y];
+        NnBlockQ80 *outQ = (NnBlockQ80 *)cc.output[y];
+        for (NnUint b = bStart; b < bEnd; b++) {
+            const NnUint base = b * Q80_BLOCK_SIZE;
+            __m256 vs[4] = {zero, zero, zero, zero};
+            for (NnUint c = 0u; c < cfg->nStreams; c++) {
+                const NnUint off = c * dim + base;
+                for (NnUint t = 0u; t < 4u; t++) {
+                    const __m256 g = _mm256_loadu_ps(&gate[off + t * 8u]);
+                    const __m256 denom = _mm256_add_ps(ones, expf_avx2(_mm256_sub_ps(zero, g)));
+                    vs[t] = _mm256_add_ps(vs[t], _mm256_div_ps(_mm256_loadu_ps(&xn[off + t * 8u]), denom));
+                }
+            }
+            const __m256 v0 = _mm256_mul_ps(vs[0], vScale);
+            const __m256 v1 = _mm256_mul_ps(vs[1], vScale);
+            const __m256 v2 = _mm256_mul_ps(vs[2], vScale);
+            const __m256 v3 = _mm256_mul_ps(vs[3], vScale);
+            _mm256_storeu_ps(&outF[base], v0); _mm256_storeu_ps(&outF[base + 8u], v1);
+            _mm256_storeu_ps(&outF[base + 16u], v2); _mm256_storeu_ps(&outF[base + 24u], v3);
+            quantize4YmmToQ80_avx2(v0, v1, v2, v3, &outQ[b]);
+        }
+    }
+    return true;
+#else
+    (void)contexts; (void)nThreads; (void)threadIndex; (void)batchSize;
+    return false;
+#endif
+}
+
+bool fusedMoeMergeAddCast_F32_Q80(NnCpuOpContext *contexts, NnUint nThreads, NnUint threadIndex, NnUint batchSize) {
+#if defined(__AVX2__) && defined(__F16C__)
+    const NnCpuOpContext &cs = contexts[0];
+    const NnCpuOpContext &ca = contexts[1];
+    const NnCpuOpContext &cc = contexts[2];
+    if (cs.inputSize.floatType != F_32 || cs.outputSize.floatType != F_32 || cs.outputSize.z != 1u) return false;
+    if (ca.inputSize.floatType != F_32 || ca.outputSize.floatType != F_32 || ca.output[0] != cs.output[0]) return false;
+    if (cc.input[0] != cs.output[0] || cc.outputSize.floatType != F_Q80) return false;
+    const NnUint dim = cs.outputSize.x;
+    if (ca.inputSize.x != dim || cc.outputSize.x != dim || dim % Q80_BLOCK_SIZE != 0u) return false;
+    const NnMergeSumOpCodeConfig *cfg = (const NnMergeSumOpCodeConfig *)cs.opConfig;
+    const float *scales = cfg->fusedScaleBufferIndexPlus1 > 0u ? (const float *)cs.buffers[cfg->fusedScaleBufferIndexPlus1 - 1u] : nullptr;
+    const NnUint nZ = cs.inputSize.z;
+    const NnUint nBlocks = dim / Q80_BLOCK_SIZE;
+    SPLIT_THREADS(bStart, bEnd, nBlocks, nThreads, threadIndex);
+    if (bStart >= bEnd) return true;
+    for (NnUint y = 0u; y < batchSize; y++) {
+        const float *addIn = (const float *)ca.input[y];
+        float *outF = (float *)cs.output[y];
+        NnBlockQ80 *outQ = (NnBlockQ80 *)cc.output[y];
+        for (NnUint b = bStart; b < bEnd; b++) {
+            const NnUint off = b * Q80_BLOCK_SIZE;
+            __m256 v0 = _mm256_loadu_ps(&addIn[off]);
+            __m256 v1 = _mm256_loadu_ps(&addIn[off + 8u]);
+            __m256 v2 = _mm256_loadu_ps(&addIn[off + 16u]);
+            __m256 v3 = _mm256_loadu_ps(&addIn[off + 24u]);
+            for (NnUint z = 0u; z < nZ; z++) {
+                const float *inZ = (const float *)cs.input[z * cs.nBatches + y];
+                if (scales != nullptr) {
+                    const __m256 sc = _mm256_set1_ps(scales[z * cs.nBatches + y]);
+                    v0 = _mm256_fmadd_ps(_mm256_loadu_ps(&inZ[off]), sc, v0);
+                    v1 = _mm256_fmadd_ps(_mm256_loadu_ps(&inZ[off + 8u]), sc, v1);
+                    v2 = _mm256_fmadd_ps(_mm256_loadu_ps(&inZ[off + 16u]), sc, v2);
+                    v3 = _mm256_fmadd_ps(_mm256_loadu_ps(&inZ[off + 24u]), sc, v3);
+                } else {
+                    v0 = _mm256_add_ps(v0, _mm256_loadu_ps(&inZ[off]));
+                    v1 = _mm256_add_ps(v1, _mm256_loadu_ps(&inZ[off + 8u]));
+                    v2 = _mm256_add_ps(v2, _mm256_loadu_ps(&inZ[off + 16u]));
+                    v3 = _mm256_add_ps(v3, _mm256_loadu_ps(&inZ[off + 24u]));
+                }
+            }
+            _mm256_storeu_ps(&outF[off], v0); _mm256_storeu_ps(&outF[off + 8u], v1);
+            _mm256_storeu_ps(&outF[off + 16u], v2); _mm256_storeu_ps(&outF[off + 24u], v3);
+            quantize4YmmToQ80_avx2(v0, v1, v2, v3, &outQ[b]);
+        }
+    }
+    return true;
+#else
+    (void)contexts; (void)nThreads; (void)threadIndex; (void)batchSize;
+    return false;
+#endif
+}
+
 static void hcCombineForward_Q80_F32(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
     const NnHcCombineOpConfig *config = (NnHcCombineOpConfig *)context->opConfig;
     const NnUint dim = context->outputSize.x / config->nStreams;
@@ -3331,6 +3867,35 @@ static void hcCombineForward_Q80_F32(NnUint nThreads, NnUint threadIndex, NnUint
         float w[NN_HC_MAX_STREAMS];
         for (NnUint c = 0u; c < config->nStreams; c++)
             w[c] = config->isInit ? 0.0f : 2.0f * sigmoid_F32(injects[batchIndex * injectSize + c] * config->injectScale);
+#if defined(__AVX2__) && defined(__F16C__)
+        for (NnUint b = start; b < end; b++) {
+            __m256 v0 = _mm256_setzero_ps(), v1 = _mm256_setzero_ps();
+            __m256 v2 = _mm256_setzero_ps(), v3 = _mm256_setzero_ps();
+            for (NnUint s = 0u; s < nSlices; s++) {
+                const NnBlockQ80 *block = &input[s * nBlocks + b];
+                const __m256 vd = _mm256_set1_ps(CONVERT_F16_TO_F32(block->d));
+                const __m128i lo16 = _mm_loadu_si128((const __m128i *)block->qs);
+                const __m128i hi16 = _mm_loadu_si128((const __m128i *)(block->qs + 16));
+                v0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo16)), vd, v0);
+                v1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo16, 8))), vd, v1);
+                v2 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi16)), vd, v2);
+                v3 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi16, 8))), vd, v3);
+            }
+            for (NnUint c = 0u; c < config->nStreams; c++) {
+                float *out = &output[c * dim + b * Q80_BLOCK_SIZE];
+                if (config->isInit) {
+                    _mm256_storeu_ps(out, v0); _mm256_storeu_ps(out + 8, v1);
+                    _mm256_storeu_ps(out + 16, v2); _mm256_storeu_ps(out + 24, v3);
+                } else {
+                    const __m256 vw = _mm256_set1_ps(w[c]);
+                    _mm256_storeu_ps(out, _mm256_fmadd_ps(v0, vw, _mm256_loadu_ps(out)));
+                    _mm256_storeu_ps(out + 8, _mm256_fmadd_ps(v1, vw, _mm256_loadu_ps(out + 8)));
+                    _mm256_storeu_ps(out + 16, _mm256_fmadd_ps(v2, vw, _mm256_loadu_ps(out + 16)));
+                    _mm256_storeu_ps(out + 24, _mm256_fmadd_ps(v3, vw, _mm256_loadu_ps(out + 24)));
+                }
+            }
+        }
+#else
         for (NnUint b = start; b < end; b++) {
             float v[Q80_BLOCK_SIZE];
             for (NnUint j = 0u; j < Q80_BLOCK_SIZE; j++)
@@ -3349,6 +3914,7 @@ static void hcCombineForward_Q80_F32(NnUint nThreads, NnUint threadIndex, NnUint
                 }
             }
         }
+#endif
     }
 }
 
@@ -3686,6 +4252,7 @@ NnCpuOpForward getCpuOpForward(NnOpCode code, NnOpQuantType quantType) {
     }
     if (code == OP_REPEAT_Z) {
         if (quantType == F32_F32_Q80) return repeatZForward_F32_Q80;
+        if (quantType == Q80_Q80_Q80) return repeatZForward_Q80_Q80;
     }
     if (code == OP_SHIFT) {
         if (quantType == F32_F32_F32) return shiftForward_F32_F32;

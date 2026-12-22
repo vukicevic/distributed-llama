@@ -32,6 +32,7 @@ typedef struct {
     NnSize weightLoaded;
     bool isMatmul;
     bool weightF16; // F32 router weight converted to F16 in place
+    bool weightQ80; // F32 router weight quantized to Q80 in place
     bool weightRepacked; // Q40 weights rearranged into 8-row interleaved blocks (llama.cpp q4_0_8x8 layout)
 } NnCpuOpContext;
 
@@ -39,6 +40,9 @@ void repackWeightIfPossible(NnCpuOpContext *context);
 bool fusedMergeAddNormCast_F32_Q80(NnCpuOpContext *contexts, NnUint nOps, NnUint batchSize);
 bool fusedW13ActQ80_Q80_Q40x8_Q80(NnCpuOpContext *contexts, NnUint nThreads, NnUint threadIndex, NnUint batchSize);
 bool matmulGroupForward_Q80_Q40_F32(NnCpuOpContext *contexts, NnUint nOps, NnUint nThreads, NnUint threadIndex, NnUint batchSize);
+bool fusedHcNormCast_F32_Q80(NnCpuOpContext *contexts, NnUint nThreads, NnUint threadIndex, NnUint batchSize);
+bool fusedHcMixCast_F32_Q80(NnCpuOpContext *contexts, NnUint nThreads, NnUint threadIndex, NnUint batchSize);
+bool fusedMoeMergeAddCast_F32_Q80(NnCpuOpContext *contexts, NnUint nThreads, NnUint threadIndex, NnUint batchSize);
 
 typedef void (*NnCpuOpForwardInit)(NnCpuOpContext *context);
 typedef void (*NnCpuOpForward)(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context);
