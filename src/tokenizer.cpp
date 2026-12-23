@@ -13,6 +13,8 @@
 #include "nn/nn-core.hpp"
 #include "nn/nn-cpu-ops.hpp"
 #include "tokenizer.hpp"
+#include <queue>
+#include <vector>
 #if defined(__ARM_NEON)
     #include <arm_neon.h>
 #endif
@@ -378,44 +380,66 @@ void Tokenizer::encode(char *text, int *tokens, int *nTokens, bool isStart, bool
 
     assert(strLen == 0);
 
-    // merge the best consecutive pair each iteration, according the scores in vocab_scores
-    for (;;) {
-        float best_score = -1e10;
-        int best_id = -1;
-        int best_idx = -1;
-
-        for (int i = 0; i < (*nTokens - 1); i++) {
-            int t0 = tokens[i];
-            int t1 = tokens[i + 1];
-            unsigned int len0 = vocabLength[t0];
-            unsigned int len1 = vocabLength[t1];
-            if (len0 + len1 > maxTokenLength)
-                continue;
-
+    // O(N log N) BPE merge using doubly-linked list + max-heap, bit-exact with the linear scan
+    // (tie-breaking strictly by lowest left position).
+    const int nInit = *nTokens;
+    if (nInit >= 2) {
+        struct BpeCand {
+            float score;
+            int left;
+            int right;
+            int leftTok;
+            int rightTok;
+            int mergedId;
+            bool operator<(const BpeCand &o) const {
+                if (score != o.score) return score < o.score;
+                return left > o.left;
+            }
+        };
+        std::vector<int> prev(nInit), next(nInit);
+        std::vector<unsigned char> alive(nInit, 1u);
+        for (int i = 0; i < nInit; i++) {
+            prev[i] = i - 1;
+            next[i] = (i + 1 < nInit) ? (i + 1) : -1;
+        }
+        std::priority_queue<BpeCand> pq;
+        auto tryPush = [&](int l) {
+            if (l < 0 || !alive[l]) return;
+            const int r = next[l];
+            if (r < 0 || !alive[r]) return;
+            const int t0 = tokens[l];
+            const int t1 = tokens[r];
+            const unsigned int len0 = vocabLength[t0];
+            const unsigned int len1 = vocabLength[t1];
+            if (len0 + len1 > maxTokenLength) return;
             memcpy(strBuffer, vocab[t0], len0);
             memcpy(strBuffer + len0, vocab[t1], len1);
             strBuffer[len0 + len1] = '\0';
-
-            int id = findRegularToken(strBuffer);
-            if (id != -1 && vocabScores[id] > best_score) {
-                // this merge pair exists in vocab! record its score and position
-                best_score = vocabScores[id];
-                best_id = id;
-                best_idx = i;
-            }
+            const int id = findRegularToken(strBuffer);
+            if (id != -1 && vocabScores[id] > -1e10f)
+                pq.push(BpeCand{vocabScores[id], l, r, t0, t1, id});
+        };
+        for (int i = 0; i < nInit - 1; i++)
+            tryPush(i);
+        while (!pq.empty()) {
+            const BpeCand c = pq.top();
+            pq.pop();
+            if (!alive[c.left] || !alive[c.right] || next[c.left] != c.right)
+                continue;
+            if (tokens[c.left] != c.leftTok || tokens[c.right] != c.rightTok)
+                continue;
+            tokens[c.left] = c.mergedId;
+            alive[c.right] = 0u;
+            const int rn = next[c.right];
+            next[c.left] = rn;
+            if (rn >= 0) prev[rn] = c.left;
+            tryPush(prev[c.left]);
+            tryPush(c.left);
         }
-
-        if (best_idx == -1) {
-            break; // we couldn't find any more pairs to merge, so we're done
-        }
-
-        // merge the consecutive pair (best_idx, best_idx+1) into new token best_id
-        tokens[best_idx] = best_id;
-        // delete token at position best_idx+1, shift the entire sequence back 1
-        for (int i = best_idx+1; i < (*nTokens-1); i++) {
-            tokens[i] = tokens[i+1];
-        }
-        (*nTokens)--; // token length decreased
+        int out = 0;
+        for (int i = 0; i >= 0; i = next[i])
+            tokens[out++] = tokens[i];
+        *nTokens = out;
     }
 
 #if DEBUG_TOKENIZER_BENCHMARK

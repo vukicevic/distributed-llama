@@ -1879,6 +1879,19 @@ static bool envSet(const char *name) {
 
 void repackWeightIfPossible(NnCpuOpContext *context) {
 #if defined(__AVX2__) && defined(__F16C__)
+    if (context->isIndexer && context->weightSize.floatType == F_32 && !envSet("DLLAMA_INDEXER_F32")) {
+        const NnQwen4IndexerOpConfig *cfg = (const NnQwen4IndexerOpConfig *)context->opConfig;
+        const NnSize dim = context->inputSize.x;
+        const NnSize projElems = ((NnSize)cfg->nHeads + 1u) * cfg->headDim * dim;
+        const float *src = (const float *)context->weight;
+        std::uint16_t *dst = (std::uint16_t *)context->weight;
+        for (NnSize i = 0; i < projElems; i++) {
+            const std::uint16_t v = _cvtss_sh(src[i], _MM_FROUND_TO_NEAREST_INT);
+            std::memcpy(&dst[i], &v, sizeof(v));
+        }
+        context->weightF16 = true;
+        return;
+    }
     if (context->isMatmul && context->weightSize.floatType == F_32 && context->inputSize.floatType == F_32 &&
         std::strstr(context->name, "moe_gate") != nullptr && context->weightSize.y % Q80_BLOCK_SIZE == 0u && envSet("DLLAMA_ROUTER_Q80")) {
         const NnUint d = context->weightSize.x;
@@ -2797,7 +2810,8 @@ static inline float attWeightsLen(float *scores, const NnUint len, const float m
 }
 
 static bool multiHeadAttSplit_F32(NnUint nThreads, NnUint threadIndex, NnCpuOpContext *context, const NnMultiHeadAttOpConfig *config,
-    float *y, const float *q, float *att, const float *keyCache, const float *valueCache, const NnUint attentionLength, const NnUint row) {
+    float *y, const float *q, float *att, const float *keyCache, const float *valueCache,
+    const NnUint attentionLength, const NnUint row, const std::int32_t *posList = nullptr) {
     (void)context;
     const NnUint hd = config->headDim;
     const NnUint nH = config->nHeads0;
@@ -2829,7 +2843,7 @@ static bool multiHeadAttSplit_F32(NnUint nThreads, NnUint threadIndex, NnCpuOpCo
         if (config->kvF16) {
             const std::uint16_t *hK16 = (const std::uint16_t *)keyCache + (NnSize)kvIndex * config->seqLen * hd;
             const std::uint16_t *hV16 = (const std::uint16_t *)valueCache + (NnSize)kvIndex * config->seqLen * hd;
-            if (hd == 64u) {
+            if (hd == 64u && posList == nullptr) {
                 const __m256 sv = _mm256_set1_ps(scale);
                 const __m256 q0 = _mm256_mul_ps(_mm256_loadu_ps(hQ + 0), sv);
                 const __m256 q1 = _mm256_mul_ps(_mm256_loadu_ps(hQ + 8), sv);
@@ -2906,24 +2920,38 @@ static bool multiHeadAttSplit_F32(NnUint nThreads, NnUint threadIndex, NnCpuOpCo
             }
             std::memset(acc, 0, hd * sizeof(float));
             for (NnUint idx = 0u; idx < len; idx++) {
-                const std::uint16_t *k = &hK16[(NnSize)(tStart + idx) * hd];
+                const NnUint tPos = posList != nullptr ? (NnUint)posList[tStart + idx] : (tStart + idx);
+                const std::uint16_t *k = &hK16[(NnSize)tPos * hd];
                 __m256 u0 = _mm256_setzero_ps(), u1 = _mm256_setzero_ps();
+                __m256 u2 = _mm256_setzero_ps(), u3 = _mm256_setzero_ps();
                 NnUint i = 0u;
-                for (; i + 16u <= hd; i += 16u) {
+                for (; i + 32u <= hd; i += 32u) {
                     u0 = _mm256_fmadd_ps(_mm256_loadu_ps(&hQ[i]), _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&k[i])), u0);
                     u1 = _mm256_fmadd_ps(_mm256_loadu_ps(&hQ[i + 8u]), _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&k[i + 8u])), u1);
+                    u2 = _mm256_fmadd_ps(_mm256_loadu_ps(&hQ[i + 16u]), _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&k[i + 16u])), u2);
+                    u3 = _mm256_fmadd_ps(_mm256_loadu_ps(&hQ[i + 24u]), _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&k[i + 24u])), u3);
                 }
                 for (; i < hd; i += 8u)
                     u0 = _mm256_fmadd_ps(_mm256_loadu_ps(&hQ[i]), _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&k[i])), u0);
-                const float sc = horizontalSum_avx2(_mm256_add_ps(u0, u1)) * scale;
+                const float sc = horizontalSum_avx2(_mm256_add_ps(_mm256_add_ps(u0, u1), _mm256_add_ps(u2, u3))) * scale;
                 scores[idx] = sc;
                 m = std::max(m, sc);
             }
             const float sum16 = attWeightsLen(scores, len, m);
             for (NnUint idx = 0u; idx < len; idx++) {
-                const __m256 wv = _mm256_set1_ps(scores[idx]);
-                const std::uint16_t *v = &hV16[(NnSize)(tStart + idx) * hd];
-                for (NnUint i = 0u; i < hd; i += 8u)
+                const float w = scores[idx];
+                if (w == 0.0f) continue;
+                const __m256 wv = _mm256_set1_ps(w);
+                const NnUint tPos = posList != nullptr ? (NnUint)posList[tStart + idx] : (tStart + idx);
+                const std::uint16_t *v = &hV16[(NnSize)tPos * hd];
+                NnUint i = 0u;
+                for (; i + 32u <= hd; i += 32u) {
+                    _mm256_storeu_ps(&acc[i],       _mm256_fmadd_ps(wv, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&v[i])),       _mm256_loadu_ps(&acc[i])));
+                    _mm256_storeu_ps(&acc[i + 8u],  _mm256_fmadd_ps(wv, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&v[i + 8u])),  _mm256_loadu_ps(&acc[i + 8u])));
+                    _mm256_storeu_ps(&acc[i + 16u], _mm256_fmadd_ps(wv, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&v[i + 16u])), _mm256_loadu_ps(&acc[i + 16u])));
+                    _mm256_storeu_ps(&acc[i + 24u], _mm256_fmadd_ps(wv, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&v[i + 24u])), _mm256_loadu_ps(&acc[i + 24u])));
+                }
+                for (; i < hd; i += 8u)
                     _mm256_storeu_ps(&acc[i], _mm256_fmadd_ps(wv, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&v[i])), _mm256_loadu_ps(&acc[i])));
             }
             p[0] = m;
@@ -2935,14 +2963,17 @@ static bool multiHeadAttSplit_F32(NnUint nThreads, NnUint threadIndex, NnCpuOpCo
         const float *hK = &keyCache[kvIndex * hd];
         const float *hV = &valueCache[kvIndex * hd];
         for (NnUint idx = 0u; idx < len; idx++) {
-            const float sc = dotProduct_F32(hQ, &hK[(NnSize)(tStart + idx) * config->kvDim0], hd) * scale;
+            const NnUint tPos = posList != nullptr ? (NnUint)posList[tStart + idx] : (tStart + idx);
+            const float sc = dotProduct_F32(hQ, &hK[(NnSize)tPos * config->kvDim0], hd) * scale;
             scores[idx] = sc;
             m = std::max(m, sc);
         }
         const float sum = attWeightsLen(scores, len, m);
         for (NnUint idx = 0u; idx < len; idx++) {
             const float w = scores[idx];
-            const float *v = &hV[(NnSize)(tStart + idx) * config->kvDim0];
+            if (w == 0.0f) continue;
+            const NnUint tPos = posList != nullptr ? (NnUint)posList[tStart + idx] : (tStart + idx);
+            const float *v = &hV[(NnSize)tPos * config->kvDim0];
             NnUint i = 0;
 #if defined(__AVX2__)
             const __m256 wv = _mm256_set1_ps(w);
@@ -3026,64 +3057,917 @@ static bool multiHeadAttSplit_F32(NnUint nThreads, NnUint threadIndex, NnCpuOpCo
     return true;
 }
 
-static void multiHeadAttForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
-    const NnMultiHeadAttOpConfig *config = (NnMultiHeadAttOpConfig *)context->opConfig;
-    static const bool splitDisabled = envSet("DLLAMA_NO_ATT_SPLIT");
-    if (batchSize <= ATT_SPLIT_MAX_ROWS && config->attentionMask != ATTENTION_MASK_BIDIRECTIONAL && !splitDisabled &&
-        nThreads <= ATT_SPLIT_MAX_THREADS) {
-        const float *positions = (float *)context->pipes[config->positionPipeIndex];
-        float *query = (float *)context->buffers[config->queryBufferIndex];
-        float *att = (float *)context->buffers[config->attBufferIndex];
-        for (NnUint b = 0; b < batchSize; b++) {
-            const NnUint pos = (NnUint)positions[b];
-            assert(pos < config->seqLen);
-            multiHeadAttSplit_F32(nThreads, threadIndex, context, config,
-                (float *)context->output[b], &query[b * config->qSliceD0],
-                &att[b * config->nHeads0 * config->seqLen],
-                (float *)context->buffers[config->keyCacheBufferIndex], (float *)context->buffers[config->valueCacheBufferIndex],
-                pos + 1u, b);
-        }
-        return;
+// Batched dense split-K attention for small batches (MTP verification): reads each KV vector ONCE
+// across all batchSize rows and all local Q heads sharing that KV head.
+static void multiHeadAttSplitBatchedDense_F32(NnUint nThreads, NnUint threadIndex, NnUint batchSize,
+    NnCpuOpContext *context, const NnMultiHeadAttOpConfig *config,
+    const float *positions, const float *query, float *att,
+    const float *keyCache, const float *valueCache) {
+    const NnUint hd = config->headDim;
+    const NnUint nH = config->nHeads0;
+    const NnSize stride = attPartialStride(hd);
+    uintptr_t rawAddr = (uintptr_t)gAttPartials.data();
+    float *alignedBase = (float *)((rawAddr + 63u) & ~(uintptr_t)63u);
+    const NnUint kvMul = config->nHeads / config->nKvHeads;
+    const float scale = 1.0f / sqrtf((float)hd);
+
+    NnUint rowLen[ATT_SPLIT_MAX_ROWS];
+    NnUint maxLen = 0u;
+    for (NnUint b = 0u; b < batchSize; b++) {
+        rowLen[b] = (NnUint)positions[b] + 1u;
+        if (rowLen[b] > maxLen) maxLen = rowLen[b];
     }
 
+    SPLIT_THREADS(tStart, tEnd, maxLen, nThreads, threadIndex);
+    const NnUint len = tEnd > tStart ? tEnd - tStart : 0u;
+
+    for (NnUint h0 = 0u; h0 < nH; ) {
+        const NnUint kvIndex = h0 / kvMul;
+        NnUint h1 = h0 + 1u;
+        while (h1 < nH && h1 / kvMul == kvIndex) h1++;
+
+        float mLocal[ATT_SPLIT_MAX_ROWS][32];
+        for (NnUint b = 0u; b < batchSize; b++) {
+            for (NnUint h = h0; h < h1; h++) {
+                float *p = &alignedBase[((NnSize)b * ATT_SPLIT_MAX_THREADS + threadIndex) * nH * stride + h * stride];
+                mLocal[b][h - h0] = -INFINITY;
+                p[0] = -INFINITY;
+                p[1] = 0.0f;
+                if (tStart < rowLen[b])
+                    std::memset(p + 2, 0, hd * sizeof(float));
+            }
+        }
+
+        if (len > 0u) {
+            float kvTmp[512];
+#if defined(__AVX2__) && defined(__F16C__)
+            const std::uint16_t *hK16 = config->kvF16 ? ((const std::uint16_t *)keyCache + (NnSize)kvIndex * config->seqLen * hd) : nullptr;
+            const std::uint16_t *hV16 = config->kvF16 ? ((const std::uint16_t *)valueCache + (NnSize)kvIndex * config->seqLen * hd) : nullptr;
+#endif
+            const float *hK32 = config->kvF16 ? nullptr : &keyCache[kvIndex * hd];
+            const float *hV32 = config->kvF16 ? nullptr : &valueCache[kvIndex * hd];
+
+            // Pass 1: load each K[t] once (F16->F32 once), dot against all active (b, h)
+            for (NnUint idx = 0u; idx < len; idx++) {
+                const NnUint t = tStart + idx;
+                const float *kVec = nullptr;
+#if defined(__AVX2__) && defined(__F16C__)
+                if (config->kvF16) {
+                    const std::uint16_t *k16 = &hK16[(NnSize)t * hd];
+                    for (NnUint i = 0u; i < hd; i += 8u)
+                        _mm256_storeu_ps(&kvTmp[i], _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&k16[i])));
+                    kVec = kvTmp;
+                } else
+#endif
+                {
+                    kVec = &hK32[(NnSize)t * config->kvDim0];
+                }
+                for (NnUint b = 0u; b < batchSize; b++) {
+                    if (t >= rowLen[b]) continue;
+                    const float *qRow = &query[(NnSize)b * config->qSliceD0];
+                    for (NnUint h = h0; h < h1; h++) {
+                        const float sc = dotProduct_F32(&qRow[h * hd], kVec, hd) * scale;
+                        att[((NnSize)b * nH + h) * config->seqLen + t] = sc;
+                        if (sc > mLocal[b][h - h0]) mLocal[b][h - h0] = sc;
+                    }
+                }
+            }
+
+            // Softmax weights per (b, h) over its valid slice
+            for (NnUint b = 0u; b < batchSize; b++) {
+                const NnUint bEnd = std::min(tEnd, rowLen[b]);
+                if (bEnd <= tStart) continue;
+                const NnUint bLen = bEnd - tStart;
+                for (NnUint h = h0; h < h1; h++) {
+                    float *p = &alignedBase[((NnSize)b * ATT_SPLIT_MAX_THREADS + threadIndex) * nH * stride + h * stride];
+                    float *scores = &att[((NnSize)b * nH + h) * config->seqLen + tStart];
+                    p[0] = mLocal[b][h - h0];
+                    p[1] = attWeightsLen(scores, bLen, p[0]);
+                }
+            }
+
+            // Pass 2: load each V[t] once (F16->F32 once), accumulate into all active (b, h)
+            for (NnUint idx = 0u; idx < len; idx++) {
+                const NnUint t = tStart + idx;
+                const float *vVec = nullptr;
+#if defined(__AVX2__) && defined(__F16C__)
+                if (config->kvF16) {
+                    const std::uint16_t *v16 = &hV16[(NnSize)t * hd];
+                    for (NnUint i = 0u; i < hd; i += 8u)
+                        _mm256_storeu_ps(&kvTmp[i], _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&v16[i])));
+                    vVec = kvTmp;
+                } else
+#endif
+                {
+                    vVec = &hV32[(NnSize)t * config->kvDim0];
+                }
+                for (NnUint b = 0u; b < batchSize; b++) {
+                    if (t >= rowLen[b]) continue;
+                    for (NnUint h = h0; h < h1; h++) {
+                        const float w = att[((NnSize)b * nH + h) * config->seqLen + t];
+                        if (w == 0.0f) continue;
+                        float *acc = &alignedBase[((NnSize)b * ATT_SPLIT_MAX_THREADS + threadIndex) * nH * stride + h * stride + 2];
+                        NnUint i = 0u;
+#if defined(__AVX2__)
+                        const __m256 wv = _mm256_set1_ps(w);
+                        for (; i + 32u <= hd; i += 32u) {
+                            _mm256_storeu_ps(&acc[i],       _mm256_fmadd_ps(wv, _mm256_loadu_ps(&vVec[i]),       _mm256_loadu_ps(&acc[i])));
+                            _mm256_storeu_ps(&acc[i + 8u],  _mm256_fmadd_ps(wv, _mm256_loadu_ps(&vVec[i + 8u]),  _mm256_loadu_ps(&acc[i + 8u])));
+                            _mm256_storeu_ps(&acc[i + 16u], _mm256_fmadd_ps(wv, _mm256_loadu_ps(&vVec[i + 16u]), _mm256_loadu_ps(&acc[i + 16u])));
+                            _mm256_storeu_ps(&acc[i + 24u], _mm256_fmadd_ps(wv, _mm256_loadu_ps(&vVec[i + 24u]), _mm256_loadu_ps(&acc[i + 24u])));
+                        }
+                        for (; i + 8u <= hd; i += 8u)
+                            _mm256_storeu_ps(&acc[i], _mm256_fmadd_ps(wv, _mm256_loadu_ps(&vVec[i]), _mm256_loadu_ps(&acc[i])));
+#endif
+                        for (; i < hd; i++)
+                            acc[i] += w * vVec[i];
+                    }
+                }
+            }
+        }
+        h0 = h1;
+    }
+
+    if (gAttArrived[0].fetch_add(1u, std::memory_order_acq_rel) != nThreads - 1u)
+        return;
+
+    for (NnUint b = 0u; b < batchSize; b++) {
+        float *rowPartials = &alignedBase[(NnSize)b * ATT_SPLIT_MAX_THREADS * nH * stride];
+        float *y = (float *)context->output[b];
+        for (NnUint h = 0u; h < nH; h++) {
+            float M = -INFINITY;
+            for (NnUint c = 0u; c < nThreads; c++)
+                M = std::max(M, rowPartials[((NnSize)c * nH + h) * stride]);
+            float S = 0.0f;
+            float *hY = &y[h * hd];
+            std::memset(hY, 0, hd * sizeof(float));
+            for (NnUint c = 0u; c < nThreads; c++) {
+                const float *p = &rowPartials[((NnSize)c * nH + h) * stride];
+                if (p[1] == 0.0f) continue;
+                const float f = expf(p[0] - M);
+                S += p[1] * f;
+                NnUint i = 0u;
+#if defined(__AVX2__)
+                const __m256 fv = _mm256_set1_ps(f);
+                for (; i + 8u <= hd; i += 8u)
+                    _mm256_storeu_ps(&hY[i], _mm256_fmadd_ps(fv, _mm256_loadu_ps(&p[2 + i]), _mm256_loadu_ps(&hY[i])));
+#endif
+                for (; i < hd; i++)
+                    hY[i] += f * p[2 + i];
+            }
+            const float inv = 1.0f / S;
+            NnUint i = 0u;
+#if defined(__AVX2__)
+            const __m256 invv = _mm256_set1_ps(inv);
+            for (; i + 8u <= hd; i += 8u)
+                _mm256_storeu_ps(&hY[i], _mm256_mul_ps(_mm256_loadu_ps(&hY[i]), invv));
+#endif
+            for (; i < hd; i++)
+                hY[i] *= inv;
+        }
+    }
+    gAttArrived[0].store(0u, std::memory_order_release);
+}
+
+// --- Qwen4 QSA Sparse Attention Indexer ---
+struct Qwen4IdxBarrier {
+    alignas(64) std::atomic<NnUint> arrived{0u};
+    alignas(64) std::atomic<NnUint> gen{0u};
+    void wait(NnUint nThreads) {
+        if (nThreads <= 1u) return;
+        const NnUint g = gen.load(std::memory_order_relaxed);
+        if (arrived.fetch_add(1u, std::memory_order_acq_rel) == nThreads - 1u) {
+            arrived.store(0u, std::memory_order_relaxed);
+            gen.store(g + 1u, std::memory_order_release);
+        } else {
+            while (gen.load(std::memory_order_acquire) == g) {
+#if defined(__x86_64__) || defined(_M_X64)
+                _mm_pause();
+#endif
+            }
+        }
+    }
+};
+
+// Batched sparse split-K attention for small batches (MTP verification above 2051 tokens):
+// builds the sorted union of selected positions across the batch (adjacent tokens share ~90-95%
+// of top-512 pools), then reads each KV vector ONCE across all rows needing it.
+static Qwen4IdxBarrier gSparseAttBar;
+static std::vector<NnUint> gSparseUnionPos;
+static std::vector<std::uint16_t> gSparseUnionMask;
+static NnUint gSparseUnionLen = 0u;
+
+static void multiHeadAttSplitBatchedSparse_F32(NnUint nThreads, NnUint threadIndex, NnUint batchSize,
+    NnCpuOpContext *context, const NnMultiHeadAttOpConfig *config,
+    const float *positions, const float *query, float *att,
+    const float *keyCache, const float *valueCache, const std::int32_t *sparseSel) {
+    const NnUint hd = config->headDim;
+    const NnUint nH = config->nHeads0;
+    const NnSize stride = attPartialStride(hd);
+    uintptr_t rawAddr = (uintptr_t)gAttPartials.data();
+    float *alignedBase = (float *)((rawAddr + 63u) & ~(uintptr_t)63u);
+    const NnUint kvMul = config->nHeads / config->nKvHeads;
+    const float scale = 1.0f / sqrtf((float)hd);
+
+    // Thread 0 builds sorted union (pos, rowMask) via k-way merge of the batch rows sorted lists.
+    if (threadIndex == 0u) {
+        NnUint curs[ATT_SPLIT_MAX_ROWS];
+        NnUint lens[ATT_SPLIT_MAX_ROWS];
+        const std::int32_t *lists[ATT_SPLIT_MAX_ROWS];
+        NnUint totalCap = 0u;
+        for (NnUint b = 0u; b < batchSize; b++) {
+            curs[b] = 0u;
+            const std::int32_t nSel = sparseSel[(NnSize)b * config->sparseStride];
+            if (nSel > 0) {
+                lens[b] = (NnUint)nSel;
+                lists[b] = &sparseSel[(NnSize)b * config->sparseStride + 1u];
+            } else {
+                lens[b] = (NnUint)positions[b] + 1u;
+                lists[b] = nullptr;
+            }
+            totalCap += lens[b];
+        }
+        if (gSparseUnionPos.size() < totalCap) {
+            gSparseUnionPos.resize(totalCap);
+            gSparseUnionMask.resize(totalCap);
+        }
+        NnUint uLen = 0u;
+        while (true) {
+            NnUint minPos = UINT32_MAX;
+            for (NnUint b = 0u; b < batchSize; b++) {
+                if (curs[b] < lens[b]) {
+                    const NnUint p = lists[b] != nullptr ? (NnUint)lists[b][curs[b]] : curs[b];
+                    if (p < minPos) minPos = p;
+                }
+            }
+            if (minPos == UINT32_MAX) break;
+            std::uint16_t mask = 0u;
+            for (NnUint b = 0u; b < batchSize; b++) {
+                if (curs[b] < lens[b]) {
+                    const NnUint p = lists[b] != nullptr ? (NnUint)lists[b][curs[b]] : curs[b];
+                    if (p == minPos) {
+                        mask |= (std::uint16_t)(1u << b);
+                        curs[b]++;
+                    }
+                }
+            }
+            gSparseUnionPos[uLen] = minPos;
+            gSparseUnionMask[uLen] = mask;
+            uLen++;
+        }
+        gSparseUnionLen = uLen;
+    }
+
+    gSparseAttBar.wait(nThreads);
+
+    const NnUint uLen = gSparseUnionLen;
+    const NnUint *uPos = gSparseUnionPos.data();
+    const std::uint16_t *uMask = gSparseUnionMask.data();
+
+    SPLIT_THREADS(tStart, tEnd, uLen, nThreads, threadIndex);
+    const NnUint len = tEnd > tStart ? tEnd - tStart : 0u;
+
+    for (NnUint h0 = 0u; h0 < nH; ) {
+        const NnUint kvIndex = h0 / kvMul;
+        NnUint h1 = h0 + 1u;
+        while (h1 < nH && h1 / kvMul == kvIndex) h1++;
+
+        float mLocal[ATT_SPLIT_MAX_ROWS][32];
+        NnUint bCnt[ATT_SPLIT_MAX_ROWS];
+        for (NnUint b = 0u; b < batchSize; b++) {
+            bCnt[b] = 0u;
+            for (NnUint h = h0; h < h1; h++) {
+                float *p = &alignedBase[((NnSize)b * ATT_SPLIT_MAX_THREADS + threadIndex) * nH * stride + h * stride];
+                mLocal[b][h - h0] = -INFINITY;
+                p[0] = -INFINITY;
+                p[1] = 0.0f;
+                std::memset(p + 2, 0, hd * sizeof(float));
+            }
+        }
+
+        if (len > 0u) {
+            float kvTmp[512];
+#if defined(__AVX2__) && defined(__F16C__)
+            const std::uint16_t *hK16 = config->kvF16 ? ((const std::uint16_t *)keyCache + (NnSize)kvIndex * config->seqLen * hd) : nullptr;
+            const std::uint16_t *hV16 = config->kvF16 ? ((const std::uint16_t *)valueCache + (NnSize)kvIndex * config->seqLen * hd) : nullptr;
+#endif
+            const float *hK32 = config->kvF16 ? nullptr : &keyCache[kvIndex * hd];
+            const float *hV32 = config->kvF16 ? nullptr : &valueCache[kvIndex * hd];
+
+            // Pass 1: load each unique K[t] ONCE, dot against all (b, h) selecting it
+            for (NnUint idx = 0u; idx < len; idx++) {
+                const NnUint t = uPos[tStart + idx];
+                const std::uint16_t mask = uMask[tStart + idx];
+                const float *kVec = nullptr;
+#if defined(__AVX2__) && defined(__F16C__)
+                if (config->kvF16) {
+                    const std::uint16_t *k16 = &hK16[(NnSize)t * hd];
+                    for (NnUint i = 0u; i < hd; i += 8u)
+                        _mm256_storeu_ps(&kvTmp[i], _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&k16[i])));
+                    kVec = kvTmp;
+                } else
+#endif
+                {
+                    kVec = &hK32[(NnSize)t * config->kvDim0];
+                }
+                for (NnUint b = 0u; b < batchSize; b++) {
+                    if (!(mask & (1u << b))) continue;
+                    const NnUint slot = bCnt[b]++;
+                    const float *qRow = &query[(NnSize)b * config->qSliceD0];
+                    for (NnUint h = h0; h < h1; h++) {
+                        const float sc = dotProduct_F32(&qRow[h * hd], kVec, hd) * scale;
+                        att[((NnSize)b * nH + h) * config->seqLen + tStart + slot] = sc;
+                        if (sc > mLocal[b][h - h0]) mLocal[b][h - h0] = sc;
+                    }
+                }
+            }
+
+            // Softmax weights per (b, h)
+            for (NnUint b = 0u; b < batchSize; b++) {
+                if (bCnt[b] == 0u) continue;
+                for (NnUint h = h0; h < h1; h++) {
+                    float *p = &alignedBase[((NnSize)b * ATT_SPLIT_MAX_THREADS + threadIndex) * nH * stride + h * stride];
+                    float *scores = &att[((NnSize)b * nH + h) * config->seqLen + tStart];
+                    p[0] = mLocal[b][h - h0];
+                    p[1] = attWeightsLen(scores, bCnt[b], p[0]);
+                }
+            }
+
+            // Pass 2: load each unique V[t] ONCE, accumulate into all (b, h) selecting it
+            NnUint bCur[ATT_SPLIT_MAX_ROWS];
+            for (NnUint b = 0u; b < batchSize; b++) bCur[b] = 0u;
+            for (NnUint idx = 0u; idx < len; idx++) {
+                const NnUint t = uPos[tStart + idx];
+                const std::uint16_t mask = uMask[tStart + idx];
+                const float *vVec = nullptr;
+                bool vLoaded = false;
+                for (NnUint b = 0u; b < batchSize; b++) {
+                    if (!(mask & (1u << b))) continue;
+                    const NnUint slot = bCur[b]++;
+                    for (NnUint h = h0; h < h1; h++) {
+                        const float w = att[((NnSize)b * nH + h) * config->seqLen + tStart + slot];
+                        if (w == 0.0f) continue;
+                        if (!vLoaded) {
+#if defined(__AVX2__) && defined(__F16C__)
+                            if (config->kvF16) {
+                                const std::uint16_t *v16 = &hV16[(NnSize)t * hd];
+                                for (NnUint i = 0u; i < hd; i += 8u)
+                                    _mm256_storeu_ps(&kvTmp[i], _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&v16[i])));
+                                vVec = kvTmp;
+                            } else
+#endif
+                            {
+                                vVec = &hV32[(NnSize)t * config->kvDim0];
+                            }
+                            vLoaded = true;
+                        }
+                        float *acc = &alignedBase[((NnSize)b * ATT_SPLIT_MAX_THREADS + threadIndex) * nH * stride + h * stride + 2];
+                        NnUint i = 0u;
+#if defined(__AVX2__)
+                        const __m256 wv = _mm256_set1_ps(w);
+                        for (; i + 32u <= hd; i += 32u) {
+                            _mm256_storeu_ps(&acc[i],       _mm256_fmadd_ps(wv, _mm256_loadu_ps(&vVec[i]),       _mm256_loadu_ps(&acc[i])));
+                            _mm256_storeu_ps(&acc[i + 8u],  _mm256_fmadd_ps(wv, _mm256_loadu_ps(&vVec[i + 8u]),  _mm256_loadu_ps(&acc[i + 8u])));
+                            _mm256_storeu_ps(&acc[i + 16u], _mm256_fmadd_ps(wv, _mm256_loadu_ps(&vVec[i + 16u]), _mm256_loadu_ps(&acc[i + 16u])));
+                            _mm256_storeu_ps(&acc[i + 24u], _mm256_fmadd_ps(wv, _mm256_loadu_ps(&vVec[i + 24u]), _mm256_loadu_ps(&acc[i + 24u])));
+                        }
+                        for (; i + 8u <= hd; i += 8u)
+                            _mm256_storeu_ps(&acc[i], _mm256_fmadd_ps(wv, _mm256_loadu_ps(&vVec[i]), _mm256_loadu_ps(&acc[i])));
+#endif
+                        for (; i < hd; i++)
+                            acc[i] += w * vVec[i];
+                    }
+                }
+            }
+        }
+        h0 = h1;
+    }
+
+    if (gAttArrived[0].fetch_add(1u, std::memory_order_acq_rel) != nThreads - 1u)
+        return;
+
+    for (NnUint b = 0u; b < batchSize; b++) {
+        float *rowPartials = &alignedBase[(NnSize)b * ATT_SPLIT_MAX_THREADS * nH * stride];
+        float *y = (float *)context->output[b];
+        for (NnUint h = 0u; h < nH; h++) {
+            float M = -INFINITY;
+            for (NnUint c = 0u; c < nThreads; c++)
+                M = std::max(M, rowPartials[((NnSize)c * nH + h) * stride]);
+            float S = 0.0f;
+            float *hY = &y[h * hd];
+            std::memset(hY, 0, hd * sizeof(float));
+            for (NnUint c = 0u; c < nThreads; c++) {
+                const float *p = &rowPartials[((NnSize)c * nH + h) * stride];
+                if (p[1] == 0.0f) continue;
+                const float f = expf(p[0] - M);
+                S += p[1] * f;
+                NnUint i = 0u;
+#if defined(__AVX2__)
+                const __m256 fv = _mm256_set1_ps(f);
+                for (; i + 8u <= hd; i += 8u)
+                    _mm256_storeu_ps(&hY[i], _mm256_fmadd_ps(fv, _mm256_loadu_ps(&p[2 + i]), _mm256_loadu_ps(&hY[i])));
+#endif
+                for (; i < hd; i++)
+                    hY[i] += f * p[2 + i];
+            }
+            const float inv = 1.0f / S;
+            NnUint i = 0u;
+#if defined(__AVX2__)
+            const __m256 invv = _mm256_set1_ps(inv);
+            for (; i + 8u <= hd; i += 8u)
+                _mm256_storeu_ps(&hY[i], _mm256_mul_ps(_mm256_loadu_ps(&hY[i]), invv));
+#endif
+            for (; i < hd; i++)
+                hY[i] *= inv;
+        }
+    }
+    gAttArrived[0].store(0u, std::memory_order_release);
+}
+
+static void multiHeadAttForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
+    const NnMultiHeadAttOpConfig *config = (NnMultiHeadAttOpConfig *)context->opConfig;
+    const float *positions = (float *)context->pipes[config->positionPipeIndex];
     float *query = (float *)context->buffers[config->queryBufferIndex];
     float *keyCache = (float *)context->buffers[config->keyCacheBufferIndex];
     float *valueCache = (float *)context->buffers[config->valueCacheBufferIndex];
     float *att = (float *)context->buffers[config->attBufferIndex];
-    const float *positions = (float *)context->pipes[config->positionPipeIndex];
+    const std::int32_t *sparseSel = config->sparseSelBufferIndexPlus1 > 0u
+        ? (const std::int32_t *)context->buffers[config->sparseSelBufferIndexPlus1 - 1u]
+        : nullptr;
+
+    static const bool splitDisabled = envSet("DLLAMA_NO_ATT_SPLIT");
+    if (batchSize <= ATT_SPLIT_MAX_ROWS && config->attentionMask != ATTENTION_MASK_BIDIRECTIONAL && !splitDisabled &&
+        nThreads <= ATT_SPLIT_MAX_THREADS) {
+        bool anySparse = false;
+        if (sparseSel != nullptr) {
+            for (NnUint b = 0u; b < batchSize; b++) {
+                if (sparseSel[(NnSize)b * config->sparseStride] > 0) {
+                    anySparse = true;
+                    break;
+                }
+            }
+        }
+        if (batchSize >= 2u && !anySparse && config->headDim <= 512u && config->nHeads0 <= 32u) {
+            multiHeadAttSplitBatchedDense_F32(nThreads, threadIndex, batchSize, context, config,
+                positions, query, att, keyCache, valueCache);
+            return;
+        }
+        if (batchSize >= 2u && anySparse && sparseSel != nullptr && config->headDim <= 512u && config->nHeads0 <= 32u) {
+            multiHeadAttSplitBatchedSparse_F32(nThreads, threadIndex, batchSize, context, config,
+                positions, query, att, keyCache, valueCache, sparseSel);
+            return;
+        }
+        for (NnUint b = 0u; b < batchSize; b++) {
+            const NnUint pos = (NnUint)positions[b];
+            assert(pos < config->seqLen);
+            const std::int32_t *posList = nullptr;
+            NnUint attLen = pos + 1u;
+            if (sparseSel != nullptr) {
+                const std::int32_t nSel = sparseSel[(NnSize)b * config->sparseStride];
+                if (nSel > 0) {
+                    attLen = (NnUint)nSel;
+                    posList = &sparseSel[(NnSize)b * config->sparseStride + 1u];
+                }
+            }
+            multiHeadAttSplit_F32(nThreads, threadIndex, context, config,
+                (float *)context->output[b], &query[(NnSize)b * config->qSliceD0],
+                &att[(NnSize)b * config->nHeads0 * config->seqLen],
+                keyCache, valueCache, attLen, b, posList);
+        }
+        return;
+    }
 
     if (config->attentionMask == ATTENTION_MASK_BIDIRECTIONAL) {
-        for (NnUint batchIndex = 0; batchIndex < batchSize; batchIndex++)
+        for (NnUint batchIndex = 0u; batchIndex < batchSize; batchIndex++)
             assert((NnUint)positions[batchIndex] == batchIndex);
     }
 
-    for (NnUint batchIndex = 0; batchIndex < batchSize; batchIndex++) {
+    // Large batch (prefill): parallelize across (batchIndex, h0) so all threads stay busy even when nHeads0 is small (e.g. 2 on 8 nodes).
+    const NnUint nH = config->nHeads0;
+    const NnUint hd = config->headDim;
+    const NnUint kvMul = config->nHeads / config->nKvHeads;
+    const float scale = 1.0f / sqrtf((float)hd);
+    const NnUint totalWork = batchSize * nH;
+    SPLIT_THREADS(wStart, wEnd, totalWork, nThreads, threadIndex);
+    for (NnUint w = wStart; w < wEnd; w++) {
+        const NnUint batchIndex = w / nH;
+        const NnUint h0 = w % nH;
         float *y = (float *)context->output[batchIndex];
-        float *q = &query[batchIndex * config->qSliceD0];
-        NnUint pos = (NnUint)positions[batchIndex];
+        const float *q = &query[(NnSize)batchIndex * config->qSliceD0];
+        const NnUint pos = (NnUint)positions[batchIndex];
         assert(pos < config->seqLen);
-        const NnUint attentionLength = config->attentionMask == ATTENTION_MASK_BIDIRECTIONAL
-            ? batchSize
-            : pos + 1u;
 
-        DEBUG_VECTOR(context, "input", y);
-        DEBUG_VECTOR(context, "q", q);
+        const std::int32_t *posList = nullptr;
+        NnUint attLen = config->attentionMask == ATTENTION_MASK_BIDIRECTIONAL ? batchSize : (pos + 1u);
+        if (sparseSel != nullptr && config->attentionMask != ATTENTION_MASK_BIDIRECTIONAL) {
+            const std::int32_t nSel = sparseSel[(NnSize)batchIndex * config->sparseStride];
+            if (nSel > 0) {
+                attLen = (NnUint)nSel;
+                posList = &sparseSel[(NnSize)batchIndex * config->sparseStride + 1u];
+            }
+        }
+
+        const float *hQ = &q[h0 * hd];
+        const NnUint kvIndex = h0 / kvMul;
+        float *hAtt = &att[((NnSize)batchIndex * nH + h0) * config->seqLen];
+        float *hY = &y[h0 * hd];
+        std::memset(hY, 0, hd * sizeof(float));
 
 #if defined(__AVX2__) && defined(__F16C__)
         if (config->kvF16) {
-            multiheadAtt_F16(y, q, &att[batchIndex * config->nHeads0 * config->seqLen],
-                (const std::uint16_t *)keyCache, (const std::uint16_t *)valueCache, attentionLength,
-                config->nHeads, config->nHeads0, config->nKvHeads, config->kvDim0, config->headDim, config->seqLen, nThreads, threadIndex);
+            const std::uint16_t *hKc = (const std::uint16_t *)keyCache + (NnSize)kvIndex * config->seqLen * hd;
+            const std::uint16_t *hVc = (const std::uint16_t *)valueCache + (NnSize)kvIndex * config->seqLen * hd;
+            float m = -INFINITY;
+            for (NnUint idx = 0u; idx < attLen; idx++) {
+                const NnUint t = posList != nullptr ? (NnUint)posList[idx] : idx;
+                const std::uint16_t *k = &hKc[(NnSize)t * hd];
+                __m256 u0 = _mm256_setzero_ps(), u1 = _mm256_setzero_ps();
+                __m256 u2 = _mm256_setzero_ps(), u3 = _mm256_setzero_ps();
+                NnUint i = 0u;
+                for (; i + 32u <= hd; i += 32u) {
+                    u0 = _mm256_fmadd_ps(_mm256_loadu_ps(&hQ[i]),       _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&k[i])),       u0);
+                    u1 = _mm256_fmadd_ps(_mm256_loadu_ps(&hQ[i + 8u]),  _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&k[i + 8u])),  u1);
+                    u2 = _mm256_fmadd_ps(_mm256_loadu_ps(&hQ[i + 16u]), _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&k[i + 16u])), u2);
+                    u3 = _mm256_fmadd_ps(_mm256_loadu_ps(&hQ[i + 24u]), _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&k[i + 24u])), u3);
+                }
+                for (; i < hd; i += 8u)
+                    u0 = _mm256_fmadd_ps(_mm256_loadu_ps(&hQ[i]), _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&k[i])), u0);
+                const float sc = horizontalSum_avx2(_mm256_add_ps(_mm256_add_ps(u0, u1), _mm256_add_ps(u2, u3))) * scale;
+                hAtt[idx] = sc;
+                if (sc > m) m = sc;
+            }
+            const float invSum = 1.0f / attWeightsLen(hAtt, attLen, m);
+            for (NnUint idx = 0u; idx < attLen; idx++) {
+                const float w = hAtt[idx] * invSum;
+                if (w == 0.0f) continue;
+                const __m256 wv = _mm256_set1_ps(w);
+                const NnUint t = posList != nullptr ? (NnUint)posList[idx] : idx;
+                const std::uint16_t *v = &hVc[(NnSize)t * hd];
+                NnUint i = 0u;
+                for (; i + 32u <= hd; i += 32u) {
+                    _mm256_storeu_ps(&hY[i],       _mm256_fmadd_ps(wv, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&v[i])),       _mm256_loadu_ps(&hY[i])));
+                    _mm256_storeu_ps(&hY[i + 8u],  _mm256_fmadd_ps(wv, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&v[i + 8u])),  _mm256_loadu_ps(&hY[i + 8u])));
+                    _mm256_storeu_ps(&hY[i + 16u], _mm256_fmadd_ps(wv, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&v[i + 16u])), _mm256_loadu_ps(&hY[i + 16u])));
+                    _mm256_storeu_ps(&hY[i + 24u], _mm256_fmadd_ps(wv, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&v[i + 24u])), _mm256_loadu_ps(&hY[i + 24u])));
+                }
+                for (; i < hd; i += 8u)
+                    _mm256_storeu_ps(&hY[i], _mm256_fmadd_ps(wv, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&v[i])), _mm256_loadu_ps(&hY[i])));
+            }
             continue;
         }
 #endif
-        multiheadAtt_F32(y, q, 
-            &att[batchIndex * config->nHeads0 * config->seqLen],
-            keyCache, valueCache, attentionLength,
-            config->nHeads, config->nHeads0,
-            config->nKvHeads, config->kvDim0, config->headDim, config->seqLen, nThreads, threadIndex);
+        const float *hKc = &keyCache[kvIndex * hd];
+        const float *hVc = &valueCache[kvIndex * hd];
+        float m = -INFINITY;
+        for (NnUint idx = 0u; idx < attLen; idx++) {
+            const NnUint t = posList != nullptr ? (NnUint)posList[idx] : idx;
+            const float sc = dotProduct_F32(hQ, &hKc[(NnSize)t * config->kvDim0], hd) * scale;
+            hAtt[idx] = sc;
+            if (sc > m) m = sc;
+        }
+        const float invSum = 1.0f / attWeightsLen(hAtt, attLen, m);
+        for (NnUint idx = 0u; idx < attLen; idx++) {
+            const float w = hAtt[idx] * invSum;
+            if (w == 0.0f) continue;
+            const NnUint t = posList != nullptr ? (NnUint)posList[idx] : idx;
+            const float *v = &hVc[(NnSize)t * config->kvDim0];
+            NnUint i = 0u;
+#if defined(__AVX2__)
+            const __m256 wv = _mm256_set1_ps(w);
+            for (; i + 8u <= hd; i += 8u)
+                _mm256_storeu_ps(&hY[i], _mm256_fmadd_ps(wv, _mm256_loadu_ps(&v[i]), _mm256_loadu_ps(&hY[i])));
+#endif
+            for (; i < hd; i++)
+                hY[i] += w * v[i];
+        }
+    }
+}
 
-        DEBUG_VECTOR(context, "output", y);
+// --- Qwen4 QSA Sparse Attention Indexer ---
+
+static Qwen4IdxBarrier gIdxBar;
+static std::vector<float> gIdxKRaw;
+static std::vector<float> gIdxQ;
+static std::vector<float> gIdxScores;
+static std::vector<NnUint> gIdxOrder;
+static NnUint gIdxMaxPoolsCap = 0u;
+
+static void initQwen4IndexerForward(NnCpuOpContext *context) {
+    const NnQwen4IndexerOpConfig *config = (NnQwen4IndexerOpConfig *)context->opConfig;
+    ASSERT_EQ(context->inputSize.floatType, F_32);
+    ASSERT_EQ(context->outputSize.floatType, F_32);
+    ASSERT_EQ(context->weightSize.floatType, F_32);
+    assert(config->compressRatio > 1u && (config->topK % config->compressRatio == 0u));
+    assert(config->headDim > 0u && config->headDim <= 512u && config->rotaryDim <= config->headDim);
+    const NnUint maxPools = std::max(1u, config->seqLen / config->compressRatio);
+    const NnSize kNeed = (NnSize)context->nBatches * config->headDim;
+    const NnSize qNeed = (NnSize)context->nBatches * config->nHeads * config->headDim;
+    if (gIdxKRaw.size() < kNeed) gIdxKRaw.resize(kNeed);
+    if (gIdxQ.size() < qNeed) gIdxQ.resize(qNeed);
+    if (maxPools > gIdxMaxPoolsCap) gIdxMaxPoolsCap = maxPools;
+    const NnSize sNeed = (NnSize)context->nBatches * gIdxMaxPoolsCap;
+    if (gIdxScores.size() < sNeed) gIdxScores.resize(sNeed);
+    if (gIdxOrder.size() < sNeed) gIdxOrder.resize(sNeed);
+}
+
+static void idxMatmulRows(float *dst, const float *const *inputs, NnUint nRows,
+    const void *weight, bool weightF16, NnUint outStart, NnUint outEnd, NnUint outStride, NnUint dim) {
+#if defined(__AVX2__) && defined(__F16C__)
+    if (weightF16) {
+        const std::uint16_t *w16 = (const std::uint16_t *)weight;
+        NnUint r = outStart;
+        for (; r + 4u <= outEnd; r += 4u) {
+            const std::uint16_t *w0 = &w16[(NnSize)(r + 0u) * dim];
+            const std::uint16_t *w1 = &w16[(NnSize)(r + 1u) * dim];
+            const std::uint16_t *w2 = &w16[(NnSize)(r + 2u) * dim];
+            const std::uint16_t *w3 = &w16[(NnSize)(r + 3u) * dim];
+            for (NnUint s = 0u; s < nRows; s++) {
+                const float *x = inputs[s];
+                __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+                __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+                NnUint i = 0u;
+                for (; i + 8u <= dim; i += 8u) {
+                    const __m256 xv = _mm256_loadu_ps(&x[i]);
+                    a0 = _mm256_fmadd_ps(xv, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&w0[i])), a0);
+                    a1 = _mm256_fmadd_ps(xv, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&w1[i])), a1);
+                    a2 = _mm256_fmadd_ps(xv, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&w2[i])), a2);
+                    a3 = _mm256_fmadd_ps(xv, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&w3[i])), a3);
+                }
+                float *o = &dst[(NnSize)s * outStride + r];
+                o[0] = horizontalSum_avx2(a0);
+                o[1] = horizontalSum_avx2(a1);
+                o[2] = horizontalSum_avx2(a2);
+                o[3] = horizontalSum_avx2(a3);
+            }
+        }
+        for (; r < outEnd; r++) {
+            const std::uint16_t *w0 = &w16[(NnSize)r * dim];
+            for (NnUint s = 0u; s < nRows; s++) {
+                const float *x = inputs[s];
+                __m256 a0 = _mm256_setzero_ps();
+                for (NnUint i = 0u; i + 8u <= dim; i += 8u)
+                    a0 = _mm256_fmadd_ps(_mm256_loadu_ps(&x[i]), _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&w0[i])), a0);
+                dst[(NnSize)s * outStride + r] = horizontalSum_avx2(a0);
+            }
+        }
+        return;
+    }
+#endif
+    (void)weightF16;
+    const float *wf = (const float *)weight;
+    for (NnUint r = outStart; r < outEnd; r++) {
+        const float *w0 = &wf[(NnSize)r * dim];
+        for (NnUint s = 0u; s < nRows; s++)
+            dst[(NnSize)s * outStride + r] = dotProduct_F32(inputs[s], w0, dim);
+    }
+}
+
+static inline void idxRmsNormRope(float *v, const float *normW, const float *ropePosCache,
+    NnUint headDim, NnUint rotaryDim, float epsilon, float postScale) {
+    float ss = 0.0f;
+    for (NnUint i = 0u; i < headDim; i++) ss += v[i] * v[i];
+    const float inv = 1.0f / sqrtf(ss / (float)headDim + epsilon);
+    for (NnUint i = 0u; i < headDim; i++) v[i] = v[i] * inv * normW[i];
+    const NnUint rotaryHalf = rotaryDim / 2u;
+    for (NnUint i = 0u; i < rotaryHalf; i++) {
+        const float x0 = v[i];
+        const float x1 = v[rotaryHalf + i];
+        const float c = ropePosCache[i];
+        const float s = ropePosCache[rotaryHalf + i];
+        v[i] = x0 * c - x1 * s;
+        v[rotaryHalf + i] = x1 * c + x0 * s;
+    }
+    if (postScale != 1.0f) {
+        for (NnUint i = 0u; i < headDim; i++) v[i] *= postScale;
+    }
+}
+
+static void qwen4IndexerForward_F32_F32_F32(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
+    const NnQwen4IndexerOpConfig *config = (NnQwen4IndexerOpConfig *)context->opConfig;
+    const NnUint dim = context->inputSize.x;
+    const NnUint nHeads = config->nHeads;
+    const NnUint headDim = config->headDim;
+    const NnUint qDim = nHeads * headDim;
+    const NnUint kpool = config->compressRatio;
+    const NnUint nTopPools = config->topK / kpool;
+    const NnUint ringSize = config->ringSize;
+    const float *positions = (const float *)context->pipes[config->positionPipeIndex];
+    const NnBufferConfig *ropeCfg = &context->bufferConfigs[config->ropeCacheBufferIndex];
+    const float *ropeCache = (const float *)context->buffers[config->ropeCacheBufferIndex];
+    float *kRawRing = (float *)context->buffers[config->kRawRingBufferIndex];
+    NnByte *pooledKCache = context->buffers[config->pooledKCacheBufferIndex];
+
+    const NnSize qElems = (NnSize)qDim * dim;
+    const NnSize projElems = qElems + (NnSize)headDim * dim;
+    const void *qProjW = context->weight;
+    const void *kProjW = context->weightF16
+        ? (const void *)((const std::uint16_t *)context->weight + qElems)
+        : (const void *)((const float *)context->weight + qElems);
+    const float *qNormW = (const float *)context->weight + projElems;
+    const float *kNormW = qNormW + headDim;
+
+    NnUint posArr[256];
+    const float *allInputs[256];
+    const float *sparseInputs[256];
+    NnUint sparseRow[256];
+    NnUint sparseNPool[256];
+    assert(batchSize <= 256u);
+    NnUint nSparse = 0u;
+    NnUint maxNPool = 0u;
+    for (NnUint b = 0u; b < batchSize; b++) {
+        const NnUint pos = (NnUint)positions[b];
+        assert(pos < config->seqLen);
+        posArr[b] = pos;
+        allInputs[b] = (const float *)context->input[b];
+        if (!config->kvOnly) {
+            const NnUint np = (pos + 1u) / kpool;
+            if (np > nTopPools) {
+                sparseInputs[nSparse] = allInputs[b];
+                sparseRow[nSparse] = b;
+                sparseNPool[nSparse] = np;
+                if (np > maxNPool) maxNPool = np;
+                nSparse++;
+            }
+        }
+    }
+
+    // Fast path when no row needs sparse selection and no pool completes: write k_raw directly into ring, zero spin-barrier!
+    if (nSparse == 0u) {
+        bool anyPoolComplete = false;
+        for (NnUint b = 0u; b < batchSize; b++) {
+            if ((posArr[b] % kpool) == (kpool - 1u)) {
+                anyPoolComplete = true;
+                break;
+            }
+        }
+        if (!anyPoolComplete) {
+            SPLIT_THREADS(kStart, kEnd, headDim, nThreads, threadIndex);
+            if (kEnd > kStart) {
+                for (NnUint b = 0u; b < batchSize; b++) {
+                    const float *inp1[1] = { allInputs[b] };
+                    idxMatmulRows(&kRawRing[(NnSize)(posArr[b] % ringSize) * headDim], inp1, 1u, kProjW, context->weightF16, kStart, kEnd, headDim, dim);
+                }
+            }
+            if (threadIndex == 0u && !config->kvOnly) {
+                for (NnUint b = 0u; b < batchSize; b++)
+                    ((std::int32_t *)context->output[b])[0] = 0;
+            }
+            return;
+        }
+    }
+
+    {
+        SPLIT_THREADS(kStart, kEnd, headDim, nThreads, threadIndex);
+        if (kEnd > kStart)
+            idxMatmulRows(gIdxKRaw.data(), allInputs, batchSize, kProjW, context->weightF16, kStart, kEnd, headDim, dim);
+    }
+    if (nSparse > 0u) {
+        SPLIT_THREADS(qStart, qEnd, qDim, nThreads, threadIndex);
+        if (qEnd > qStart)
+            idxMatmulRows(gIdxQ.data(), sparseInputs, nSparse, qProjW, context->weightF16, qStart, qEnd, qDim, dim);
+    }
+
+    gIdxBar.wait(nThreads);
+
+    if (threadIndex == 0u) {
+        const float invKpool = 1.0f / (float)kpool;
+        float pooledTmp[512];
+        for (NnUint b = 0u; b < batchSize; b++) {
+            const NnUint pos = posArr[b];
+            std::memcpy(&kRawRing[(NnSize)(pos % ringSize) * headDim], &gIdxKRaw[(NnSize)b * headDim], headDim * sizeof(float));
+            if ((pos % kpool) == (kpool - 1u)) {
+                const NnUint poolIdx = pos / kpool;
+                const NnUint firstPos = poolIdx * kpool;
+                std::memset(pooledTmp, 0, headDim * sizeof(float));
+                for (NnUint m = 0u; m < kpool; m++) {
+                    const float *src = &kRawRing[(NnSize)((firstPos + m) % ringSize) * headDim];
+                    for (NnUint i = 0u; i < headDim; i++) pooledTmp[i] += src[i];
+                }
+                for (NnUint i = 0u; i < headDim; i++) pooledTmp[i] *= invKpool;
+                idxRmsNormRope(pooledTmp, kNormW, &ropeCache[(NnSize)firstPos * ropeCfg->size.x],
+                    headDim, config->rotaryDim, config->epsilon, 1.0f);
+#if defined(__AVX2__) && defined(__F16C__)
+                if (config->pooledF16) {
+                    std::uint16_t *dst16 = (std::uint16_t *)pooledKCache + (NnSize)poolIdx * headDim;
+                    for (NnUint i = 0u; i < headDim; i += 8u)
+                        _mm_storeu_si128((__m128i *)&dst16[i], _mm256_cvtps_ph(_mm256_loadu_ps(&pooledTmp[i]), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+                } else
+#endif
+                {
+                    float *dst32 = (float *)pooledKCache + (NnSize)poolIdx * headDim;
+                    std::memcpy(dst32, pooledTmp, headDim * sizeof(float));
+                }
+            }
+            if (!config->kvOnly && ((pos + 1u) / kpool) <= nTopPools) {
+                std::int32_t *outSel = (std::int32_t *)context->output[b];
+                outSel[0] = 0;
+            }
+        }
+    }
+
+    if (nSparse == 0u)
+        return;
+
+    const float invSqrtDim = 1.0f / sqrtf((float)headDim);
+    const NnUint totalQHeads = nSparse * nHeads;
+    for (NnUint idx = threadIndex; idx < totalQHeads; idx += nThreads) {
+        const NnUint s = idx / nHeads;
+        const NnUint h = idx % nHeads;
+        const NnUint pos = posArr[sparseRow[s]];
+        float *qh = &gIdxQ[((NnSize)s * nHeads + h) * headDim];
+        idxRmsNormRope(qh, qNormW, &ropeCache[(NnSize)pos * ropeCfg->size.x],
+            headDim, config->rotaryDim, config->epsilon, invSqrtDim);
+    }
+
+    gIdxBar.wait(nThreads);
+
+    {
+        SPLIT_THREADS(pStart, pEnd, maxNPool, nThreads, threadIndex);
+        float kTmp[512];
+        for (NnUint p = pStart; p < pEnd; p++) {
+            const float *kp = nullptr;
+#if defined(__AVX2__) && defined(__F16C__)
+            if (config->pooledF16) {
+                const std::uint16_t *src16 = (const std::uint16_t *)pooledKCache + (NnSize)p * headDim;
+                for (NnUint i = 0u; i < headDim; i += 8u)
+                    _mm256_storeu_ps(&kTmp[i], _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&src16[i])));
+                kp = kTmp;
+            } else
+#endif
+            {
+                kp = (const float *)pooledKCache + (NnSize)p * headDim;
+            }
+            for (NnUint s = 0u; s < nSparse; s++) {
+                if (p >= sparseNPool[s]) continue;
+                const float *qs = &gIdxQ[(NnSize)s * qDim];
+                float score = 0.0f;
+#if defined(__AVX2__)
+                if (nHeads == 4u && headDim % 16u == 0u) {
+                    const float *q0 = qs;
+                    const float *q1 = qs + headDim;
+                    const float *q2 = qs + 2u * headDim;
+                    const float *q3 = qs + 3u * headDim;
+                    __m256 a0 = _mm256_setzero_ps(), b0 = _mm256_setzero_ps();
+                    __m256 a1 = _mm256_setzero_ps(), b1 = _mm256_setzero_ps();
+                    __m256 a2 = _mm256_setzero_ps(), b2 = _mm256_setzero_ps();
+                    __m256 a3 = _mm256_setzero_ps(), b3 = _mm256_setzero_ps();
+                    for (NnUint i = 0u; i < headDim; i += 16u) {
+                        const __m256 ka = _mm256_loadu_ps(&kp[i]);
+                        const __m256 kb = _mm256_loadu_ps(&kp[i + 8u]);
+                        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(&q0[i]), ka, a0);
+                        b0 = _mm256_fmadd_ps(_mm256_loadu_ps(&q0[i + 8u]), kb, b0);
+                        a1 = _mm256_fmadd_ps(_mm256_loadu_ps(&q1[i]), ka, a1);
+                        b1 = _mm256_fmadd_ps(_mm256_loadu_ps(&q1[i + 8u]), kb, b1);
+                        a2 = _mm256_fmadd_ps(_mm256_loadu_ps(&q2[i]), ka, a2);
+                        b2 = _mm256_fmadd_ps(_mm256_loadu_ps(&q2[i + 8u]), kb, b2);
+                        a3 = _mm256_fmadd_ps(_mm256_loadu_ps(&q3[i]), ka, a3);
+                        b3 = _mm256_fmadd_ps(_mm256_loadu_ps(&q3[i + 8u]), kb, b3);
+                    }
+                    const float d0 = horizontalSum_avx2(_mm256_add_ps(a0, b0));
+                    const float d1 = horizontalSum_avx2(_mm256_add_ps(a1, b1));
+                    const float d2 = horizontalSum_avx2(_mm256_add_ps(a2, b2));
+                    const float d3 = horizontalSum_avx2(_mm256_add_ps(a3, b3));
+                    score = (d0 > 0.0f ? d0 : 0.0f) + (d1 > 0.0f ? d1 : 0.0f)
+                          + (d2 > 0.0f ? d2 : 0.0f) + (d3 > 0.0f ? d3 : 0.0f);
+                } else
+#endif
+                {
+                    for (NnUint h = 0u; h < nHeads; h++) {
+                        const float d = dotProduct_F32(&qs[h * headDim], kp, headDim);
+                        if (d > 0.0f) score += d;
+                    }
+                }
+                gIdxScores[(NnSize)s * gIdxMaxPoolsCap + p] = score;
+            }
+        }
+    }
+
+    gIdxBar.wait(nThreads);
+
+    for (NnUint s = threadIndex; s < nSparse; s += nThreads) {
+        const NnUint b = sparseRow[s];
+        const NnUint pos = posArr[b];
+        const NnUint np = sparseNPool[s];
+        const float *sc = &gIdxScores[(NnSize)s * gIdxMaxPoolsCap];
+        NnUint *ord = &gIdxOrder[(NnSize)s * gIdxMaxPoolsCap];
+        for (NnUint p = 0u; p < np; p++) ord[p] = p;
+        std::nth_element(ord, ord + nTopPools, ord + np, [sc](NnUint a, NnUint bIdx) {
+            return sc[a] > sc[bIdx] || (sc[a] == sc[bIdx] && a < bIdx);
+        });
+        std::sort(ord, ord + nTopPools);
+
+        std::int32_t *outSel = (std::int32_t *)context->output[b];
+        const NnUint nTail = (pos + 1u) % kpool;
+        outSel[0] = (std::int32_t)(nTopPools * kpool + nTail);
+        NnUint k = 1u;
+        for (NnUint i = 0u; i < nTopPools; i++) {
+            const NnUint base = ord[i] * kpool;
+            for (NnUint m = 0u; m < kpool; m++)
+                outSel[k++] = (std::int32_t)(base + m);
+        }
+        const NnUint tailBase = np * kpool;
+        for (NnUint m = 0u; m < nTail; m++)
+            outSel[k++] = (std::int32_t)(tailBase + m);
     }
 }
 
@@ -3269,7 +4153,12 @@ static void initShiftForward(NnCpuOpContext *context) {
     ASSERT_EQ(context->inputSize.z, 1u);
     ASSERT_EQ(context->outputSize.y, 1u);
     assert(context->inputSize.x > 0u);
-    assert(context->outputSize.x % context->inputSize.x == 0u);
+    const NnShiftOpCodeConfig *config = (NnShiftOpCodeConfig *)context->opConfig;
+    if (config->f16 && config->seqLen > 0u) {
+        assert(context->outputSize.nBytes >= (NnSize)config->seqLen * context->inputSize.x * sizeof(std::uint16_t));
+    } else {
+        assert(context->outputSize.x % context->inputSize.x == 0u);
+    }
 }
 
 static void shiftForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
@@ -3282,7 +4171,7 @@ static void shiftForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnUint bat
     const NnShiftOpCodeConfig *config = (NnShiftOpCodeConfig *)context->opConfig;
     const float *indexes = (float *)context->pipes[config->indexPipeIndex];
     const NnSize dimBytes = getBytes(F_32, context->inputSize.x);
-    const NnUint nSlots = context->outputSize.x / context->inputSize.x;
+    const NnUint nSlots = (config->f16 && config->seqLen > 0u) ? config->seqLen : (context->outputSize.x / context->inputSize.x);
     NnByte *output = context->output[0];
 
 #if defined(__AVX2__) && defined(__F16C__)
@@ -4179,6 +5068,8 @@ NnCpuOpForwardInit getCpuOpForwardInit(NnOpCode code, NnOpQuantType quantType) {
         return initGatedDeltaNetForward;
     if (code == OP_MOE_GATE)
         return initMoeGateForward;
+    if (code == OP_QWEN4_INDEXER)
+        return initQwen4IndexerForward;
     return nullptr;
 }
 
@@ -4268,6 +5159,9 @@ NnCpuOpForward getCpuOpForward(NnOpCode code, NnOpQuantType quantType) {
     }
     if (code == OP_MOE_GATE) {
         if (quantType == F32_F32_F32) return moeGateForward_F32_F32;
+    }
+    if (code == OP_QWEN4_INDEXER) {
+        if (quantType == F32_F32_F32) return qwen4IndexerForward_F32_F32_F32;
     }
     return nullptr;
 }

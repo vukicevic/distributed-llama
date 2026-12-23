@@ -91,6 +91,17 @@ AppCliArgs AppCliArgs::parse(
             args.extraConfigPath = value;
         } else if (std::strcmp(name, "--prompt") == 0) {
             args.prompt = value;
+        } else if (std::strcmp(name, "--prompt-file") == 0) {
+            FILE *f = std::fopen(value, "rb");
+            if (!f) throw std::runtime_error(std::string("Cannot open prompt file: ") + value);
+            std::fseek(f, 0, SEEK_END);
+            long sz = std::ftell(f);
+            std::fseek(f, 0, SEEK_SET);
+            char *buf = new char[(size_t)sz + 1u];
+            size_t rd = std::fread(buf, 1, (size_t)sz, f);
+            buf[rd] = 0;
+            std::fclose(f);
+            args.prompt = buf;
         } else if (std::strcmp(name, "--buffer-float-type") == 0) {
             args.syncType = parseFloatType(value);
         } else if (std::strcmp(name, "--workers") == 0) {

@@ -104,6 +104,7 @@ enum NnOpCode {
     OP_HC_HISTORY,
     OP_HC_PAIR,
     OP_HC_STACK,
+    OP_QWEN4_INDEXER,
 };
 
 enum NnOpQuantType {
@@ -118,7 +119,7 @@ enum NnOpQuantType {
     Q80_F32_F32,
 };
 
-#define N_OP_CODES (OP_HC_STACK + 1)
+#define N_OP_CODES (OP_QWEN4_INDEXER + 1)
 #define N_OP_QUANTS (Q80_F32_F32 + 1)
 
 enum NnPointerSource {
@@ -290,6 +291,8 @@ typedef struct {
     NnUint attBufferIndex;
     NnAttentionMask attentionMask;
     NnUint kvF16; // 1: key/value caches hold 16-bit floats (written by SHIFT with f16 = 1)
+    NnUint sparseSelBufferIndexPlus1; // >0: [nBatches, sparseStride] int32 selected token positions ([0]=count, [1..count]=pos)
+    NnUint sparseStride;              // int32 elements per batch row in sparseSelBuffer
 } NnMultiHeadAttOpConfig;
 
 typedef struct {
@@ -324,6 +327,7 @@ typedef struct {
     NnUint indexPipeIndex;
     NnUint f16;     // 1: store the row as 16-bit floats (half the bytes of the slot)
     NnUint headDim; // >0 with f16: store head-major [nKvHeads0][seqLen][headDim] for contiguous per-head attention scans
+    NnUint seqLen;  // >0 with f16: explicit slot count (lets the KV buffer be allocated at half F32 size)
 } NnShiftOpCodeConfig;
 
 typedef struct {
@@ -445,6 +449,23 @@ typedef struct {
 typedef struct {
     NnUint nStreams;
 } NnHcStackOpConfig;
+
+typedef struct {
+    NnUint positionPipeIndex;
+    NnUint ropeCacheBufferIndex;
+    NnUint kRawRingBufferIndex;     // persistent [ringSize, headDim] F32 ring buffer
+    NnUint pooledKCacheBufferIndex; // persistent [seqLen/compressRatio, headDim/2 or headDim] F16/F32 pooled K cache
+    NnUint nHeads;
+    NnUint headDim;
+    NnUint rotaryDim;
+    NnUint topK;
+    NnUint compressRatio;
+    NnUint seqLen;
+    NnUint ringSize;
+    NnUint kvOnly;
+    NnUint pooledF16;
+    float epsilon;
+} NnQwen4IndexerOpConfig;
 
 // utility functions
 

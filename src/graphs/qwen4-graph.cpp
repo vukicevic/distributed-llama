@@ -259,6 +259,38 @@ std::unique_ptr<LlmGraph> Qwen4LlmModel::buildGraph(
 
     const NnKvCacheSlice kvCacheSlice = sliceKvCache(h->kvDim, h->seqLen, nKvNodes);
     const NnMultiHeadAttSlice multiHeadAttSlice = sliceMultiHeadAtt(h->nHeads, h->seqLen, nNodes, nBatches);
+#if defined(__AVX2__) && defined(__F16C__)
+    const char *kvF16Env = std::getenv("DLLAMA_KV_F16");
+    const NnUint kvF16 = (h->headDim % 8u == 0u && !(kvF16Env != nullptr && kvF16Env[0] == '0')) ? 1u : 0u;
+#else
+    const NnUint kvF16 = 0u;
+#endif
+    const NnUint indexerNHeads = (NnUint)h->values[QWEN4_INDEXER_N_HEADS];
+    const NnUint indexerHeadDim = (NnUint)h->values[QWEN4_INDEXER_HEAD_DIM];
+    const NnUint indexerTopK = (NnUint)h->values[QWEN4_INDEXER_TOP_K];
+    const NnUint indexerCompressRatio = (NnUint)h->values[QWEN4_INDEXER_COMPRESS_RATIO];
+    const char *idxEnv = std::getenv("DLLAMA_INDEXER");
+    const bool useIndexer = indexerNHeads > 0u && indexerHeadDim > 0u && indexerTopK > 0u &&
+        indexerCompressRatio > 1u && (indexerTopK % indexerCompressRatio == 0u) &&
+        !(idxEnv != nullptr && idxEnv[0] == '0');
+    n.useIndexer = useIndexer;
+    const NnUint sparseStride = useIndexer ? (1u + indexerTopK + indexerCompressRatio - 1u) : 0u;
+    const NnSize indexerWeightFloats = useIndexer
+        ? ((NnSize)indexerNHeads * indexerHeadDim * h->dim + (NnSize)indexerHeadDim * h->dim + 2u * indexerHeadDim)
+        : 0u;
+#if defined(__AVX2__) && defined(__F16C__)
+    const NnUint indexerPooledF16 = (indexerHeadDim % 8u == 0u) ? 1u : 0u;
+#else
+    const NnUint indexerPooledF16 = 0u;
+#endif
+    const NnUint indexerRingSize = 64u;
+    const NnUint indexerMaxPools = useIndexer ? std::max(1u, h->seqLen / indexerCompressRatio) : 0u;
+    const NnSize3D kvKeySize = kvF16
+        ? size1D(F_32, ((NnSize)h->seqLen * kvCacheSlice.kvDim0 + 1u) / 2u)
+        : kvCacheSlice.keySize;
+    const NnSize3D kvValueSize = kvF16
+        ? size1D(F_32, ((NnSize)h->seqLen * kvCacheSlice.kvDim0 + 1u) / 2u)
+        : kvCacheSlice.valueSize;
 
     NnNetConfigBuilder netBuilder(nNodes, nBatches);
     n.positionPipeIndex = netBuilder.addPipe("POS", size2D(F_32, nBatches, 1));
@@ -337,12 +369,20 @@ std::unique_ptr<LlmGraph> Qwen4LlmModel::buildGraph(
         start.addSync(n.plePipeIndex, SYNC_WITH_ROOT);
         nodeBuilder.addSegment(start.build());
 
-        // Full attention of one layer. With kvOnly only K and V of the batch rows are computed and cached.
+        // Shared full-attention RoPE table, attention scratch, and QSA sparse selection scratch across layers.
+        const NnRopeSlice fullRopeSlice = sliceRope(
+            ROPE_FALCON, h->qDim, h->kvDim, h->nKvHeads, nNodes,
+            h->seqLen, h->headDim, h->ropeTheta, nodeIndex, nKvNodes);
+        const NnUint fullRopeCacheBufferIndex = nodeBuilder.addBuffer("partial_rope_cache", fullRopeSlice.cacheSize);
+        const NnUint fullAttentionBufferIndex = nodeBuilder.addBuffer("full_att", multiHeadAttSlice.attSize);
+        const NnUint sparseSelBufferIndex = useIndexer
+            ? nodeBuilder.addBuffer("qsa_sel", size2D(F_32, nBatches, sparseStride))
+            : 0u;
+
+        // Full attention of one layer. With kvOnly only K, V and indexer K cache of the batch rows are updated.
         const auto addFullAtt = [&](NnSegmentConfigBuilder &mixer, NnUint layerIndex,
-                NnUint &keyCacheBufferIndex, NnUint &valueCacheBufferIndex, bool kvOnly) {
-                const NnRopeSlice ropeSlice = sliceRope(
-                    ROPE_FALCON, h->qDim, h->kvDim, h->nKvHeads, nNodes,
-                    h->seqLen, h->headDim, h->ropeTheta, nodeIndex, nKvNodes);
+                NnUint &keyCacheBufferIndex, NnUint &valueCacheBufferIndex,
+                NnUint &idxKRawBufferIndex, NnUint &idxPooledKBufferIndex, bool kvOnly) {
                 const NnUint qBufferIndex = nodeBuilder.addBuffer("full_q", size2D(F_32, nBatches, n.qSlice.d0));
                 const NnUint kTempBufferIndex = nodeBuilder.addBuffer("full_k_temp", size2D(F_32, nBatches, n.kSlice.d0));
                 const NnUint vTempBufferIndex = nodeBuilder.addBuffer("full_v_temp", size2D(F_32, nBatches, n.vSlice.d0));
@@ -350,16 +390,18 @@ std::unique_ptr<LlmGraph> Qwen4LlmModel::buildGraph(
                 const NnUint attentionOutputBufferIndex = nodeBuilder.addBuffer("full_output", size2D(F_32, nBatches, n.qSlice.d0));
                 const NnUint attentionOutputQBufferIndex = nodeBuilder.addBuffer("q_full_output", size2D(h->syncType, nBatches, n.qSlice.d0));
                 if (keyCacheBufferIndex == UINT_MAX) {
-                    keyCacheBufferIndex = nodeBuilder.addBuffer("full_k_cache", kvCacheSlice.keySize);
-                    valueCacheBufferIndex = nodeBuilder.addBuffer("full_v_cache", kvCacheSlice.valueSize);
+                    keyCacheBufferIndex = nodeBuilder.addBuffer("full_k_cache", kvKeySize);
+                    valueCacheBufferIndex = nodeBuilder.addBuffer("full_v_cache", kvValueSize);
                 }
-                const NnUint ropeCacheBufferIndex = nodeBuilder.addBuffer("partial_rope_cache", ropeSlice.cacheSize);
-                const NnUint attentionBufferIndex = nodeBuilder.addBuffer("full_att", multiHeadAttSlice.attSize);
+                if (useIndexer && idxKRawBufferIndex == UINT_MAX) {
+                    idxKRawBufferIndex = nodeBuilder.addBuffer("idx_k_raw_ring", size2D(F_32, indexerRingSize, indexerHeadDim), true);
+                    const NnUint poolRowFloats = indexerPooledF16 ? (indexerHeadDim / 2u) : indexerHeadDim;
+                    idxPooledKBufferIndex = nodeBuilder.addBuffer("idx_pooled_k", size2D(F_32, indexerMaxPools, poolRowFloats), true);
+                }
                 const NnUint localQHeads = h->nHeads / nNodes;
                 const NnUint localKvHeads = h->nKvHeads / nKvNodes;
 
                 if (!kvOnly) {
-
                 mixer.addOp(OP_MATMUL, "block_matmul_q", layerIndex, BUF(yqBufferIndex), BUF(qBufferIndex),
                     size2D(wt, n.qSlice.n, n.qSlice.d0), plain);
                 mixer.addOp(OP_MATMUL, "block_matmul_gate", layerIndex, BUF(yqBufferIndex), BUF(gateBufferIndex),
@@ -382,14 +424,27 @@ std::unique_ptr<LlmGraph> Qwen4LlmModel::buildGraph(
                     n.qkRmsNormSize, NnRmsNormOpConfig{invRmsBufferIndex, localKvHeads});
                 if (!kvOnly) {
                 mixer.addOp(OP_PARTIAL_ROPE, "block_partial_rope_q", layerIndex, BUF(qBufferIndex), BUF(qBufferIndex),
-                    size0(), NnPartialRopeOpConfig{1, n.positionPipeIndex, ropeCacheBufferIndex, h->rotaryDim, ropeSlice});
+                    size0(), NnPartialRopeOpConfig{1, n.positionPipeIndex, fullRopeCacheBufferIndex, h->rotaryDim, fullRopeSlice});
                 }
                 mixer.addOp(OP_PARTIAL_ROPE, "block_partial_rope_k", layerIndex, BUF(kTempBufferIndex), BUF(kTempBufferIndex),
-                    size0(), NnPartialRopeOpConfig{0, n.positionPipeIndex, ropeCacheBufferIndex, h->rotaryDim, ropeSlice});
+                    size0(), NnPartialRopeOpConfig{0, n.positionPipeIndex, fullRopeCacheBufferIndex, h->rotaryDim, fullRopeSlice});
                 mixer.addOp(OP_SHIFT, "block_shift_k", layerIndex, BUF(kTempBufferIndex),
-                    pointerRawConfig(SRC_BUFFER, keyCacheBufferIndex), size0(), NnShiftOpCodeConfig{n.positionPipeIndex});
+                    pointerRawConfig(SRC_BUFFER, keyCacheBufferIndex), size0(),
+                    NnShiftOpCodeConfig{n.positionPipeIndex, kvF16, kvF16 ? h->headDim : 0u, kvF16 ? h->seqLen : 0u});
                 mixer.addOp(OP_SHIFT, "block_shift_v", layerIndex, BUF(vTempBufferIndex),
-                    pointerRawConfig(SRC_BUFFER, valueCacheBufferIndex), size0(), NnShiftOpCodeConfig{n.positionPipeIndex});
+                    pointerRawConfig(SRC_BUFFER, valueCacheBufferIndex), size0(),
+                    NnShiftOpCodeConfig{n.positionPipeIndex, kvF16, kvF16 ? h->headDim : 0u, kvF16 ? h->seqLen : 0u});
+                if (useIndexer) {
+                    mixer.addOp(OP_QWEN4_INDEXER, "block_indexer", layerIndex,
+                        BUF(yBufferIndex), BUF(sparseSelBufferIndex),
+                        size1D(F_32, (NnUint)indexerWeightFloats),
+                        NnQwen4IndexerOpConfig{
+                            n.positionPipeIndex, fullRopeCacheBufferIndex,
+                            idxKRawBufferIndex, idxPooledKBufferIndex,
+                            indexerNHeads, indexerHeadDim, h->rotaryDim,
+                            indexerTopK, indexerCompressRatio, h->seqLen,
+                            indexerRingSize, kvOnly ? 1u : 0u, indexerPooledF16, h->normEpsilon});
+                }
                 if (kvOnly)
                     return;
                 mixer.addOp(OP_MULTIHEAD_ATT, "block_multihead_att", layerIndex,
@@ -397,7 +452,8 @@ std::unique_ptr<LlmGraph> Qwen4LlmModel::buildGraph(
                     NnMultiHeadAttOpConfig{multiHeadAttSlice.nHeads, multiHeadAttSlice.nHeads0,
                         h->nKvHeads, h->headDim, h->seqLen, n.qSlice.d0, kvCacheSlice.kvDim0,
                         n.positionPipeIndex, qBufferIndex, keyCacheBufferIndex, valueCacheBufferIndex,
-                        attentionBufferIndex, ATTENTION_MASK_CAUSAL});
+                        fullAttentionBufferIndex, ATTENTION_MASK_CAUSAL, kvF16,
+                        useIndexer ? (sparseSelBufferIndex + 1u) : 0u, sparseStride});
                 mixer.addOp(OP_SIGMOID_MUL, "block_attention_gate", layerIndex,
                     BUF(attentionOutputBufferIndex), BUF(attentionOutputBufferIndex), size0(),
                     NnSigmoidMulOpConfig{gateBufferIndex});
@@ -504,7 +560,8 @@ std::unique_ptr<LlmGraph> Qwen4LlmModel::buildGraph(
 
             if (isFullAttentionLayer(h, layerIndex)) {
                 NnUint keyCacheBufferIndex = UINT_MAX, valueCacheBufferIndex = UINT_MAX;
-                addFullAtt(mixer, layerIndex, keyCacheBufferIndex, valueCacheBufferIndex, false);
+                NnUint idxKRawBufferIndex = UINT_MAX, idxPooledKBufferIndex = UINT_MAX;
+                addFullAtt(mixer, layerIndex, keyCacheBufferIndex, valueCacheBufferIndex, idxKRawBufferIndex, idxPooledKBufferIndex, false);
             } else {
                 const NnUint qBufferIndex = nodeBuilder.addBuffer("linear_q", size2D(F_32, nBatches, n.linearQSlice.d0));
                 const NnUint kBufferIndex = nodeBuilder.addBuffer("linear_k", size2D(F_32, nBatches, n.linearKSlice.d0));
@@ -597,6 +654,7 @@ std::unique_ptr<LlmGraph> Qwen4LlmModel::buildGraph(
         // MTP draft block, stored as one more layer
         const NnUint mtpLayer = h->nLayers;
         NnUint mtpKeyCache = UINT_MAX, mtpValueCache = UINT_MAX;
+        NnUint mtpIdxKRaw = UINT_MAX, mtpIdxPooledK = UINT_MAX;
         NnUint mtpRing = 0u, mtpH = 0u, mtpE = 0u, mtpPair = 0u, mtpPairQ = 0u, mtpProj = 0u, mtpZero = 0u;
         // res = eh_proj([norm(token embedding), norm(previous wide residual) stream c]) for every stream c
         const auto addMtpInput = [&](NnSegmentConfigBuilder &s) {
@@ -622,7 +680,7 @@ std::unique_ptr<LlmGraph> Qwen4LlmModel::buildGraph(
                 NnHcHistoryOpConfig{mtpRing, n.positionPipeIndex, NN_HC_HISTORY_SHIFT});
             addMtpInput(end);
             addHcMix(end, h, n, mb, "block_hc_att", mtpLayer, true, attInjectBufferIndex);
-            addFullAtt(end, mtpLayer, mtpKeyCache, mtpValueCache, true);
+            addFullAtt(end, mtpLayer, mtpKeyCache, mtpValueCache, mtpIdxKRaw, mtpIdxPooledK, true);
         }
         end.addSync(n.outputPipeIndex, SYNC_NODE_SLICES_EXCEPT_ROOT);
         nodeBuilder.addSegment(end.build());
@@ -634,7 +692,7 @@ std::unique_ptr<LlmGraph> Qwen4LlmModel::buildGraph(
                 NnHcHistoryOpConfig{mtpRing, n.positionPipeIndex, NN_HC_HISTORY_LOAD});
             addMtpInput(att);
             addHcMix(att, h, n, mb, "block_hc_att", mtpLayer, true, attInjectBufferIndex);
-            addFullAtt(att, mtpLayer, mtpKeyCache, mtpValueCache, false);
+            addFullAtt(att, mtpLayer, mtpKeyCache, mtpValueCache, mtpIdxKRaw, mtpIdxPooledK, false);
             att.addOp(OP_CAST, "block_cast_mixer_output", mtpLayer, BUF(outputSliceBufferIndex),
                 pointerBatchedSliceConfig(SRC_PIPE, zqPipeIndex), size0(), NnCastOpCodeConfig{});
             att.addSync(zqPipeIndex, SYNC_NODE_SLICES);
@@ -769,17 +827,27 @@ void Qwen4LlmModel::loadGraph(
     mix("final_hc", 0u, false);
     NnByte *logitsWeight = take(graph->wclsSlice.size.nBytes);
     loader->loadRowMatmulSlices("final_matmul_logits", 0u, 0u, &graph->wclsSlice, logitsWeight);
-    // the indexer weights follow (not used), then the MTP block
+    // the indexer weights follow, then the MTP block
+    const NnSize indexerHeads = (NnSize)h->values[QWEN4_INDEXER_N_HEADS];
+    const NnSize indexerDim = (NnSize)h->values[QWEN4_INDEXER_HEAD_DIM];
+    const NnSize indexerBytes = (indexerHeads * indexerDim * h->dim + indexerDim * h->dim + 2u * indexerDim) * sizeof(float);
+    if (graph->useIndexer || graph->hasMtp) {
+        for (NnUint layer = 0u; layer < h->nLayers; layer++) {
+            if (isFullAttentionLayer(h, layer)) {
+                if (graph->useIndexer)
+                    all("block_indexer", layer, indexerBytes);
+                else
+                    take(indexerBytes);
+            }
+        }
+    }
     if (graph->hasMtp) {
         const NnUint mtpLayer = h->nLayers;
-        const NnSize indexerHeads = (NnSize)h->values[QWEN4_INDEXER_N_HEADS];
-        const NnSize indexerDim = (NnSize)h->values[QWEN4_INDEXER_HEAD_DIM];
-        const NnSize indexerBytes = (indexerHeads * indexerDim * h->dim + indexerDim * h->dim + 2u * indexerDim) * sizeof(float);
-        for (NnUint layer = 0u; layer < h->nLayers; layer++)
-            if (isFullAttentionLayer(h, layer))
-                take(indexerBytes);
         loadLayer(mtpLayer, true);
-        take(indexerBytes);
+        if (graph->useIndexer)
+            all("block_indexer", mtpLayer, indexerBytes);
+        else
+            take(indexerBytes);
         all("mtp_eh_proj", mtpLayer, size2D(h->weightType, 2u * h->dim, h->dim).nBytes);
         all("mtp_enorm", mtpLayer, size1D(F_32, h->dim).nBytes);
         all("mtp_hnorm", mtpLayer, graph->hcNormSize.nBytes);

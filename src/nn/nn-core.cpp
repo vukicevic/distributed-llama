@@ -104,6 +104,7 @@ const char *opCodeToString(NnOpCode code) {
     if (code == OP_HC_HISTORY) return "HC_HISTORY";
     if (code == OP_HC_PAIR) return "HC_PAIR";
     if (code == OP_HC_STACK) return "HC_STACK";
+    if (code == OP_QWEN4_INDEXER) return "QWEN4_INDEXER";
     throw std::invalid_argument("Unknown op code: " + std::to_string(code));
 }
 

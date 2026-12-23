@@ -128,6 +128,7 @@ struct Qwen4Graph : public LlmGraph {
     NnSize3D sharedGateSize;
     NnSize3D qkRmsNormSize;
     bool hasMtp; // the MTP draft block is built as program 1
+    bool useIndexer; // QSA sparse attention indexer (top-k pooled blocks)
 };
 
 // The draft block is built when the caller asked for draft tokens and the file has one (DLLAMA_MTP=0 turns it off).

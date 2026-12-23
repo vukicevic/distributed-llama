@@ -181,6 +181,7 @@ NnDeviceSegment *NnCpuDevice::createSegment(NnUint segmentIndex) {
         opContext->weightSize = opConfig->weightSize;
         opContext->weightLoaded = 0u;
         opContext->isMatmul = opConfig->code == OP_MATMUL;
+        opContext->isIndexer = opConfig->code == OP_QWEN4_INDEXER;
         opContext->weightRepacked = false;
         opContext->weightF16 = false;
         opContext->weightQ80 = false;
