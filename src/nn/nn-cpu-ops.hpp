@@ -32,6 +32,7 @@ typedef struct {
     NnSize weightLoaded;
     bool isMatmul;
     bool isIndexer;
+    bool isDsv4HcMixes;
     bool weightF16; // F32 router/indexer weight converted to F16 in place
     bool weightQ80; // F32 router weight quantized to Q80 in place
     bool weightRepacked; // Q40 weights rearranged into 8-row interleaved blocks (llama.cpp q4_0_8x8 layout)
@@ -44,6 +45,7 @@ bool matmulGroupForward_Q80_Q40_F32(NnCpuOpContext *contexts, NnUint nOps, NnUin
 bool fusedHcNormCast_F32_Q80(NnCpuOpContext *contexts, NnUint nThreads, NnUint threadIndex, NnUint batchSize);
 bool fusedHcMixCast_F32_Q80(NnCpuOpContext *contexts, NnUint nThreads, NnUint threadIndex, NnUint batchSize);
 bool fusedMoeMergeAddCast_F32_Q80(NnCpuOpContext *contexts, NnUint nThreads, NnUint threadIndex, NnUint batchSize);
+bool fusedDsv4W13ClampQ80(NnCpuOpContext *contexts, NnUint nThreads, NnUint threadIndex, NnUint batchSize);
 
 typedef void (*NnCpuOpForwardInit)(NnCpuOpContext *context);
 typedef void (*NnCpuOpForward)(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context);
@@ -54,6 +56,7 @@ void registerCpuOpInit(NnOpCode code, NnCpuOpForwardInit initFn);
 void registerCpuFusionHcNormCast(NnCpuFusionForward fn);
 void registerCpuFusionHcMixCast(NnCpuFusionForward fn);
 void registerCpuFusionMoeMergeAddCast(NnCpuFusionForward fn);
+void registerCpuFusionDsv4W13ClampQ80(NnCpuFusionForward fn);
 
 struct NnCpuOpRegistrar {
     NnCpuOpRegistrar(NnOpCode code, NnOpQuantType quantType, NnCpuOpForwardInit initFn, NnCpuOpForward fwdFn) {

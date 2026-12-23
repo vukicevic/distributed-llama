@@ -182,6 +182,7 @@ NnDeviceSegment *NnCpuDevice::createSegment(NnUint segmentIndex) {
         opContext->weightLoaded = 0u;
         opContext->isMatmul = opConfig->code == OP_MATMUL || opConfig->code == OP_DSV4_GROUP_MATMUL;
         opContext->isIndexer = opConfig->code == OP_QWEN4_INDEXER;
+        opContext->isDsv4HcMixes = opConfig->code == OP_DSV4_HC_MIXES;
         opContext->weightRepacked = false;
         opContext->weightF16 = false;
         opContext->weightQ80 = false;
@@ -346,6 +347,10 @@ bool NnCpuDeviceSegment::forwardHcMixCast(NnUint opIndex, NnUint nThreads, NnUin
 
 bool NnCpuDeviceSegment::forwardMoeMergeAddCast(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize) {
     return fusedMoeMergeAddCast_F32_Q80(&opContexts[opIndex], nThreads, threadIndex, batchSize);
+}
+
+bool NnCpuDeviceSegment::forwardDsv4W13ClampQ80(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize) {
+    return fusedDsv4W13ClampQ80(&opContexts[opIndex], nThreads, threadIndex, batchSize);
 }
 
 void NnCpuDeviceSegment::afterForward(NnUint opIndex, NnUint batchSize) {

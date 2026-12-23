@@ -117,6 +117,8 @@ enum NnOpCode {
     OP_DSV4_SWIGLU_CLAMP,
     OP_DSV4_ENGRAM_EMBED,
     OP_DSV4_ENGRAM_GATE,
+    OP_DSV4_HC_MIXES,
+    OP_DSV4_HC_PRE_NORM_CAST,
 };
 
 enum NnOpQuantType {
@@ -133,7 +135,7 @@ enum NnOpQuantType {
     Q80_F32_F32,
 };
 
-#define N_OP_CODES (OP_DSV4_ENGRAM_GATE + 1)
+#define N_OP_CODES (OP_DSV4_HC_PRE_NORM_CAST + 1)
 #define N_OP_QUANTS (Q80_F32_F32 + 1)
 
 enum NnPointerSource {
@@ -527,12 +529,31 @@ typedef struct {
 
 typedef struct {
     NnUint positionPipeIndex;
-    NnUint kvCacheBufferIndex; // persistent [windowSize, headDim] F32 ring
+    NnUint kvCacheBufferIndex;   // persistent [windowSize, headDim] F32 ring
     NnUint localHeads;
-    NnUint headDim;            // 512
-    NnUint windowSize;         // 128
-    float kqScale;             // 1 / sqrt(headDim)
+    NnUint headDim;              // 512
+    NnUint windowSize;           // 128
+    float kqScale;               // 1 / sqrt(headDim)
+    NnUint ropeCacheBufferIndex; // UINT_MAX = plain F32; otherwise apply inline inverse RoPE + Q80 output
+    NnUint rotaryDim;            // 64
+    NnUint rotaryOffset;         // 448
+    NnUint seqLen;
 } NnDsv4SwaAttOpConfig;
+
+typedef struct {
+    NnUint hcCount;       // 4
+    NnUint sinkhornIters; // 20
+    float normEps;        // 1e-20
+    float hcEps;          // 1e-6
+} NnDsv4HcMixesOpConfig;
+
+typedef struct {
+    NnUint mixBufferIndex;
+    NnUint curF32BufferIndex; // UINT_MAX if F32 copy not needed (attn); valid buffer for FFN router
+    NnUint hcCount;           // 4
+    NnUint copyStream0;       // 1 on layer 0 attn
+    float epsilon;            // 1e-20
+} NnDsv4HcPreNormCastOpConfig;
 
 typedef struct {
     NnUint nGroups;       // localGroups = oGroups / nNodes

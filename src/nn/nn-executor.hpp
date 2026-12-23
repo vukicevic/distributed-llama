@@ -21,6 +21,7 @@ public:
     virtual bool forwardHcNormCast(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize) { return false; }
     virtual bool forwardHcMixCast(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize) { return false; }
     virtual bool forwardMoeMergeAddCast(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize) { return false; }
+    virtual bool forwardDsv4W13ClampQ80(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize) { return false; }
     // called by one thread after every thread has finished the op
     virtual void afterForward(NnUint opIndex, NnUint batchSize) {}
 };

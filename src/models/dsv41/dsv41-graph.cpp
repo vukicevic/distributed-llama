@@ -210,8 +210,7 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
     g.tokenEmbeddingSize = size2D(wt, h->vocabSize, h->dim);
     g.engramTokenMapSize = size1D(F_32, h->vocabSize); // raw int32[vocabSize]
     g.engramGateSize = size1D(F_32, hcDim);
-    g.hcFnSize = size2D(F_32, hcDim, hcMixDim);
-    g.hcSinkhornWeightSize = size1D(F_32, hcMixDim + 3u);
+    g.hcMixesWeightSize = size1D(F_32, hcMixDim * hcDim + hcMixDim + 3u);
     g.rmsNormSize = size1D(F_32, h->dim);
     g.qANormSize = size1D(F_32, h->qLoraRank);
     g.kvNormSize = size1D(F_32, h->headDim);
@@ -254,8 +253,6 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
 
         // Persistent buffers
         const NnUint hcResBuf = nodeBuilder.addBuffer("hc_res", size2D(F_32, nBatches, hcDim));
-        const NnUint hcFlatNormBuf = nodeBuilder.addBuffer("hc_flat_norm", size2D(F_32, nBatches, hcDim));
-        const NnUint hcMixRawBuf = nodeBuilder.addBuffer("hc_mix_raw", size2D(F_32, nBatches, hcMixDim));
         const NnUint attnMixBuf = nodeBuilder.addBuffer("hc_attn_mix", size2D(F_32, nBatches, hcMixDim));
         const NnUint ffnMixBuf = nodeBuilder.addBuffer("hc_ffn_mix", size2D(F_32, nBatches, hcMixDim));
 
@@ -268,7 +265,6 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
         const NnUint qrQBuf = nodeBuilder.addBuffer("qr_q", size2D(F_Q80, nBatches, h->qLoraRank));
         const NnUint qBuf = nodeBuilder.addBuffer("q", size2D(F_32, nBatches, localQDim));
         const NnUint kvBuf = nodeBuilder.addBuffer("kv", size2D(F_32, nBatches, h->headDim));
-        const NnUint attOutBuf = nodeBuilder.addBuffer("att_out", size2D(F_32, nBatches, localQDim));
         const NnUint attOutQBuf = nodeBuilder.addBuffer("att_out_q", size2D(F_Q80, nBatches, localQDim));
         const NnUint oaBuf = nodeBuilder.addBuffer("oa", size2D(F_32, nBatches, g.localGroups * h->oLoraRank));
         const NnUint oaQBuf = nodeBuilder.addBuffer("oa_q", size2D(F_Q80, nBatches, g.localGroups * h->oLoraRank));
@@ -377,25 +373,13 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
                     size0(), NnDsv4HcPostOpConfig{ hcResBuf, ffnMixBuf, hc });
             }
 
-            // Attention mHC mixes
-            att.addOp(OP_DSV4_HC_FLAT_NORM, "block_hc_attn_norm", il, BUF(hcResBuf), BUF(hcFlatNormBuf),
-                size0(), NnDsv4HcFlatNormOpConfig{ h->normEpsilon });
-            att.addOp(OP_MATMUL, "block_hc_attn_fn", il, BUF(hcFlatNormBuf), BUF(hcMixRawBuf),
-                g.hcFnSize, plainMatmul);
-            att.addOp(OP_DSV4_HC_SINKHORN, "block_hc_attn_sink", il, BUF(hcMixRawBuf), BUF(attnMixBuf),
-                g.hcSinkhornWeightSize, NnDsv4HcSinkhornOpConfig{ hc, h->hcSinkhornIters, h->hcEpsilon });
+            // Fused Attention mHC mixes (flat RMSNorm + Q80x8/F32 hc_fn + Sinkhorn-20)
+            att.addOp(OP_DSV4_HC_MIXES, "block_hc_attn_mixes", il, BUF(hcResBuf), BUF(attnMixBuf),
+                g.hcMixesWeightSize, NnDsv4HcMixesOpConfig{ hc, h->hcSinkhornIters, h->normEpsilon, h->hcEpsilon });
 
-            // Pre-collapse (layer 0 -> stream 0; layer > 0 -> previous layer FFN pre_prev)
-            att.addOp(OP_DSV4_HC_PRE, "block_hc_attn_pre", il, BUF(hcResBuf), BUF(curBuf),
-                size0(), NnDsv4HcPreOpConfig{ ffnMixBuf, hc, (il == 0u) ? 1u : 0u });
-
-            // RMSNorm + Q80 cast
-            att.addOp(OP_INV_RMS, "block_attn_inv_rms", il, BUF(curBuf), BUF(invRmsBuf),
-                size0(), NnInvRmsOpConfig{ h->normEpsilon, 1u });
-            att.addOp(OP_RMS_NORM, "block_attn_norm", il, BUF(curBuf), BUF(curBuf),
-                g.rmsNormSize, NnRmsNormOpConfig{ invRmsBuf, 1u });
-            att.addOp(OP_CAST, "block_attn_cast", il, BUF(curBuf), BUF(curQBuf),
-                size0(), NnCastOpCodeConfig{});
+            // Fused Pre-collapse + RMSNorm + Q80 cast (1 barrier instead of 4!)
+            att.addOp(OP_DSV4_HC_PRE_NORM_CAST, "block_attn_norm", il, BUF(hcResBuf), BUF(curQBuf),
+                g.rmsNormSize, NnDsv4HcPreNormCastOpConfig{ ffnMixBuf, ~0u, hc, (il == 0u) ? 1u : 0u, h->normEpsilon });
 
             // Q LoRA: wq_a -> norm -> wq_b -> RoPE
             att.addOp(OP_MATMUL, "block_wq_a", il, BUF(curQBuf), BUF(qrBuf), g.wqaSize, plainMatmul);
@@ -430,14 +414,11 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
             att.addOp(OP_DSV4_KV_WRITE, "block_kv_write", il, BUF(kvBuf), pointerRawConfig(SRC_BUFFER, kvCacheBuf),
                 size0(), NnDsv4KvWriteOpConfig{ g.positionPipeIndex, h->slidingWindow });
 
-            // SWA-128 attention with learned sinks -> Inverse RoPE -> wo_a -> wo_b -> sync
-            att.addOp(OP_DSV4_SWA_ATT, "block_attn_sinks", il, BUF(qBuf), BUF(attOutBuf),
+            // Fused SWA-128 attention + learned sinks + inline inverse RoPE + Q80 cast directly in L1D!
+            att.addOp(OP_DSV4_SWA_ATT, "block_attn_sinks", il, BUF(qBuf), BUF(attOutQBuf),
                 size1D(F_32, localHeads),
-                NnDsv4SwaAttOpConfig{ g.positionPipeIndex, kvCacheBuf, localHeads, h->headDim, h->slidingWindow, kqScale });
-            att.addOp(OP_DSV4_ROPE, "block_out_derope", il, BUF(attOutBuf), BUF(attOutBuf), size0(),
-                NnDsv4RopeOpConfig{ g.positionPipeIndex, ropeCache, localHeads, h->headDim, h->rotaryDim, rotaryOff,
-                    h->seqLen, ropeTheta, ropeOrig, h->ropeYarnFactor, h->ropeYarnBetaFast, h->ropeYarnBetaSlow, 1u });
-            att.addOp(OP_CAST, "block_att_cast", il, BUF(attOutBuf), BUF(attOutQBuf), size0(), NnCastOpCodeConfig{});
+                NnDsv4SwaAttOpConfig{ g.positionPipeIndex, kvCacheBuf, localHeads, h->headDim, h->slidingWindow, kqScale,
+                    ropeCache, h->rotaryDim, rotaryOff, h->seqLen });
             att.addOp(OP_DSV4_GROUP_MATMUL, "block_wo_a", il, BUF(attOutQBuf), BUF(oaBuf),
                 size3D(wt, g.localGroups, g.groupIn, h->oLoraRank),
                 NnDsv4GroupMatmulOpConfig{ g.localGroups, g.groupIn, h->oLoraRank });
@@ -455,24 +436,13 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
             ff.addOp(OP_DSV4_HC_POST, "block_hc_attn_post", il, PIPE(zSyncPipeIndex), BUF(hcResBuf),
                 size0(), NnDsv4HcPostOpConfig{ hcResBuf, attnMixBuf, hc });
 
-            // FFN mHC mixes
-            ff.addOp(OP_DSV4_HC_FLAT_NORM, "block_hc_ffn_norm", il, BUF(hcResBuf), BUF(hcFlatNormBuf),
-                size0(), NnDsv4HcFlatNormOpConfig{ h->normEpsilon });
-            ff.addOp(OP_MATMUL, "block_hc_ffn_fn", il, BUF(hcFlatNormBuf), BUF(hcMixRawBuf),
-                g.hcFnSize, plainMatmul);
-            ff.addOp(OP_DSV4_HC_SINKHORN, "block_hc_ffn_sink", il, BUF(hcMixRawBuf), BUF(ffnMixBuf),
-                g.hcSinkhornWeightSize, NnDsv4HcSinkhornOpConfig{ hc, h->hcSinkhornIters, h->hcEpsilon });
+            // Fused FFN mHC mixes (flat RMSNorm + Q80x8/F32 hc_fn + Sinkhorn-20)
+            ff.addOp(OP_DSV4_HC_MIXES, "block_hc_ffn_mixes", il, BUF(hcResBuf), BUF(ffnMixBuf),
+                g.hcMixesWeightSize, NnDsv4HcMixesOpConfig{ hc, h->hcSinkhornIters, h->normEpsilon, h->hcEpsilon });
 
-            // FFN pre-collapse using attnMixBuf.pre (1-sublayer lagged!)
-            ff.addOp(OP_DSV4_HC_PRE, "block_hc_ffn_pre", il, BUF(hcResBuf), BUF(curBuf),
-                size0(), NnDsv4HcPreOpConfig{ attnMixBuf, hc, 0u });
-
-            // FFN RMSNorm + Q80 cast + repeat for routed experts
-            ff.addOp(OP_INV_RMS, "block_ffn_inv_rms", il, BUF(curBuf), BUF(invRmsBuf),
-                size0(), NnInvRmsOpConfig{ h->normEpsilon, 1u });
-            ff.addOp(OP_RMS_NORM, "block_ffn_norm", il, BUF(curBuf), BUF(curBuf),
-                g.rmsNormSize, NnRmsNormOpConfig{ invRmsBuf, 1u });
-            ff.addOp(OP_CAST, "block_ffn_cast", il, BUF(curBuf), BUF(curQBuf), size0(), NnCastOpCodeConfig{});
+            // Fused FFN pre-collapse + RMSNorm + Q80 cast (also writes F32 curBuf for router!)
+            ff.addOp(OP_DSV4_HC_PRE_NORM_CAST, "block_ffn_norm", il, BUF(hcResBuf), BUF(curQBuf),
+                g.rmsNormSize, NnDsv4HcPreNormCastOpConfig{ attnMixBuf, curBuf, hc, 0u, h->normEpsilon });
             ff.addOp(OP_REPEAT_Z, "block_moe_repeat", il, BUF(curQBuf), BUF(moeInQBuf), size0(), NnRepeatZOpCodeConfig{});
 
             // Router (F32 matmul + sqrtsoftplus + bias + top-6 + norm * 1.5)
@@ -480,26 +450,24 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
             ff.addOp(OP_DSV4_MOE_GATE, "block_moe_bias", il, BUF(moeLogitsBuf), BUF(moeWeightBuf),
                 g.moeBiasSize, NnDsv4MoeGateOpConfig{ h->nActiveExperts, moeIdxBuf, 1u, h->routedScale, h->normEpsilon });
 
-            // Routed experts (MXFP4)
+            // Routed experts (MXFP4) — executor fuses [w1, w3, SWIGLU_CLAMP_Q80] into 1 L1-hot pass!
             const NnMatmulOpConfig moeMatmul{ h->nExperts, h->nActiveExperts, moeIdxBuf, BATCH_MODE_ALL };
             ff.addOp(OP_MATMUL, "block_moe_w1", il, BUF(moeInQBuf), BUF(moeDBuf),
                 size3D(et, h->nExperts, g.moeW1Slice.n, g.moeW1Slice.d0), moeMatmul);
             ff.addOp(OP_MATMUL, "block_moe_w3", il, BUF(moeInQBuf), BUF(moeLBuf),
                 size3D(et, h->nExperts, g.moeW3Slice.n, g.moeW3Slice.d0), moeMatmul);
-            ff.addOp(OP_DSV4_SWIGLU_CLAMP, "block_moe_act", il, BUF(moeDBuf), BUF(moeDBuf),
+            ff.addOp(OP_DSV4_SWIGLU_CLAMP, "block_moe_act", il, BUF(moeDBuf), BUF(moeDQBuf),
                 size0(), NnDsv4SwigluClampOpConfig{ moeLBuf, h->swigluLimit });
-            ff.addOp(OP_CAST, "block_moe_cast", il, BUF(moeDBuf), BUF(moeDQBuf), size0(), NnCastOpCodeConfig{});
             ff.addOp(OP_MATMUL, "block_moe_w2", il, BUF(moeDQBuf), BUF(moeOutBuf),
                 size3D(et, h->nExperts, g.moeW2Slice.n0, g.moeW2Slice.d), moeMatmul);
 
-            // Shared expert
+            // Shared expert — executor fuses [w1, w3, SWIGLU_CLAMP_Q80] into 1 L1-hot pass!
             ff.addOp(OP_MATMUL, "block_sh_w1", il, BUF(curQBuf), BUF(shDBuf),
                 size2D(wt, g.shW1Slice.n, g.shW1Slice.d0), plainMatmul);
             ff.addOp(OP_MATMUL, "block_sh_w3", il, BUF(curQBuf), BUF(shLBuf),
                 size2D(wt, g.shW3Slice.n, g.shW3Slice.d0), plainMatmul);
-            ff.addOp(OP_DSV4_SWIGLU_CLAMP, "block_sh_act", il, BUF(shDBuf), BUF(shDBuf),
+            ff.addOp(OP_DSV4_SWIGLU_CLAMP, "block_sh_act", il, BUF(shDBuf), BUF(shDQBuf),
                 size0(), NnDsv4SwigluClampOpConfig{ shLBuf, h->swigluLimit });
-            ff.addOp(OP_CAST, "block_sh_cast", il, BUF(shDBuf), BUF(shDQBuf), size0(), NnCastOpCodeConfig{});
             ff.addOp(OP_MATMUL, "block_sh_w2", il, BUF(shDQBuf), BUF(shOutBuf),
                 size2D(wt, g.shW2Slice.n0, g.shW2Slice.d), plainMatmul);
 
@@ -514,17 +482,12 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
             nodeBuilder.addSegment(ff.build());
         }
 
-        // Final segment: last FFN post-update -> collapse with last FFN pre_prev -> output_norm -> logits
+        // Final segment: last FFN post-update -> fused pre-collapse + output_norm + Q80 cast -> logits
         NnSegmentConfigBuilder end;
         end.addOp(OP_DSV4_HC_POST, "block_hc_ffn_post", h->nLayers - 1u, PIPE(zSyncPipeIndex), BUF(hcResBuf),
             size0(), NnDsv4HcPostOpConfig{ hcResBuf, ffnMixBuf, hc });
-        end.addOp(OP_DSV4_HC_PRE, "final_hc_pre", 0u, BUF(hcResBuf), BUF(curBuf),
-            size0(), NnDsv4HcPreOpConfig{ ffnMixBuf, hc, 0u });
-        end.addOp(OP_INV_RMS, "final_inv_rms", 0u, BUF(curBuf), BUF(invRmsBuf),
-            size0(), NnInvRmsOpConfig{ h->normEpsilon, 1u });
-        end.addOp(OP_RMS_NORM, "final_norm", 0u, BUF(curBuf), BUF(curBuf),
-            g.rmsNormSize, NnRmsNormOpConfig{ invRmsBuf, 1u });
-        end.addOp(OP_CAST, "final_cast", 0u, BUF(curBuf), BUF(curQBuf), size0(), NnCastOpCodeConfig{});
+        end.addOp(OP_DSV4_HC_PRE_NORM_CAST, "final_norm", 0u, BUF(hcResBuf), BUF(curQBuf),
+            g.rmsNormSize, NnDsv4HcPreNormCastOpConfig{ ffnMixBuf, ~0u, hc, 0u, h->normEpsilon });
         end.addOp(OP_MATMUL, "final_logits", 0u, BUF(curQBuf), BUF(logitsSliceBuf),
             size2D(wt, g.wclsSlice.n, g.wclsSlice.d0), plainMatmul);
         end.addOp(OP_CAST, "final_cast_logits", 0u, BUF(logitsSliceBuf),
@@ -596,9 +559,8 @@ void Dsv41LlmModel::loadGraph(const char *path, LlmGraph *baseGraph, NnRootWeigh
             row("block_engram_kv", il, g->engramKvSlice);
             all("block_engram_gate", il, g->engramGateSize.nBytes);
         }
-        // Attention mHC: fn, then contiguous (base[24] + scale[3]) -> hcSinkhornWeightSize
-        all("block_hc_attn_fn", il, g->hcFnSize.nBytes);
-        all("block_hc_attn_sink", il, g->hcSinkhornWeightSize.nBytes);
+        // Attention mHC: contiguous [hc_fn, base[24], scale[3]] loaded in 1 call (100% identical .m layout!)
+        all("block_hc_attn_mixes", il, g->hcMixesWeightSize.nBytes);
 
         // Attention
         all("block_attn_norm", il, g->rmsNormSize.nBytes);
@@ -620,9 +582,8 @@ void Dsv41LlmModel::loadGraph(const char *path, LlmGraph *baseGraph, NnRootWeigh
         }
         col("block_wo_b", il, g->wobSlice);
 
-        // FFN mHC
-        all("block_hc_ffn_fn", il, g->hcFnSize.nBytes);
-        all("block_hc_ffn_sink", il, g->hcSinkhornWeightSize.nBytes);
+        // FFN mHC: contiguous [hc_fn, base[24], scale[3]] loaded in 1 call
+        all("block_hc_ffn_mixes", il, g->hcMixesWeightSize.nBytes);
 
         // FFN / MoE
         all("block_ffn_norm", il, g->rmsNormSize.nBytes);

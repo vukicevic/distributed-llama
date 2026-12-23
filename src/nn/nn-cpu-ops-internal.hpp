@@ -112,6 +112,16 @@ void nnMatmulRepacked_Q80_Q40x8_F32(float *output, const NnBlockQ80 *x, const Nn
     const NnUint n, const NnUint start, const NnUint end);
 void nnMatmulRepacked_Q80_Q80x8_F32(float *output, const NnBlockQ80 *x, const NnBlockQ80x8 *w,
     const NnUint n, const NnUint start, const NnUint end);
+void nnMatmulRepacked_Q80_MXFP4x8_F32(float *output, const NnBlockQ80 *x, const NnBlockMXFP4x8 *w,
+    const NnUint n, const NnUint start, const NnUint end);
+int32_t nnQ80BlockSum8_avx2(const NnBlockQ80 *x);
+int32_t nnQ80BlockSum12_avx2(const NnBlockQ80 *x);
+void nnMatmulRepackedCore_Q80_Q40x8_F32(float *output, const NnBlockQ80 *x, const float *xd, const int32_t *xbias,
+    const NnBlockQ40x8 *w, const NnUint nb, const NnUint start, const NnUint end);
+void nnMatmulRepackedCore_Q80_MXFP4x8_F32(float *output, const NnBlockQ80 *x, const float *xd, const int32_t *xbias,
+    const NnBlockMXFP4x8 *w, const NnUint nb, const NnUint start, const NnUint end);
+void nnMatmulRepackedCore_Q80_Q80x8_F32(float *output, const NnBlockQ80 *x, const float *xd,
+    const NnBlockQ80x8 *w, const NnUint nb, const NnUint start, const NnUint end);
 #endif
 
 #endif

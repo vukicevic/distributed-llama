@@ -1896,6 +1896,37 @@ static bool envSet(const char *name) {
 
 void repackWeightIfPossible(NnCpuOpContext *context) {
 #if defined(__AVX2__) && defined(__F16C__)
+    if (context->isDsv4HcMixes && context->weightSize.floatType == F_32 && !envSet("DLLAMA_HC_F32")) {
+        const NnDsv4HcMixesOpConfig *cfg = (const NnDsv4HcMixesOpConfig *)context->opConfig;
+        const NnUint hc = cfg->hcCount;
+        const NnUint mixDim = (2u + hc) * hc; // 24
+        const NnUint hcDim = context->inputSize.x; // 20480
+        if (mixDim % 8u == 0u && hcDim % Q80_BLOCK_SIZE == 0u) {
+            const NnUint nb = hcDim / Q80_BLOCK_SIZE;
+            const float *src = (const float *)context->weight;
+            // Quantize all mixDim rows into a temporary buffer, then repack into Q80x8 at offset 0.
+            // Because mixDim*nb*34 (522 KB) < mixDim*hcDim*4 (1966 KB), hc_base[24] + hc_scale[3] at the tail are untouched!
+            std::vector<NnBlockQ80> qRows((NnSize)mixDim * nb);
+            for (NnUint r = 0u; r < mixDim; r++)
+                quantizeF32toQ80(&src[(NnSize)r * hcDim], &qRows[(NnSize)r * nb], hcDim, 1u, 0u);
+            NnBlockQ80x8 *out = (NnBlockQ80x8 *)context->weight;
+            const NnUint nGroups = mixDim / 8u;
+            for (NnUint g = 0u; g < nGroups; g++) {
+                for (NnUint j = 0u; j < nb; j++) {
+                    NnBlockQ80x8 b;
+                    for (NnUint r = 0u; r < 8u; r++)
+                        b.d[r] = qRows[(NnSize)(g * 8u + r) * nb + j].d;
+                    for (NnUint c = 0u; c < 8u; c++)
+                        for (NnUint r = 0u; r < 8u; r++)
+                            std::memcpy(&b.qs[c * 32u + r * 4u], &qRows[(NnSize)(g * 8u + r) * nb + j].qs[c * 4u], 4u);
+                    std::memcpy(&out[(NnSize)g * nb + j], &b, sizeof(b));
+                }
+            }
+            context->weightQ80 = true;
+            context->weightRepacked = true;
+        }
+        return;
+    }
     if (context->isIndexer && context->weightSize.floatType == F_32 && !envSet("DLLAMA_INDEXER_F32")) {
         const NnQwen4IndexerOpConfig *cfg = (const NnQwen4IndexerOpConfig *)context->opConfig;
         const NnSize dim = context->inputSize.x;
@@ -4902,6 +4933,24 @@ void nnMatmulRepacked_Q80_Q80x8_F32(float *output, const NnBlockQ80 *x, const Nn
     const NnUint n, const NnUint start, const NnUint end) {
     matmulRepacked_Q80_Q80x8_F32(output, x, w, n, start, end);
 }
+void nnMatmulRepacked_Q80_MXFP4x8_F32(float *output, const NnBlockQ80 *x, const NnBlockMXFP4x8 *w,
+    const NnUint n, const NnUint start, const NnUint end) {
+    matmulRepacked_Q80_MXFP4x8_F32(output, x, w, n, start, end);
+}
+int32_t nnQ80BlockSum8_avx2(const NnBlockQ80 *x) { return q80BlockSum8_avx2(x); }
+int32_t nnQ80BlockSum12_avx2(const NnBlockQ80 *x) { return q80BlockSum12_avx2(x); }
+void nnMatmulRepackedCore_Q80_Q40x8_F32(float *output, const NnBlockQ80 *x, const float *xd, const int32_t *xbias,
+    const NnBlockQ40x8 *w, const NnUint nb, const NnUint start, const NnUint end) {
+    matmulRepackedCore_Q80_Q40x8_F32(output, x, xd, xbias, w, nb, start, end);
+}
+void nnMatmulRepackedCore_Q80_MXFP4x8_F32(float *output, const NnBlockQ80 *x, const float *xd, const int32_t *xbias,
+    const NnBlockMXFP4x8 *w, const NnUint nb, const NnUint start, const NnUint end) {
+    matmulRepackedCore_Q80_MXFP4x8_F32(output, x, xd, xbias, w, nb, start, end);
+}
+void nnMatmulRepackedCore_Q80_Q80x8_F32(float *output, const NnBlockQ80 *x, const float *xd,
+    const NnBlockQ80x8 *w, const NnUint nb, const NnUint start, const NnUint end) {
+    matmulRepackedCore_Q80_Q80x8_F32(output, x, xd, w, nb, start, end);
+}
 #endif
 
 // ---- O(1) CPU op & fusion registration tables ----
@@ -4916,6 +4965,7 @@ static NnCpuOpForward (&cpuOpForwardRegistry())[N_OP_CODES][N_OP_QUANTS] {
 static NnCpuFusionForward &fusionHcNormCastSlot() { static NnCpuFusionForward fn = nullptr; return fn; }
 static NnCpuFusionForward &fusionHcMixCastSlot() { static NnCpuFusionForward fn = nullptr; return fn; }
 static NnCpuFusionForward &fusionMoeMergeAddCastSlot() { static NnCpuFusionForward fn = nullptr; return fn; }
+static NnCpuFusionForward &fusionDsv4W13ClampQ80Slot() { static NnCpuFusionForward fn = nullptr; return fn; }
 
 void registerCpuOpInit(NnOpCode code, NnCpuOpForwardInit initFn) {
     if ((int)code >= 0 && (int)code < N_OP_CODES && initFn != nullptr)
@@ -4932,6 +4982,7 @@ void registerCpuOp(NnOpCode code, NnOpQuantType quantType, NnCpuOpForwardInit in
 void registerCpuFusionHcNormCast(NnCpuFusionForward fn) { fusionHcNormCastSlot() = fn; }
 void registerCpuFusionHcMixCast(NnCpuFusionForward fn) { fusionHcMixCastSlot() = fn; }
 void registerCpuFusionMoeMergeAddCast(NnCpuFusionForward fn) { fusionMoeMergeAddCastSlot() = fn; }
+void registerCpuFusionDsv4W13ClampQ80(NnCpuFusionForward fn) { fusionDsv4W13ClampQ80Slot() = fn; }
 
 bool fusedHcNormCast_F32_Q80(NnCpuOpContext *contexts, NnUint nThreads, NnUint threadIndex, NnUint batchSize) {
     NnCpuFusionForward fn = fusionHcNormCastSlot();
@@ -4943,6 +4994,10 @@ bool fusedHcMixCast_F32_Q80(NnCpuOpContext *contexts, NnUint nThreads, NnUint th
 }
 bool fusedMoeMergeAddCast_F32_Q80(NnCpuOpContext *contexts, NnUint nThreads, NnUint threadIndex, NnUint batchSize) {
     NnCpuFusionForward fn = fusionMoeMergeAddCastSlot();
+    return fn != nullptr ? fn(contexts, nThreads, threadIndex, batchSize) : false;
+}
+bool fusedDsv4W13ClampQ80(NnCpuOpContext *contexts, NnUint nThreads, NnUint threadIndex, NnUint batchSize) {
+    NnCpuFusionForward fn = fusionDsv4W13ClampQ80Slot();
     return fn != nullptr ? fn(contexts, nThreads, threadIndex, batchSize) : false;
 }
 

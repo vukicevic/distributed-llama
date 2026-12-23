@@ -127,6 +127,8 @@ const char *opCodeToString(NnOpCode code) {
     if (code == OP_DSV4_SWIGLU_CLAMP) return "DSV4_SWIGLU_CLAMP";
     if (code == OP_DSV4_ENGRAM_EMBED) return "DSV4_ENGRAM_EMBED";
     if (code == OP_DSV4_ENGRAM_GATE) return "DSV4_ENGRAM_GATE";
+    if (code == OP_DSV4_HC_MIXES) return "DSV4_HC_MIXES";
+    if (code == OP_DSV4_HC_PRE_NORM_CAST) return "DSV4_HC_PRE_NORM_CAST";
     throw std::invalid_argument("Unknown op code: " + std::to_string(code));
 }
 

@@ -13,6 +13,7 @@
 #include <fstream>
 #include <random>
 #include <thread>
+#include <functional>
 #include <vector>
 
 static void runThreaded(NnUint nThreads, NnUint batchSize, NnCpuOpContext *ctx, NnCpuOpForward fn) {
@@ -191,7 +192,7 @@ static void testRopeAndSwa() {
     std::vector<float> attOut(nHeads * headDim, 0.0f);
     bufs[1] = (NnByte *)kvCache.data();
     NnByte *attOutP = (NnByte *)attOut.data();
-    NnDsv4SwaAttOpConfig swaCfg{ 0u, 1u, nHeads, headDim, win, 1.0f / std::sqrt((float)headDim) };
+    NnDsv4SwaAttOpConfig swaCfg{ 0u, 1u, nHeads, headDim, win, 1.0f / std::sqrt((float)headDim), ~0u, 0u, 0u, 0u };
     std::memset(&ctx, 0, sizeof(ctx));
     ctx.opConfig = &swaCfg; ctx.nBatches = 1u; ctx.pipes = pipes; ctx.buffers = bufs;
     ctx.input = &qPtr; ctx.inputSize = size2D(F_32, 1u, nHeads * headDim);
@@ -530,6 +531,143 @@ static void testModelAndOpRegistry() {
     printf("[PASS] Self-registered models (Llama, Qwen3.5, Qwen4, DSV4.1) & modular CPU op tables\n");
 }
 
+
+#include <chrono>
+
+static void benchDsv41Fusions() {
+    const NnUint nThreads = 16u;
+    std::mt19937 rng(777);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+    // 1. Benchmark & parity-check 80 x OP_DSV4_HC_MIXES (20480 -> 24): F32 vs Q80x8
+    const NnUint hc = 4u, dim = 5120u, hcDim = hc * dim, mixDim = 24u, nMixers = 80u;
+    const NnSize mixFloats = (NnSize)mixDim * hcDim + mixDim + 3u;
+    std::vector<float> hcIn(hcDim);
+    for (float &v : hcIn) v = dist(rng);
+    std::vector<float> hcOutF32(mixDim), hcOutQ80(mixDim);
+    std::vector<std::vector<float>> wF32(nMixers, std::vector<float>(mixFloats));
+    for (NnUint l = 0; l < nMixers; l++) {
+        for (NnSize i = 0; i < (NnSize)mixDim * hcDim; i++) wF32[l][i] = dist(rng) * 0.02f;
+        for (NnSize i = (NnSize)mixDim * hcDim; i < mixFloats; i++) wF32[l][i] = dist(rng) * 0.5f;
+    }
+    std::vector<std::vector<float>> wQ80 = wF32;
+
+    NnDsv4HcMixesOpConfig mCfg{ hc, 20u, 1e-20f, 1e-6f };
+    NnByte *inP = (NnByte *)hcIn.data();
+    NnByte *outF32P = (NnByte *)hcOutF32.data();
+    NnByte *outQ80P = (NnByte *)hcOutQ80.data();
+
+    std::vector<NnCpuOpContext> ctxF32(nMixers), ctxQ80(nMixers);
+    for (NnUint l = 0; l < nMixers; l++) {
+        std::memset(&ctxF32[l], 0, sizeof(NnCpuOpContext));
+        ctxF32[l].name = "hc_mix_f32"; ctxF32[l].opConfig = &mCfg; ctxF32[l].nBatches = 1u;
+        ctxF32[l].input = &inP; ctxF32[l].inputSize = size2D(F_32, 1u, hcDim);
+        ctxF32[l].output = &outF32P; ctxF32[l].outputSize = size2D(F_32, 1u, mixDim);
+        ctxF32[l].weight = (NnByte *)wF32[l].data(); ctxF32[l].weightSize = size1D(F_32, (NnUint)mixFloats);
+        ctxF32[l].isDsv4HcMixes = true;
+
+        ctxQ80[l] = ctxF32[l];
+        ctxQ80[l].name = "hc_mix_q80"; ctxQ80[l].output = &outQ80P;
+        ctxQ80[l].weight = (NnByte *)wQ80[l].data();
+        repackWeightIfPossible(&ctxQ80[l]);
+        assert(ctxQ80[l].weightQ80 && ctxQ80[l].weightRepacked);
+    }
+    getCpuOpForwardInit(OP_DSV4_HC_MIXES, F32_F32_F32)(&ctxF32[0]);
+    NnCpuOpForward hcFn = getCpuOpForward(OP_DSV4_HC_MIXES, F32_F32_F32);
+
+    // Parity check on mixer 0
+    runThreaded(nThreads, 1u, &ctxF32[0], hcFn);
+    runThreaded(nThreads, 1u, &ctxQ80[0], hcFn);
+    float maxHcDiff = 0.0f;
+    for (NnUint k = 0; k < mixDim; k++) maxHcDiff = std::max(maxHcDiff, std::fabs(hcOutF32[k] - hcOutQ80[k]));
+    assert(maxHcDiff < 5e-3f);
+
+    // Persistent thread pool bench helper
+    auto benchPass = [&](std::function<void(NnUint)> body, int iters) -> double {
+        std::atomic<int> phase(0), done(0);
+        std::vector<std::thread> pool;
+        for (NnUint t = 1u; t < nThreads; t++) {
+            pool.emplace_back([&, t]() {
+                int p = 0;
+                while (true) {
+                    while (phase.load(std::memory_order_acquire) == p) {}
+                    p = phase.load(std::memory_order_relaxed);
+                    if (p < 0) break;
+                    body(t);
+                    done.fetch_add(1, std::memory_order_release);
+                }
+            });
+        }
+        // Warmup
+        done.store(0); phase.fetch_add(1, std::memory_order_release); body(0u);
+        while (done.load(std::memory_order_acquire) < (int)(nThreads - 1u)) {}
+        auto t0 = std::chrono::high_resolution_clock::now();
+        for (int it = 0; it < iters; it++) {
+            done.store(0); phase.fetch_add(1, std::memory_order_release); body(0u);
+            while (done.load(std::memory_order_acquire) < (int)(nThreads - 1u)) {}
+        }
+        auto t1 = std::chrono::high_resolution_clock::now();
+        phase.store(-1, std::memory_order_release);
+        for (auto &th : pool) th.join();
+        return std::chrono::duration<double>(t1 - t0).count() * 1000.0 / iters;
+    };
+
+    double msHcF32 = benchPass([&](NnUint t) { for (NnUint l = 0; l < nMixers; l++) hcFn(nThreads, t, 1u, &ctxF32[l]); }, 5);
+    double msHcQ80 = benchPass([&](NnUint t) { for (NnUint l = 0; l < nMixers; l++) hcFn(nThreads, t, 1u, &ctxQ80[l]); }, 5);
+    printf("[BENCH] 80x HC_MIXES (20480->24, 16T): F32=%.2f ms (157 MB) vs Q80x8=%.2f ms (42 MB) | %.2fx speedup | maxSinkhornDiff=%.2e\n",
+        msHcF32, msHcQ80, msHcF32 / msHcQ80, maxHcDiff);
+
+    // 2. Benchmark 40 x Router (5120 -> 384): F32 vs F16 vs Q80
+    const NnUint nLayers = 40u, nExp = 384u;
+    std::vector<float> rIn(dim), rOut(nExp);
+    for (float &v : rIn) v = dist(rng);
+    std::vector<std::vector<float>> rwF32(nLayers, std::vector<float>((NnSize)nExp * dim, 0.01f));
+    std::vector<std::vector<float>> rwF16 = rwF32, rwQ80 = rwF32;
+    NnMatmulOpConfig rCfg{ 0u, 0u, 0u, BATCH_MODE_ALL };
+    NnByte *rInP = (NnByte *)rIn.data(), *rOutP = (NnByte *)rOut.data();
+    NnByte *dummyBuf[1] = { nullptr };
+    std::vector<NnCpuOpContext> rCtxF32(nLayers), rCtxF16(nLayers), rCtxQ80(nLayers);
+    for (NnUint l = 0; l < nLayers; l++) {
+        std::memset(&rCtxF32[l], 0, sizeof(NnCpuOpContext));
+        rCtxF32[l].name = "block_moe_gate"; rCtxF32[l].opConfig = &rCfg; rCtxF32[l].nBatches = 1u; rCtxF32[l].buffers = dummyBuf;
+        rCtxF32[l].input = &rInP; rCtxF32[l].inputSize = size2D(F_32, 1u, dim);
+        rCtxF32[l].output = &rOutP; rCtxF32[l].outputSize = size2D(F_32, 1u, nExp);
+        rCtxF32[l].weight = (NnByte *)rwF32[l].data(); rCtxF32[l].weightSize = size2D(F_32, dim, nExp);
+        rCtxF32[l].isMatmul = true;
+
+        rCtxF16[l] = rCtxF32[l]; rCtxF16[l].weight = (NnByte *)rwF16[l].data();
+        rCtxQ80[l] = rCtxF32[l]; rCtxQ80[l].weight = (NnByte *)rwQ80[l].data();
+    }
+    setenv("DLLAMA_ROUTER_F16", "1", 1); unsetenv("DLLAMA_ROUTER_Q80");
+    for (NnUint l = 0; l < nLayers; l++) repackWeightIfPossible(&rCtxF16[l]);
+    setenv("DLLAMA_ROUTER_Q80", "1", 1); unsetenv("DLLAMA_ROUTER_F16");
+    for (NnUint l = 0; l < nLayers; l++) repackWeightIfPossible(&rCtxQ80[l]);
+    unsetenv("DLLAMA_ROUTER_Q80");
+
+    NnCpuOpForward mmF32 = getCpuOpForward(OP_MATMUL, F32_F32_F32);
+    double msRF32 = benchPass([&](NnUint t) { for (NnUint l = 0; l < nLayers; l++) mmF32(nThreads, t, 1u, &rCtxF32[l]); }, 5);
+    double msRF16 = benchPass([&](NnUint t) { for (NnUint l = 0; l < nLayers; l++) mmF32(nThreads, t, 1u, &rCtxF16[l]); }, 5);
+    double msRQ80 = benchPass([&](NnUint t) { for (NnUint l = 0; l < nLayers; l++) mmF32(nThreads, t, 1u, &rCtxQ80[l]); }, 5);
+    printf("[BENCH] 40x Router (5120->384, 16T): F32=%.2f ms (315 MB) | F16=%.2f ms (157 MB) | Q80=%.2f ms (84 MB)\n",
+        msRF32, msRF16, msRQ80);
+
+    // 3. Benchmark 80 x HC_PRE_NORM_CAST (20480 -> 5120 Q80)
+    std::vector<float> normW(dim, 1.0f);
+    std::vector<NnBlockQ80> outQ(dim / 32u);
+    NnByte *outQP = (NnByte *)outQ.data();
+    NnByte *mixBufs[1] = { (NnByte *)hcOutQ80.data() };
+    NnDsv4HcPreNormCastOpConfig pnCfg{ 0u, ~0u, hc, 0u, 1e-20f };
+    NnCpuOpContext pnCtx; std::memset(&pnCtx, 0, sizeof(pnCtx));
+    pnCtx.opConfig = &pnCfg; pnCtx.nBatches = 1u; pnCtx.buffers = mixBufs;
+    pnCtx.input = &inP; pnCtx.inputSize = size2D(F_32, 1u, hcDim);
+    pnCtx.output = &outQP; pnCtx.outputSize = size2D(F_Q80, 1u, dim);
+    pnCtx.weight = (NnByte *)normW.data(); pnCtx.weightSize = size1D(F_32, dim);
+    getCpuOpForwardInit(OP_DSV4_HC_PRE_NORM_CAST, F32_F32_Q80)(&pnCtx);
+    NnCpuOpForward pnFn = getCpuOpForward(OP_DSV4_HC_PRE_NORM_CAST, F32_F32_Q80);
+    double msPre = benchPass([&](NnUint t) { for (NnUint l = 0; l < 80u; l++) pnFn(nThreads, t, 1u, &pnCtx); }, 10);
+    printf("[BENCH] 80x Fused HC_PRE_NORM_CAST (20480->5120 Q80, 16T): %.2f ms\n", msPre);
+}
+
 int main() {
     initQuants();
     testModelAndOpRegistry();
@@ -537,6 +675,7 @@ int main() {
     testRopeAndSwa();
     testMoeSwigluEngram();
     testEndToEndSyntheticModel();
+    if (std::getenv("DSV41_BENCH") != nullptr) benchDsv41Fusions();
     printf("ALL DEEPSEEK-V4.1 TESTS PASSED!\n");
     return 0;
 }

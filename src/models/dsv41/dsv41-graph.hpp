@@ -106,8 +106,7 @@ struct Dsv41LlmGraph : public LlmGraph {
     NnSize3D tokenEmbeddingSize;
     NnSize3D engramTokenMapSize;
     NnSize3D engramGateSize;
-    NnSize3D hcFnSize;
-    NnSize3D hcSinkhornWeightSize;
+    NnSize3D hcMixesWeightSize;
     NnSize3D rmsNormSize;
     NnSize3D qANormSize;
     NnSize3D kvNormSize;
