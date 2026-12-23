@@ -100,8 +100,9 @@ static void inference(AppInferenceContext *context) {
         context->args->specDraft = QWEN4_REPLAY_DEPTH - 1u;
         printf("⚠️ Speculative drafting limited to %u tokens for this model\n", context->args->specDraft);
     }
-    if ((context->args->specDraft > 0u || logitsArgmaxEnabled()) && context->args->temperature == 0.0f) {
-        // Prompt-lookup speculative decoding (greedy): propose the tokens that followed the latest earlier
+    if (context->args->specDraft > 0u || (logitsArgmaxEnabled() && context->args->temperature == 0.0f) ||
+        (logitsTopKCount() > 0u && context->args->temperature == 0.0f)) {
+        // Speculative decoding (greedy or sampled): propose tokens (lookup / MTP), verify in one batch.
         // occurrence of the last n tokens, verify them in one batch, keep the prefix the model agrees with.
         const NnUint vocab = context->header->vocabSize;
         std::vector<int> hist(inputTokens, inputTokens + nInputTokens); // hist[i] = token at position i
@@ -114,7 +115,9 @@ static void inference(AppInferenceContext *context) {
             mtpDraft = std::min(mtpDraft, context->args->specDraft);
         }
         std::vector<int> draft;
-        const bool compactLogits = logitsArgmaxEnabled() && context->network != nullptr;
+        const bool compactLogits = (logitsArgmaxEnabled() || logitsTopKCount() > 0u) && context->network != nullptr;
+        const NnUint topKLogits = (!logitsArgmaxEnabled() && context->network != nullptr) ? logitsTopKCount() : 0u;
+        const bool isGreedy = context->args->temperature == 0.0f;
         const NnUint nNodes = context->network != nullptr ? context->network->nSockets + 1u : 1u;
         float argmaxMargin = 0.0f; // best logit minus second best of the last argmax() call
         auto argmax = [&](NnUint row) {
@@ -166,6 +169,14 @@ static void inference(AppInferenceContext *context) {
             }
             argmaxMargin = bestValue - second;
             return (int)best;
+        };
+        auto pick = [&](NnUint row) -> int {
+            if (isGreedy)
+                return argmax(row);
+            float *rowLogits = context->inference->outputPipe + (NnSize)row * vocab;
+            if (topKLogits > 0u)
+                return context->sampler->sampleDistributedTopK(rowLogits, nNodes, topKLogits);
+            return context->sampler->sample(rowLogits);
         };
         // a draft token is kept only when the draft block is this sure of it (logit gap to the runner-up)
         const float mtpMinMargin = std::getenv("DLLAMA_MTP_MARGIN") ? (float)std::atof(std::getenv("DLLAMA_MTP_MARGIN")) : 1.5f;
@@ -262,13 +273,13 @@ static void inference(AppInferenceContext *context) {
             }
             std::string text;
             NnUint a = 0u;
-            int next = argmax(0u);
+            int next = pick(0u);
             for (;;) {
                 char *piece = context->tokenizer->decode(next);
                 text += piece == nullptr ? "~" : piece;
                 if (a < draft.size() && draft[a] == next) {
                     a++;
-                    next = argmax(a);
+                    next = pick(a);
                     continue;
                 }
                 break;
@@ -320,7 +331,10 @@ static void inference(AppInferenceContext *context) {
         context->inference->setToken(0, token);
         context->inference->forward();
 
-        token = context->sampler->sample(context->inference->outputPipe);
+        if (context->network != nullptr && logitsTopKCount() > 0u)
+            token = context->sampler->sampleDistributedTopK(context->inference->outputPipe, context->network->nSockets + 1u, logitsTopKCount());
+        else
+            token = context->sampler->sample(context->inference->outputPipe);
 
         char *piece = context->tokenizer->decode(token);
 
@@ -495,6 +509,9 @@ static void chat(AppInferenceContext *context) {
             context->inference->setToken(0, token);
             context->inference->forward();
 
+            if (context->network != nullptr && logitsTopKCount() > 0u)
+            token = context->sampler->sampleDistributedTopK(context->inference->outputPipe, context->network->nSockets + 1u, logitsTopKCount());
+        else
             token = context->sampler->sample(context->inference->outputPipe);
 
             char *piece = context->tokenizer->decode(token);

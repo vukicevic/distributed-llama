@@ -1882,7 +1882,20 @@ void repackWeightIfPossible(NnCpuOpContext *context) {
     if (context->isIndexer && context->weightSize.floatType == F_32 && !envSet("DLLAMA_INDEXER_F32")) {
         const NnQwen4IndexerOpConfig *cfg = (const NnQwen4IndexerOpConfig *)context->opConfig;
         const NnSize dim = context->inputSize.x;
-        const NnSize projElems = ((NnSize)cfg->nHeads + 1u) * cfg->headDim * dim;
+        const NnSize nProjRows = ((NnSize)cfg->nHeads + 1u) * cfg->headDim;
+        if (!envSet("DLLAMA_INDEXER_F16") && dim % Q80_BLOCK_SIZE == 0u) {
+            const NnUint nb = (NnUint)(dim / Q80_BLOCK_SIZE);
+            const float *src = (const float *)context->weight;
+            NnBlockQ80 *dst = (NnBlockQ80 *)context->weight;
+            std::vector<NnBlockQ80> rowTmp(nb);
+            for (NnSize r = 0; r < nProjRows; r++) {
+                quantizeF32toQ80(&src[r * dim], rowTmp.data(), (NnUint)dim, 1u, 0u);
+                std::memcpy(&dst[r * nb], rowTmp.data(), (NnSize)nb * sizeof(NnBlockQ80));
+            }
+            context->weightQ80 = true;
+            return;
+        }
+        const NnSize projElems = nProjRows * dim;
         const float *src = (const float *)context->weight;
         std::uint16_t *dst = (std::uint16_t *)context->weight;
         for (NnSize i = 0; i < projElems; i++) {
@@ -3099,6 +3112,14 @@ static void multiHeadAttSplitBatchedDense_F32(NnUint nThreads, NnUint threadInde
         }
 
         if (len > 0u) {
+            const NnUint nGroupH = h1 - h0;
+            float localScoresBuf[8192];
+            const bool useLocal = ((NnSize)batchSize * nGroupH * len <= 8192u);
+            auto scorePtr = [&](NnUint b, NnUint h) -> float * {
+                return useLocal
+                    ? &localScoresBuf[((NnSize)b * nGroupH + (h - h0)) * len]
+                    : &att[((NnSize)b * nH + h) * config->seqLen + tStart];
+            };
             float kvTmp[512];
 #if defined(__AVX2__) && defined(__F16C__)
             const std::uint16_t *hK16 = config->kvF16 ? ((const std::uint16_t *)keyCache + (NnSize)kvIndex * config->seqLen * hd) : nullptr;
@@ -3127,7 +3148,7 @@ static void multiHeadAttSplitBatchedDense_F32(NnUint nThreads, NnUint threadInde
                     const float *qRow = &query[(NnSize)b * config->qSliceD0];
                     for (NnUint h = h0; h < h1; h++) {
                         const float sc = dotProduct_F32(&qRow[h * hd], kVec, hd) * scale;
-                        att[((NnSize)b * nH + h) * config->seqLen + t] = sc;
+                        scorePtr(b, h)[idx] = sc;
                         if (sc > mLocal[b][h - h0]) mLocal[b][h - h0] = sc;
                     }
                 }
@@ -3140,7 +3161,7 @@ static void multiHeadAttSplitBatchedDense_F32(NnUint nThreads, NnUint threadInde
                 const NnUint bLen = bEnd - tStart;
                 for (NnUint h = h0; h < h1; h++) {
                     float *p = &alignedBase[((NnSize)b * ATT_SPLIT_MAX_THREADS + threadIndex) * nH * stride + h * stride];
-                    float *scores = &att[((NnSize)b * nH + h) * config->seqLen + tStart];
+                    float *scores = scorePtr(b, h);
                     p[0] = mLocal[b][h - h0];
                     p[1] = attWeightsLen(scores, bLen, p[0]);
                 }
@@ -3150,22 +3171,26 @@ static void multiHeadAttSplitBatchedDense_F32(NnUint nThreads, NnUint threadInde
             for (NnUint idx = 0u; idx < len; idx++) {
                 const NnUint t = tStart + idx;
                 const float *vVec = nullptr;
-#if defined(__AVX2__) && defined(__F16C__)
-                if (config->kvF16) {
-                    const std::uint16_t *v16 = &hV16[(NnSize)t * hd];
-                    for (NnUint i = 0u; i < hd; i += 8u)
-                        _mm256_storeu_ps(&kvTmp[i], _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&v16[i])));
-                    vVec = kvTmp;
-                } else
-#endif
-                {
-                    vVec = &hV32[(NnSize)t * config->kvDim0];
-                }
+                bool vLoaded = false;
                 for (NnUint b = 0u; b < batchSize; b++) {
                     if (t >= rowLen[b]) continue;
                     for (NnUint h = h0; h < h1; h++) {
-                        const float w = att[((NnSize)b * nH + h) * config->seqLen + t];
+                        const float w = scorePtr(b, h)[idx];
                         if (w == 0.0f) continue;
+                        if (!vLoaded) {
+#if defined(__AVX2__) && defined(__F16C__)
+                            if (config->kvF16) {
+                                const std::uint16_t *v16 = &hV16[(NnSize)t * hd];
+                                for (NnUint i = 0u; i < hd; i += 8u)
+                                    _mm256_storeu_ps(&kvTmp[i], _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&v16[i])));
+                                vVec = kvTmp;
+                            } else
+#endif
+                            {
+                                vVec = &hV32[(NnSize)t * config->kvDim0];
+                            }
+                            vLoaded = true;
+                        }
                         float *acc = &alignedBase[((NnSize)b * ATT_SPLIT_MAX_THREADS + threadIndex) * nH * stride + h * stride + 2];
                         NnUint i = 0u;
 #if defined(__AVX2__)
@@ -3250,12 +3275,37 @@ struct Qwen4IdxBarrier {
 };
 
 // Batched sparse split-K attention for small batches (MTP verification above 2051 tokens):
-// builds the sorted union of selected positions across the batch (adjacent tokens share ~90-95%
-// of top-512 pools), then reads each KV vector ONCE across all rows needing it.
+// merges at 4-token pool granularity (4x fewer merge ops), keeps scores in L1 stack buffer
+// (zero cold att buffer touches), and reads each unique KV vector ONCE across all rows.
+struct SparseSpan {
+    NnUint startPos;
+    std::uint16_t count;
+    std::uint16_t mask;
+};
 static Qwen4IdxBarrier gSparseAttBar;
-static std::vector<NnUint> gSparseUnionPos;
-static std::vector<std::uint16_t> gSparseUnionMask;
-static NnUint gSparseUnionLen = 0u;
+static std::vector<SparseSpan> gSparseSpans;
+static NnUint gSparseSpanLen = 0u;
+
+static inline float dotProductFast_F32(const float *a, const float *b, NnUint n) {
+#if defined(__AVX2__)
+    __m256 u0 = _mm256_setzero_ps(), u1 = _mm256_setzero_ps();
+    __m256 u2 = _mm256_setzero_ps(), u3 = _mm256_setzero_ps();
+    NnUint i = 0u;
+    for (; i + 32u <= n; i += 32u) {
+        u0 = _mm256_fmadd_ps(_mm256_loadu_ps(&a[i]),       _mm256_loadu_ps(&b[i]),       u0);
+        u1 = _mm256_fmadd_ps(_mm256_loadu_ps(&a[i + 8u]),  _mm256_loadu_ps(&b[i + 8u]),  u1);
+        u2 = _mm256_fmadd_ps(_mm256_loadu_ps(&a[i + 16u]), _mm256_loadu_ps(&b[i + 16u]), u2);
+        u3 = _mm256_fmadd_ps(_mm256_loadu_ps(&a[i + 24u]), _mm256_loadu_ps(&b[i + 24u]), u3);
+    }
+    for (; i + 8u <= n; i += 8u)
+        u0 = _mm256_fmadd_ps(_mm256_loadu_ps(&a[i]), _mm256_loadu_ps(&b[i]), u0);
+    float s = horizontalSum_avx2(_mm256_add_ps(_mm256_add_ps(u0, u1), _mm256_add_ps(u2, u3)));
+    for (; i < n; i++) s += a[i] * b[i];
+    return s;
+#else
+    return dotProduct_F32(a, b, n);
+#endif
+}
 
 static void multiHeadAttSplitBatchedSparse_F32(NnUint nThreads, NnUint threadIndex, NnUint batchSize,
     NnCpuOpContext *context, const NnMultiHeadAttOpConfig *config,
@@ -3269,7 +3319,6 @@ static void multiHeadAttSplitBatchedSparse_F32(NnUint nThreads, NnUint threadInd
     const NnUint kvMul = config->nHeads / config->nKvHeads;
     const float scale = 1.0f / sqrtf((float)hd);
 
-    // Thread 0 builds sorted union (pos, rowMask) via k-way merge of the batch rows sorted lists.
     if (threadIndex == 0u) {
         NnUint curs[ATT_SPLIT_MAX_ROWS];
         NnUint lens[ATT_SPLIT_MAX_ROWS];
@@ -3287,11 +3336,9 @@ static void multiHeadAttSplitBatchedSparse_F32(NnUint nThreads, NnUint threadInd
             }
             totalCap += lens[b];
         }
-        if (gSparseUnionPos.size() < totalCap) {
-            gSparseUnionPos.resize(totalCap);
-            gSparseUnionMask.resize(totalCap);
-        }
-        NnUint uLen = 0u;
+        if (gSparseSpans.size() < totalCap)
+            gSparseSpans.resize(totalCap);
+        NnUint sLen = 0u;
         while (true) {
             NnUint minPos = UINT32_MAX;
             for (NnUint b = 0u; b < batchSize; b++) {
@@ -3302,35 +3349,44 @@ static void multiHeadAttSplitBatchedSparse_F32(NnUint nThreads, NnUint threadInd
             }
             if (minPos == UINT32_MAX) break;
             std::uint16_t mask = 0u;
+            bool allPool4 = (minPos % 4u == 0u);
             for (NnUint b = 0u; b < batchSize; b++) {
                 if (curs[b] < lens[b]) {
                     const NnUint p = lists[b] != nullptr ? (NnUint)lists[b][curs[b]] : curs[b];
                     if (p == minPos) {
                         mask |= (std::uint16_t)(1u << b);
-                        curs[b]++;
+                        if (allPool4) {
+                            if (curs[b] + 4u > lens[b]) allPool4 = false;
+                            else if (lists[b] != nullptr && (NnUint)lists[b][curs[b] + 3u] != minPos + 3u) allPool4 = false;
+                        }
+                    } else if (allPool4 && p < minPos + 4u) {
+                        allPool4 = false;
                     }
                 }
             }
-            gSparseUnionPos[uLen] = minPos;
-            gSparseUnionMask[uLen] = mask;
-            uLen++;
+            const NnUint step = allPool4 ? 4u : 1u;
+            for (NnUint b = 0u; b < batchSize; b++) {
+                if (mask & (1u << b)) curs[b] += step;
+            }
+            gSparseSpans[sLen++] = SparseSpan{minPos, (std::uint16_t)step, mask};
         }
-        gSparseUnionLen = uLen;
+        gSparseSpanLen = sLen;
     }
 
     gSparseAttBar.wait(nThreads);
 
-    const NnUint uLen = gSparseUnionLen;
-    const NnUint *uPos = gSparseUnionPos.data();
-    const std::uint16_t *uMask = gSparseUnionMask.data();
+    const NnUint sLen = gSparseSpanLen;
+    const SparseSpan *spans = gSparseSpans.data();
 
-    SPLIT_THREADS(tStart, tEnd, uLen, nThreads, threadIndex);
-    const NnUint len = tEnd > tStart ? tEnd - tStart : 0u;
+    SPLIT_THREADS(sStart, sEnd, sLen, nThreads, threadIndex);
+    NnUint localMaxTok = 0u;
+    for (NnUint si = sStart; si < sEnd; si++) localMaxTok += spans[si].count;
 
     for (NnUint h0 = 0u; h0 < nH; ) {
         const NnUint kvIndex = h0 / kvMul;
         NnUint h1 = h0 + 1u;
         while (h1 < nH && h1 / kvMul == kvIndex) h1++;
+        const NnUint nGroupH = h1 - h0;
 
         float mLocal[ATT_SPLIT_MAX_ROWS][32];
         NnUint bCnt[ATT_SPLIT_MAX_ROWS];
@@ -3345,7 +3401,15 @@ static void multiHeadAttSplitBatchedSparse_F32(NnUint nThreads, NnUint threadInd
             }
         }
 
-        if (len > 0u) {
+        if (localMaxTok > 0u) {
+            float localScoresBuf[8192];
+            const bool useLocal = ((NnSize)batchSize * nGroupH * localMaxTok <= 8192u);
+            const NnSize attBaseOff = (NnSize)sStart * 4u;
+            auto scorePtr = [&](NnUint b, NnUint h) -> float * {
+                return useLocal
+                    ? &localScoresBuf[((NnSize)b * nGroupH + (h - h0)) * localMaxTok]
+                    : &att[((NnSize)b * nH + h) * config->seqLen + attBaseOff];
+            };
             float kvTmp[512];
 #if defined(__AVX2__) && defined(__F16C__)
             const std::uint16_t *hK16 = config->kvF16 ? ((const std::uint16_t *)keyCache + (NnSize)kvIndex * config->seqLen * hd) : nullptr;
@@ -3354,88 +3418,97 @@ static void multiHeadAttSplitBatchedSparse_F32(NnUint nThreads, NnUint threadInd
             const float *hK32 = config->kvF16 ? nullptr : &keyCache[kvIndex * hd];
             const float *hV32 = config->kvF16 ? nullptr : &valueCache[kvIndex * hd];
 
-            // Pass 1: load each unique K[t] ONCE, dot against all (b, h) selecting it
-            for (NnUint idx = 0u; idx < len; idx++) {
-                const NnUint t = uPos[tStart + idx];
-                const std::uint16_t mask = uMask[tStart + idx];
-                const float *kVec = nullptr;
+            for (NnUint si = sStart; si < sEnd; si++) {
+                const NnUint basePos = spans[si].startPos;
+                const NnUint cnt = spans[si].count;
+                const std::uint16_t mask = spans[si].mask;
+                for (NnUint c = 0u; c < cnt; c++) {
+                    const NnUint t = basePos + c;
+                    const float *kVec = nullptr;
 #if defined(__AVX2__) && defined(__F16C__)
-                if (config->kvF16) {
-                    const std::uint16_t *k16 = &hK16[(NnSize)t * hd];
-                    for (NnUint i = 0u; i < hd; i += 8u)
-                        _mm256_storeu_ps(&kvTmp[i], _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&k16[i])));
-                    kVec = kvTmp;
-                } else
+                    if (config->kvF16) {
+                        const std::uint16_t *k16 = &hK16[(NnSize)t * hd];
+                        for (NnUint i = 0u; i < hd; i += 8u)
+                            _mm256_storeu_ps(&kvTmp[i], _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&k16[i])));
+                        kVec = kvTmp;
+                    } else
 #endif
-                {
-                    kVec = &hK32[(NnSize)t * config->kvDim0];
-                }
-                for (NnUint b = 0u; b < batchSize; b++) {
-                    if (!(mask & (1u << b))) continue;
-                    const NnUint slot = bCnt[b]++;
-                    const float *qRow = &query[(NnSize)b * config->qSliceD0];
-                    for (NnUint h = h0; h < h1; h++) {
-                        const float sc = dotProduct_F32(&qRow[h * hd], kVec, hd) * scale;
-                        att[((NnSize)b * nH + h) * config->seqLen + tStart + slot] = sc;
-                        if (sc > mLocal[b][h - h0]) mLocal[b][h - h0] = sc;
+                    {
+                        kVec = &hK32[(NnSize)t * config->kvDim0];
+                    }
+                    std::uint16_t m = mask;
+                    while (m) {
+                        const NnUint b = (NnUint)__builtin_ctz(m);
+                        m &= (std::uint16_t)(m - 1u);
+                        const NnUint slot = bCnt[b]++;
+                        const float *qRow = &query[(NnSize)b * config->qSliceD0];
+                        for (NnUint h = h0; h < h1; h++) {
+                            const float sc = dotProductFast_F32(&qRow[h * hd], kVec, hd) * scale;
+                            scorePtr(b, h)[slot] = sc;
+                            if (sc > mLocal[b][h - h0]) mLocal[b][h - h0] = sc;
+                        }
                     }
                 }
             }
 
-            // Softmax weights per (b, h)
             for (NnUint b = 0u; b < batchSize; b++) {
                 if (bCnt[b] == 0u) continue;
                 for (NnUint h = h0; h < h1; h++) {
                     float *p = &alignedBase[((NnSize)b * ATT_SPLIT_MAX_THREADS + threadIndex) * nH * stride + h * stride];
-                    float *scores = &att[((NnSize)b * nH + h) * config->seqLen + tStart];
+                    float *scores = scorePtr(b, h);
                     p[0] = mLocal[b][h - h0];
                     p[1] = attWeightsLen(scores, bCnt[b], p[0]);
                 }
             }
 
-            // Pass 2: load each unique V[t] ONCE, accumulate into all (b, h) selecting it
             NnUint bCur[ATT_SPLIT_MAX_ROWS];
             for (NnUint b = 0u; b < batchSize; b++) bCur[b] = 0u;
-            for (NnUint idx = 0u; idx < len; idx++) {
-                const NnUint t = uPos[tStart + idx];
-                const std::uint16_t mask = uMask[tStart + idx];
-                const float *vVec = nullptr;
-                bool vLoaded = false;
-                for (NnUint b = 0u; b < batchSize; b++) {
-                    if (!(mask & (1u << b))) continue;
-                    const NnUint slot = bCur[b]++;
-                    for (NnUint h = h0; h < h1; h++) {
-                        const float w = att[((NnSize)b * nH + h) * config->seqLen + tStart + slot];
-                        if (w == 0.0f) continue;
-                        if (!vLoaded) {
+            for (NnUint si = sStart; si < sEnd; si++) {
+                const NnUint basePos = spans[si].startPos;
+                const NnUint cnt = spans[si].count;
+                const std::uint16_t mask = spans[si].mask;
+                for (NnUint c = 0u; c < cnt; c++) {
+                    const NnUint t = basePos + c;
+                    const float *vVec = nullptr;
+                    bool vLoaded = false;
+                    std::uint16_t m = mask;
+                    while (m) {
+                        const NnUint b = (NnUint)__builtin_ctz(m);
+                        m &= (std::uint16_t)(m - 1u);
+                        const NnUint slot = bCur[b]++;
+                        for (NnUint h = h0; h < h1; h++) {
+                            const float w = scorePtr(b, h)[slot];
+                            if (w == 0.0f) continue;
+                            if (!vLoaded) {
 #if defined(__AVX2__) && defined(__F16C__)
-                            if (config->kvF16) {
-                                const std::uint16_t *v16 = &hV16[(NnSize)t * hd];
-                                for (NnUint i = 0u; i < hd; i += 8u)
-                                    _mm256_storeu_ps(&kvTmp[i], _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&v16[i])));
-                                vVec = kvTmp;
-                            } else
+                                if (config->kvF16) {
+                                    const std::uint16_t *v16 = &hV16[(NnSize)t * hd];
+                                    for (NnUint i = 0u; i < hd; i += 8u)
+                                        _mm256_storeu_ps(&kvTmp[i], _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&v16[i])));
+                                    vVec = kvTmp;
+                                } else
 #endif
-                            {
-                                vVec = &hV32[(NnSize)t * config->kvDim0];
+                                {
+                                    vVec = &hV32[(NnSize)t * config->kvDim0];
+                                }
+                                vLoaded = true;
                             }
-                            vLoaded = true;
-                        }
-                        float *acc = &alignedBase[((NnSize)b * ATT_SPLIT_MAX_THREADS + threadIndex) * nH * stride + h * stride + 2];
-                        NnUint i = 0u;
+                            float *acc = &alignedBase[((NnSize)b * ATT_SPLIT_MAX_THREADS + threadIndex) * nH * stride + h * stride + 2];
+                            NnUint i = 0u;
 #if defined(__AVX2__)
-                        const __m256 wv = _mm256_set1_ps(w);
-                        for (; i + 32u <= hd; i += 32u) {
-                            _mm256_storeu_ps(&acc[i],       _mm256_fmadd_ps(wv, _mm256_loadu_ps(&vVec[i]),       _mm256_loadu_ps(&acc[i])));
-                            _mm256_storeu_ps(&acc[i + 8u],  _mm256_fmadd_ps(wv, _mm256_loadu_ps(&vVec[i + 8u]),  _mm256_loadu_ps(&acc[i + 8u])));
-                            _mm256_storeu_ps(&acc[i + 16u], _mm256_fmadd_ps(wv, _mm256_loadu_ps(&vVec[i + 16u]), _mm256_loadu_ps(&acc[i + 16u])));
-                            _mm256_storeu_ps(&acc[i + 24u], _mm256_fmadd_ps(wv, _mm256_loadu_ps(&vVec[i + 24u]), _mm256_loadu_ps(&acc[i + 24u])));
-                        }
-                        for (; i + 8u <= hd; i += 8u)
-                            _mm256_storeu_ps(&acc[i], _mm256_fmadd_ps(wv, _mm256_loadu_ps(&vVec[i]), _mm256_loadu_ps(&acc[i])));
+                            const __m256 wv = _mm256_set1_ps(w);
+                            for (; i + 32u <= hd; i += 32u) {
+                                _mm256_storeu_ps(&acc[i],       _mm256_fmadd_ps(wv, _mm256_loadu_ps(&vVec[i]),       _mm256_loadu_ps(&acc[i])));
+                                _mm256_storeu_ps(&acc[i + 8u],  _mm256_fmadd_ps(wv, _mm256_loadu_ps(&vVec[i + 8u]),  _mm256_loadu_ps(&acc[i + 8u])));
+                                _mm256_storeu_ps(&acc[i + 16u], _mm256_fmadd_ps(wv, _mm256_loadu_ps(&vVec[i + 16u]), _mm256_loadu_ps(&acc[i + 16u])));
+                                _mm256_storeu_ps(&acc[i + 24u], _mm256_fmadd_ps(wv, _mm256_loadu_ps(&vVec[i + 24u]), _mm256_loadu_ps(&acc[i + 24u])));
+                            }
+                            for (; i + 8u <= hd; i += 8u)
+                                _mm256_storeu_ps(&acc[i], _mm256_fmadd_ps(wv, _mm256_loadu_ps(&vVec[i]), _mm256_loadu_ps(&acc[i])));
 #endif
-                        for (; i < hd; i++)
-                            acc[i] += w * vVec[i];
+                            for (; i < hd; i++)
+                                acc[i] += w * vVec[i];
+                        }
                     }
                 }
             }
@@ -3645,11 +3718,18 @@ static void multiHeadAttForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnU
 
 // --- Qwen4 QSA Sparse Attention Indexer ---
 
+struct IdxPoolScore {
+    float s;
+    NnUint p;
+};
 static Qwen4IdxBarrier gIdxBar;
 static std::vector<float> gIdxKRaw;
 static std::vector<float> gIdxQ;
-static std::vector<float> gIdxScores;
-static std::vector<NnUint> gIdxOrder;
+static std::vector<NnBlockQ80> gIdxXQ80;
+static std::vector<float> gIdxXD;
+static std::vector<NnBlockQ80> gIdxQQ80;
+static std::vector<float> gIdxQD;
+static std::vector<IdxPoolScore> gIdxPoolScores;
 static NnUint gIdxMaxPoolsCap = 0u;
 
 static void initQwen4IndexerForward(NnCpuOpContext *context) {
@@ -3664,11 +3744,74 @@ static void initQwen4IndexerForward(NnCpuOpContext *context) {
     const NnSize qNeed = (NnSize)context->nBatches * config->nHeads * config->headDim;
     if (gIdxKRaw.size() < kNeed) gIdxKRaw.resize(kNeed);
     if (gIdxQ.size() < qNeed) gIdxQ.resize(qNeed);
+    const NnSize xNb = (NnSize)context->nBatches * (context->inputSize.x / Q80_BLOCK_SIZE + 1u);
+    if (gIdxXQ80.size() < xNb) gIdxXQ80.resize(xNb);
+    if (gIdxXD.size() < xNb) gIdxXD.resize(xNb);
+    const NnSize qNb = (NnSize)context->nBatches * config->nHeads * (config->headDim / Q80_BLOCK_SIZE + 1u);
+    if (gIdxQQ80.size() < qNb) gIdxQQ80.resize(qNb);
+    if (gIdxQD.size() < qNb) gIdxQD.resize(qNb);
     if (maxPools > gIdxMaxPoolsCap) gIdxMaxPoolsCap = maxPools;
     const NnSize sNeed = (NnSize)context->nBatches * gIdxMaxPoolsCap;
-    if (gIdxScores.size() < sNeed) gIdxScores.resize(sNeed);
-    if (gIdxOrder.size() < sNeed) gIdxOrder.resize(sNeed);
+    if (gIdxPoolScores.size() < sNeed) gIdxPoolScores.resize(sNeed);
 }
+
+#if defined(__AVX2__) && defined(__F16C__)
+static inline __m256 dotQ80BlockAcc_avx2(const NnBlockQ80 &wb, const __m256i xqv, const float xdj, const __m256i ones16, __m256 acc) {
+    const __m256i wq = _mm256_loadu_si256((const __m256i *)wb.qs);
+    const __m256i aw = _mm256_sign_epi8(wq, wq);
+    const __m256i sx = _mm256_sign_epi8(xqv, wq);
+    const __m256i s32 = _mm256_madd_epi16(_mm256_maddubs_epi16(aw, sx), ones16);
+    const float sc = CONVERT_F16_TO_F32(wb.d) * xdj;
+    return _mm256_fmadd_ps(_mm256_cvtepi32_ps(s32), _mm256_set1_ps(sc), acc);
+}
+
+static void idxMatmulRows_Q80(float *dst, const NnBlockQ80 *xQ80Base, const float *xDBase,
+    const NnUint *rowIdx, NnUint nRows, const NnBlockQ80 *wQ80,
+    NnUint outStart, NnUint outEnd, NnUint outStride, NnUint nb) {
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    NnUint r = outStart;
+    for (; r + 4u <= outEnd; r += 4u) {
+        const NnBlockQ80 *w0 = &wQ80[(NnSize)(r + 0u) * nb];
+        const NnBlockQ80 *w1 = &wQ80[(NnSize)(r + 1u) * nb];
+        const NnBlockQ80 *w2 = &wQ80[(NnSize)(r + 2u) * nb];
+        const NnBlockQ80 *w3 = &wQ80[(NnSize)(r + 3u) * nb];
+        for (NnUint s = 0u; s < nRows; s++) {
+            const NnUint rb = rowIdx != nullptr ? rowIdx[s] : s;
+            const NnBlockQ80 *xq = &xQ80Base[(NnSize)rb * nb];
+            const float *xd = &xDBase[(NnSize)rb * nb];
+            __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+            __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+            for (NnUint j = 0u; j < nb; j++) {
+                const __m256i xqv = _mm256_loadu_si256((const __m256i *)xq[j].qs);
+                const float xdj = xd[j];
+                a0 = dotQ80BlockAcc_avx2(w0[j], xqv, xdj, ones16, a0);
+                a1 = dotQ80BlockAcc_avx2(w1[j], xqv, xdj, ones16, a1);
+                a2 = dotQ80BlockAcc_avx2(w2[j], xqv, xdj, ones16, a2);
+                a3 = dotQ80BlockAcc_avx2(w3[j], xqv, xdj, ones16, a3);
+            }
+            float *o = &dst[(NnSize)s * outStride + r];
+            o[0] = horizontalSum_avx2(a0);
+            o[1] = horizontalSum_avx2(a1);
+            o[2] = horizontalSum_avx2(a2);
+            o[3] = horizontalSum_avx2(a3);
+        }
+    }
+    for (; r < outEnd; r++) {
+        const NnBlockQ80 *w0 = &wQ80[(NnSize)r * nb];
+        for (NnUint s = 0u; s < nRows; s++) {
+            const NnUint rb = rowIdx != nullptr ? rowIdx[s] : s;
+            const NnBlockQ80 *xq = &xQ80Base[(NnSize)rb * nb];
+            const float *xd = &xDBase[(NnSize)rb * nb];
+            __m256 a0 = _mm256_setzero_ps();
+            for (NnUint j = 0u; j < nb; j++) {
+                const __m256i xqv = _mm256_loadu_si256((const __m256i *)xq[j].qs);
+                a0 = dotQ80BlockAcc_avx2(w0[j], xqv, xd[j], ones16, a0);
+            }
+            dst[(NnSize)s * outStride + r] = horizontalSum_avx2(a0);
+        }
+    }
+}
+#endif
 
 static void idxMatmulRows(float *dst, const float *const *inputs, NnUint nRows,
     const void *weight, bool weightF16, NnUint outStart, NnUint outEnd, NnUint outStride, NnUint dim) {
@@ -3759,10 +3902,14 @@ static void qwen4IndexerForward_F32_F32_F32(NnUint nThreads, NnUint threadIndex,
 
     const NnSize qElems = (NnSize)qDim * dim;
     const NnSize projElems = qElems + (NnSize)headDim * dim;
+    const NnUint xNb = dim / Q80_BLOCK_SIZE;
+    const NnUint hNb = headDim / Q80_BLOCK_SIZE;
     const void *qProjW = context->weight;
-    const void *kProjW = context->weightF16
-        ? (const void *)((const std::uint16_t *)context->weight + qElems)
-        : (const void *)((const float *)context->weight + qElems);
+    const void *kProjW = context->weightQ80
+        ? (const void *)((const NnBlockQ80 *)context->weight + (NnSize)qDim * xNb)
+        : (context->weightF16
+            ? (const void *)((const std::uint16_t *)context->weight + qElems)
+            : (const void *)((const float *)context->weight + qElems));
     const float *qNormW = (const float *)context->weight + projElems;
     const float *kNormW = qNormW + headDim;
 
@@ -3791,7 +3938,6 @@ static void qwen4IndexerForward_F32_F32_F32(NnUint nThreads, NnUint threadIndex,
         }
     }
 
-    // Fast path when no row needs sparse selection and no pool completes: write k_raw directly into ring, zero spin-barrier!
     if (nSparse == 0u) {
         bool anyPoolComplete = false;
         for (NnUint b = 0u; b < batchSize; b++) {
@@ -3803,9 +3949,24 @@ static void qwen4IndexerForward_F32_F32_F32(NnUint nThreads, NnUint threadIndex,
         if (!anyPoolComplete) {
             SPLIT_THREADS(kStart, kEnd, headDim, nThreads, threadIndex);
             if (kEnd > kStart) {
-                for (NnUint b = 0u; b < batchSize; b++) {
-                    const float *inp1[1] = { allInputs[b] };
-                    idxMatmulRows(&kRawRing[(NnSize)(posArr[b] % ringSize) * headDim], inp1, 1u, kProjW, context->weightF16, kStart, kEnd, headDim, dim);
+#if defined(__AVX2__) && defined(__F16C__)
+                if (context->weightQ80) {
+                    NnBlockQ80 xqLocal[256];
+                    float xdLocal[256];
+                    assert(xNb <= 256u);
+                    for (NnUint b = 0u; b < batchSize; b++) {
+                        quantizeF32toQ80(allInputs[b], xqLocal, dim, 1u, 0u);
+                        for (NnUint j = 0u; j < xNb; j++) xdLocal[j] = CONVERT_F16_TO_F32(xqLocal[j].d);
+                        idxMatmulRows_Q80(&kRawRing[(NnSize)(posArr[b] % ringSize) * headDim],
+                            xqLocal, xdLocal, nullptr, 1u, (const NnBlockQ80 *)kProjW, kStart, kEnd, headDim, xNb);
+                    }
+                } else
+#endif
+                {
+                    for (NnUint b = 0u; b < batchSize; b++) {
+                        const float *inp1[1] = { allInputs[b] };
+                        idxMatmulRows(&kRawRing[(NnSize)(posArr[b] % ringSize) * headDim], inp1, 1u, kProjW, context->weightF16, kStart, kEnd, headDim, dim);
+                    }
                 }
             }
             if (threadIndex == 0u && !config->kvOnly) {
@@ -3816,15 +3977,40 @@ static void qwen4IndexerForward_F32_F32_F32(NnUint nThreads, NnUint threadIndex,
         }
     }
 
+#if defined(__AVX2__) && defined(__F16C__)
+    if (context->weightQ80) {
+        for (NnUint b = threadIndex; b < batchSize; b += nThreads) {
+            NnBlockQ80 *xq = &gIdxXQ80[(NnSize)b * xNb];
+            float *xd = &gIdxXD[(NnSize)b * xNb];
+            quantizeF32toQ80(allInputs[b], xq, dim, 1u, 0u);
+            for (NnUint j = 0u; j < xNb; j++) xd[j] = CONVERT_F16_TO_F32(xq[j].d);
+        }
+        gIdxBar.wait(nThreads);
+        {
+            SPLIT_THREADS(kStart, kEnd, headDim, nThreads, threadIndex);
+            if (kEnd > kStart)
+                idxMatmulRows_Q80(gIdxKRaw.data(), gIdxXQ80.data(), gIdxXD.data(), nullptr, batchSize,
+                    (const NnBlockQ80 *)kProjW, kStart, kEnd, headDim, xNb);
+        }
+        if (nSparse > 0u) {
+            SPLIT_THREADS(qStart, qEnd, qDim, nThreads, threadIndex);
+            if (qEnd > qStart)
+                idxMatmulRows_Q80(gIdxQ.data(), gIdxXQ80.data(), gIdxXD.data(), sparseRow, nSparse,
+                    (const NnBlockQ80 *)qProjW, qStart, qEnd, qDim, xNb);
+        }
+    } else
+#endif
     {
-        SPLIT_THREADS(kStart, kEnd, headDim, nThreads, threadIndex);
-        if (kEnd > kStart)
-            idxMatmulRows(gIdxKRaw.data(), allInputs, batchSize, kProjW, context->weightF16, kStart, kEnd, headDim, dim);
-    }
-    if (nSparse > 0u) {
-        SPLIT_THREADS(qStart, qEnd, qDim, nThreads, threadIndex);
-        if (qEnd > qStart)
-            idxMatmulRows(gIdxQ.data(), sparseInputs, nSparse, qProjW, context->weightF16, qStart, qEnd, qDim, dim);
+        {
+            SPLIT_THREADS(kStart, kEnd, headDim, nThreads, threadIndex);
+            if (kEnd > kStart)
+                idxMatmulRows(gIdxKRaw.data(), allInputs, batchSize, kProjW, context->weightF16, kStart, kEnd, headDim, dim);
+        }
+        if (nSparse > 0u) {
+            SPLIT_THREADS(qStart, qEnd, qDim, nThreads, threadIndex);
+            if (qEnd > qStart)
+                idxMatmulRows(gIdxQ.data(), sparseInputs, nSparse, qProjW, context->weightF16, qStart, qEnd, qDim, dim);
+        }
     }
 
     gIdxBar.wait(nThreads);
@@ -3847,7 +4033,10 @@ static void qwen4IndexerForward_F32_F32_F32(NnUint nThreads, NnUint threadIndex,
                 idxRmsNormRope(pooledTmp, kNormW, &ropeCache[(NnSize)firstPos * ropeCfg->size.x],
                     headDim, config->rotaryDim, config->epsilon, 1.0f);
 #if defined(__AVX2__) && defined(__F16C__)
-                if (config->pooledF16) {
+                if (config->pooledF16 == 2u) {
+                    NnBlockQ80 *dstQ = (NnBlockQ80 *)pooledKCache + (NnSize)poolIdx * hNb;
+                    quantizeF32toQ80(pooledTmp, dstQ, headDim, 1u, 0u);
+                } else if (config->pooledF16 == 1u) {
                     std::uint16_t *dst16 = (std::uint16_t *)pooledKCache + (NnSize)poolIdx * headDim;
                     for (NnUint i = 0u; i < headDim; i += 8u)
                         _mm_storeu_si128((__m128i *)&dst16[i], _mm256_cvtps_ph(_mm256_loadu_ps(&pooledTmp[i]), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
@@ -3877,67 +4066,118 @@ static void qwen4IndexerForward_F32_F32_F32(NnUint nThreads, NnUint threadIndex,
         float *qh = &gIdxQ[((NnSize)s * nHeads + h) * headDim];
         idxRmsNormRope(qh, qNormW, &ropeCache[(NnSize)pos * ropeCfg->size.x],
             headDim, config->rotaryDim, config->epsilon, invSqrtDim);
+#if defined(__AVX2__) && defined(__F16C__)
+        if (config->pooledF16 == 2u) {
+            NnBlockQ80 *qq = &gIdxQQ80[(NnSize)idx * hNb];
+            float *qd = &gIdxQD[(NnSize)idx * hNb];
+            quantizeF32toQ80(qh, qq, headDim, 1u, 0u);
+            for (NnUint j = 0u; j < hNb; j++) qd[j] = CONVERT_F16_TO_F32(qq[j].d);
+        }
+#endif
     }
 
     gIdxBar.wait(nThreads);
 
     {
         SPLIT_THREADS(pStart, pEnd, maxNPool, nThreads, threadIndex);
-        float kTmp[512];
-        for (NnUint p = pStart; p < pEnd; p++) {
-            const float *kp = nullptr;
 #if defined(__AVX2__) && defined(__F16C__)
-            if (config->pooledF16) {
-                const std::uint16_t *src16 = (const std::uint16_t *)pooledKCache + (NnSize)p * headDim;
-                for (NnUint i = 0u; i < headDim; i += 8u)
-                    _mm256_storeu_ps(&kTmp[i], _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&src16[i])));
-                kp = kTmp;
-            } else
-#endif
-            {
-                kp = (const float *)pooledKCache + (NnSize)p * headDim;
-            }
-            for (NnUint s = 0u; s < nSparse; s++) {
-                if (p >= sparseNPool[s]) continue;
-                const float *qs = &gIdxQ[(NnSize)s * qDim];
-                float score = 0.0f;
-#if defined(__AVX2__)
-                if (nHeads == 4u && headDim % 16u == 0u) {
-                    const float *q0 = qs;
-                    const float *q1 = qs + headDim;
-                    const float *q2 = qs + 2u * headDim;
-                    const float *q3 = qs + 3u * headDim;
-                    __m256 a0 = _mm256_setzero_ps(), b0 = _mm256_setzero_ps();
-                    __m256 a1 = _mm256_setzero_ps(), b1 = _mm256_setzero_ps();
-                    __m256 a2 = _mm256_setzero_ps(), b2 = _mm256_setzero_ps();
-                    __m256 a3 = _mm256_setzero_ps(), b3 = _mm256_setzero_ps();
-                    for (NnUint i = 0u; i < headDim; i += 16u) {
-                        const __m256 ka = _mm256_loadu_ps(&kp[i]);
-                        const __m256 kb = _mm256_loadu_ps(&kp[i + 8u]);
-                        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(&q0[i]), ka, a0);
-                        b0 = _mm256_fmadd_ps(_mm256_loadu_ps(&q0[i + 8u]), kb, b0);
-                        a1 = _mm256_fmadd_ps(_mm256_loadu_ps(&q1[i]), ka, a1);
-                        b1 = _mm256_fmadd_ps(_mm256_loadu_ps(&q1[i + 8u]), kb, b1);
-                        a2 = _mm256_fmadd_ps(_mm256_loadu_ps(&q2[i]), ka, a2);
-                        b2 = _mm256_fmadd_ps(_mm256_loadu_ps(&q2[i + 8u]), kb, b2);
-                        a3 = _mm256_fmadd_ps(_mm256_loadu_ps(&q3[i]), ka, a3);
-                        b3 = _mm256_fmadd_ps(_mm256_loadu_ps(&q3[i + 8u]), kb, b3);
+        if (config->pooledF16 == 2u && nHeads == 4u && hNb == 4u) {
+            const __m256i ones16 = _mm256_set1_epi16(1);
+            const NnBlockQ80 *pkBase = (const NnBlockQ80 *)pooledKCache;
+            for (NnUint p = pStart; p < pEnd; p++) {
+                const NnBlockQ80 *kb = &pkBase[(NnSize)p * 4u];
+                const __m256i k0 = _mm256_loadu_si256((const __m256i *)kb[0].qs);
+                const __m256i k1 = _mm256_loadu_si256((const __m256i *)kb[1].qs);
+                const __m256i k2 = _mm256_loadu_si256((const __m256i *)kb[2].qs);
+                const __m256i k3 = _mm256_loadu_si256((const __m256i *)kb[3].qs);
+                const __m256i ak0 = _mm256_sign_epi8(k0, k0);
+                const __m256i ak1 = _mm256_sign_epi8(k1, k1);
+                const __m256i ak2 = _mm256_sign_epi8(k2, k2);
+                const __m256i ak3 = _mm256_sign_epi8(k3, k3);
+                const float kd0 = CONVERT_F16_TO_F32(kb[0].d);
+                const float kd1 = CONVERT_F16_TO_F32(kb[1].d);
+                const float kd2 = CONVERT_F16_TO_F32(kb[2].d);
+                const float kd3 = CONVERT_F16_TO_F32(kb[3].d);
+                for (NnUint s = 0u; s < nSparse; s++) {
+                    if (p >= sparseNPool[s]) continue;
+                    float score = 0.0f;
+                    const NnSize qHeadBase = (NnSize)s * 4u;
+                    for (NnUint h = 0u; h < 4u; h++) {
+                        const NnBlockQ80 *qb = &gIdxQQ80[(qHeadBase + h) * 4u];
+                        const float *qd = &gIdxQD[(qHeadBase + h) * 4u];
+                        const __m256i s0 = _mm256_madd_epi16(_mm256_maddubs_epi16(ak0, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i *)qb[0].qs), k0)), ones16);
+                        const __m256i s1 = _mm256_madd_epi16(_mm256_maddubs_epi16(ak1, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i *)qb[1].qs), k1)), ones16);
+                        const __m256i s2 = _mm256_madd_epi16(_mm256_maddubs_epi16(ak2, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i *)qb[2].qs), k2)), ones16);
+                        const __m256i s3 = _mm256_madd_epi16(_mm256_maddubs_epi16(ak3, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i *)qb[3].qs), k3)), ones16);
+                        __m256 acc = _mm256_mul_ps(_mm256_cvtepi32_ps(s0), _mm256_set1_ps(kd0 * qd[0]));
+                        acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s1), _mm256_set1_ps(kd1 * qd[1]), acc);
+                        acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s2), _mm256_set1_ps(kd2 * qd[2]), acc);
+                        acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s3), _mm256_set1_ps(kd3 * qd[3]), acc);
+                        const float d = horizontalSum_avx2(acc);
+                        if (d > 0.0f) score += d;
                     }
-                    const float d0 = horizontalSum_avx2(_mm256_add_ps(a0, b0));
-                    const float d1 = horizontalSum_avx2(_mm256_add_ps(a1, b1));
-                    const float d2 = horizontalSum_avx2(_mm256_add_ps(a2, b2));
-                    const float d3 = horizontalSum_avx2(_mm256_add_ps(a3, b3));
-                    score = (d0 > 0.0f ? d0 : 0.0f) + (d1 > 0.0f ? d1 : 0.0f)
-                          + (d2 > 0.0f ? d2 : 0.0f) + (d3 > 0.0f ? d3 : 0.0f);
+                    gIdxPoolScores[(NnSize)s * gIdxMaxPoolsCap + p] = IdxPoolScore{score, p};
+                }
+            }
+        } else
+#endif
+        {
+            float kTmp[512];
+            for (NnUint p = pStart; p < pEnd; p++) {
+                const float *kp = nullptr;
+#if defined(__AVX2__) && defined(__F16C__)
+                if (config->pooledF16 == 1u) {
+                    const std::uint16_t *src16 = (const std::uint16_t *)pooledKCache + (NnSize)p * headDim;
+                    for (NnUint i = 0u; i < headDim; i += 8u)
+                        _mm256_storeu_ps(&kTmp[i], _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)&src16[i])));
+                    kp = kTmp;
                 } else
 #endif
                 {
-                    for (NnUint h = 0u; h < nHeads; h++) {
-                        const float d = dotProduct_F32(&qs[h * headDim], kp, headDim);
-                        if (d > 0.0f) score += d;
-                    }
+                    kp = (const float *)pooledKCache + (NnSize)p * headDim;
                 }
-                gIdxScores[(NnSize)s * gIdxMaxPoolsCap + p] = score;
+                for (NnUint s = 0u; s < nSparse; s++) {
+                    if (p >= sparseNPool[s]) continue;
+                    const float *qs = &gIdxQ[(NnSize)s * qDim];
+                    float score = 0.0f;
+#if defined(__AVX2__)
+                    if (nHeads == 4u && headDim % 16u == 0u) {
+                        const float *q0 = qs;
+                        const float *q1 = qs + headDim;
+                        const float *q2 = qs + 2u * headDim;
+                        const float *q3 = qs + 3u * headDim;
+                        __m256 a0 = _mm256_setzero_ps(), b0 = _mm256_setzero_ps();
+                        __m256 a1 = _mm256_setzero_ps(), b1 = _mm256_setzero_ps();
+                        __m256 a2 = _mm256_setzero_ps(), b2 = _mm256_setzero_ps();
+                        __m256 a3 = _mm256_setzero_ps(), b3 = _mm256_setzero_ps();
+                        for (NnUint i = 0u; i < headDim; i += 16u) {
+                            const __m256 ka = _mm256_loadu_ps(&kp[i]);
+                            const __m256 kb = _mm256_loadu_ps(&kp[i + 8u]);
+                            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(&q0[i]), ka, a0);
+                            b0 = _mm256_fmadd_ps(_mm256_loadu_ps(&q0[i + 8u]), kb, b0);
+                            a1 = _mm256_fmadd_ps(_mm256_loadu_ps(&q1[i]), ka, a1);
+                            b1 = _mm256_fmadd_ps(_mm256_loadu_ps(&q1[i + 8u]), kb, b1);
+                            a2 = _mm256_fmadd_ps(_mm256_loadu_ps(&q2[i]), ka, a2);
+                            b2 = _mm256_fmadd_ps(_mm256_loadu_ps(&q2[i + 8u]), kb, b2);
+                            a3 = _mm256_fmadd_ps(_mm256_loadu_ps(&q3[i]), ka, a3);
+                            b3 = _mm256_fmadd_ps(_mm256_loadu_ps(&q3[i + 8u]), kb, b3);
+                        }
+                        const float d0 = horizontalSum_avx2(_mm256_add_ps(a0, b0));
+                        const float d1 = horizontalSum_avx2(_mm256_add_ps(a1, b1));
+                        const float d2 = horizontalSum_avx2(_mm256_add_ps(a2, b2));
+                        const float d3 = horizontalSum_avx2(_mm256_add_ps(a3, b3));
+                        score = (d0 > 0.0f ? d0 : 0.0f) + (d1 > 0.0f ? d1 : 0.0f)
+                              + (d2 > 0.0f ? d2 : 0.0f) + (d3 > 0.0f ? d3 : 0.0f);
+                    } else
+#endif
+                    {
+                        for (NnUint h = 0u; h < nHeads; h++) {
+                            const float d = dotProduct_F32(&qs[h * headDim], kp, headDim);
+                            if (d > 0.0f) score += d;
+                        }
+                    }
+                    gIdxPoolScores[(NnSize)s * gIdxMaxPoolsCap + p] = IdxPoolScore{score, p};
+                }
             }
         }
     }
@@ -3948,20 +4188,20 @@ static void qwen4IndexerForward_F32_F32_F32(NnUint nThreads, NnUint threadIndex,
         const NnUint b = sparseRow[s];
         const NnUint pos = posArr[b];
         const NnUint np = sparseNPool[s];
-        const float *sc = &gIdxScores[(NnSize)s * gIdxMaxPoolsCap];
-        NnUint *ord = &gIdxOrder[(NnSize)s * gIdxMaxPoolsCap];
-        for (NnUint p = 0u; p < np; p++) ord[p] = p;
-        std::nth_element(ord, ord + nTopPools, ord + np, [sc](NnUint a, NnUint bIdx) {
-            return sc[a] > sc[bIdx] || (sc[a] == sc[bIdx] && a < bIdx);
+        IdxPoolScore *arr = &gIdxPoolScores[(NnSize)s * gIdxMaxPoolsCap];
+        std::nth_element(arr, arr + nTopPools, arr + np, [](const IdxPoolScore &a, const IdxPoolScore &bItem) {
+            return a.s > bItem.s || (a.s == bItem.s && a.p < bItem.p);
         });
-        std::sort(ord, ord + nTopPools);
+        std::sort(arr, arr + nTopPools, [](const IdxPoolScore &a, const IdxPoolScore &bItem) {
+            return a.p < bItem.p;
+        });
 
         std::int32_t *outSel = (std::int32_t *)context->output[b];
         const NnUint nTail = (pos + 1u) % kpool;
         outSel[0] = (std::int32_t)(nTopPools * kpool + nTail);
         NnUint k = 1u;
         for (NnUint i = 0u; i < nTopPools; i++) {
-            const NnUint base = ord[i] * kpool;
+            const NnUint base = arr[i].p * kpool;
             for (NnUint m = 0u; m < kpool; m++)
                 outSel[k++] = (std::int32_t)(base + m);
         }

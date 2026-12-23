@@ -166,5 +166,6 @@ private:
 };
 
 bool logitsArgmaxEnabled();
+NnUint logitsTopKCount();
 
 #endif

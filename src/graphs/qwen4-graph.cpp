@@ -279,7 +279,12 @@ std::unique_ptr<LlmGraph> Qwen4LlmModel::buildGraph(
         ? ((NnSize)indexerNHeads * indexerHeadDim * h->dim + (NnSize)indexerHeadDim * h->dim + 2u * indexerHeadDim)
         : 0u;
 #if defined(__AVX2__) && defined(__F16C__)
-    const NnUint indexerPooledF16 = (indexerHeadDim % 8u == 0u) ? 1u : 0u;
+    const char *idxF32Env = std::getenv("DLLAMA_INDEXER_F32");
+    const char *idxF16Env = std::getenv("DLLAMA_INDEXER_F16");
+    const bool idxForceF32 = idxF32Env != nullptr && idxF32Env[0] == '1';
+    const bool idxForceF16 = idxF16Env != nullptr && idxF16Env[0] == '1';
+    const NnUint indexerPooledF16 = (!idxForceF32 && !idxForceF16 && indexerHeadDim % Q80_BLOCK_SIZE == 0u) ? 2u
+        : ((!idxForceF32 && indexerHeadDim % 8u == 0u) ? 1u : 0u);
 #else
     const NnUint indexerPooledF16 = 0u;
 #endif
@@ -395,7 +400,9 @@ std::unique_ptr<LlmGraph> Qwen4LlmModel::buildGraph(
                 }
                 if (useIndexer && idxKRawBufferIndex == UINT_MAX) {
                     idxKRawBufferIndex = nodeBuilder.addBuffer("idx_k_raw_ring", size2D(F_32, indexerRingSize, indexerHeadDim), true);
-                    const NnUint poolRowFloats = indexerPooledF16 ? (indexerHeadDim / 2u) : indexerHeadDim;
+                    const NnUint poolRowFloats = indexerPooledF16 == 2u
+                        ? (((indexerHeadDim / Q80_BLOCK_SIZE) * (NnUint)sizeof(NnBlockQ80) + 3u) / 4u)
+                        : (indexerPooledF16 == 1u ? (indexerHeadDim / 2u) : indexerHeadDim);
                     idxPooledKBufferIndex = nodeBuilder.addBuffer("idx_pooled_k", size2D(F_32, indexerMaxPools, poolRowFloats), true);
                 }
                 const NnUint localQHeads = h->nHeads / nNodes;

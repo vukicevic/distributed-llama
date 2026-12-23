@@ -25,6 +25,7 @@ public:
         this->nBatches = args->nBatches;
         this->nNodes = network != nullptr ? network->nSockets + 1u : 1u;
         this->compactLogits = logitsArgmaxEnabled() && network != nullptr;
+        this->topKLogits = (!this->compactLogits && network != nullptr) ? logitsTopKCount() : 0u;
         if (logitsArgmaxEnabled() && !greedy)
             throw std::runtime_error("DLLAMA_ARGMAX_LOGITS=1 requires --temperature 0");
         maxDraft = args->specDraft;
@@ -43,7 +44,7 @@ public:
     }
 
     // also used without drafts when the workers send compact logits, which only argmax() can read
-    bool enabled() const { return maxDraft > 0u || compactLogits; }
+    bool enabled() const { return maxDraft > 0u || compactLogits || topKLogits > 0u; }
 
     // Feeds `token` at `pos` and writes the next tokens (at least one, at most maxNew) to out.
     // The caller adds the tokens it keeps to hist.
@@ -105,6 +106,7 @@ private:
     Sampler *sampler;
     bool greedy;
     bool compactLogits;
+    NnUint topKLogits;
     NnUint nBatches;
     NnUint nNodes;
     NnUint maxDraft;
@@ -135,8 +137,9 @@ private:
     int argmax(NnUint row) {
         const NnUint vocab = header->vocabSize;
         const float *l = inference->outputPipe + (NnSize)row * vocab;
-        // with compact logits the workers sent (best value, global index, second best value) in their slices
-        const NnUint scanLen = compactLogits ? vocab / nNodes : vocab;
+        // with compact argmax or top-K logits, workers sent (bestVal, globalIdx, secondVal, ...) in their slices
+        const bool sliced = compactLogits || topKLogits > 0u;
+        const NnUint scanLen = sliced ? vocab / nNodes : vocab;
         NnUint best = 0u;
         float second = -1e30f;
         for (NnUint i = 1u; i < scanLen; i++) {
@@ -148,7 +151,7 @@ private:
             }
         }
         float bestValue = l[best];
-        if (compactLogits) {
+        if (sliced) {
             for (NnUint w = 1u; w < nNodes; w++) {
                 const float v = l[w * scanLen], idx = l[w * scanLen + 1u], s2 = l[w * scanLen + 2u];
                 if (v > bestValue) {
@@ -167,7 +170,10 @@ private:
     int pick(NnUint row) {
         if (greedy)
             return argmax(row);
-        return sampler->sample(inference->outputPipe + (NnSize)row * header->vocabSize);
+        float *rowLogits = inference->outputPipe + (NnSize)row * header->vocabSize;
+        if (topKLogits > 0u)
+            return sampler->sampleDistributedTopK(rowLogits, nNodes, topKLogits);
+        return sampler->sample(rowLogits);
     }
 };
 

@@ -1079,6 +1079,102 @@ bool logitsArgmaxEnabled() {
     return enabled;
 }
 
+// DLLAMA_TOPK_LOGITS=<K> (set on every node, e.g. 64): each worker sends only its slice's top-K
+// (value, global index) pairs sorted descending, cutting sampled (TEMP > 0) logits traffic by ~240x
+// and letting root run softmax/top-p over nNodes*K candidates instead of the full vocab.
+// Note: first 3 floats match argmax layout (bestVal, bestGlobalIdx, secondVal) so MTP argmax works identically.
+NnUint logitsTopKCount() {
+    static const NnUint k = []() -> NnUint {
+        if (logitsArgmaxEnabled()) return 0u;
+        const char *v = std::getenv("DLLAMA_TOPK_LOGITS");
+        if (v == nullptr || v[0] == 0) return 0u;
+        const int val = std::atoi(v);
+        if (val < 2) return 0u;
+        return (NnUint)std::min(val, 256);
+    }();
+    return k;
+}
+
+static void packSliceArgmax(float *slice, NnSize n, NnUint nodeIndex) {
+    NnSize best = 0;
+    float bestVal = slice[0];
+    float second = -1e30f;
+    NnSize k = 0;
+#if defined(__AVX2__)
+    if (n >= 16u) {
+        __m256 vmax = _mm256_loadu_ps(slice);
+        __m256i vidx = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+        const __m256i vstep = _mm256_set1_epi32(8);
+        __m256i vcur = vidx;
+        for (k = 8u; k + 8u <= n; k += 8u) {
+            vcur = _mm256_add_epi32(vcur, vstep);
+            const __m256 v = _mm256_loadu_ps(slice + k);
+            const __m256 cmp = _mm256_cmp_ps(v, vmax, _CMP_GT_OQ);
+            vmax = _mm256_blendv_ps(vmax, v, cmp);
+            vidx = _mm256_blendv_epi8(vidx, vcur, _mm256_castps_si256(cmp));
+        }
+        float vals[8]; int idxs[8];
+        _mm256_storeu_ps(vals, vmax);
+        _mm256_storeu_si256((__m256i *)idxs, vidx);
+        bestVal = vals[0]; best = (NnSize)idxs[0];
+        for (int t = 1; t < 8; t++) {
+            if (vals[t] > bestVal) { second = bestVal; bestVal = vals[t]; best = (NnSize)idxs[t]; }
+            else if (vals[t] > second) { second = vals[t]; }
+        }
+    }
+#endif
+    for (; k < n; k++) {
+        if (slice[k] > bestVal) { second = bestVal; bestVal = slice[k]; best = k; }
+        else if (slice[k] > second && k != best) { second = slice[k]; }
+    }
+    slice[0] = bestVal;
+    slice[1] = (float)(n * nodeIndex + best);
+    slice[2] = second;
+}
+
+static void packSliceTopK(float *slice, NnSize n, NnUint nodeIndex, NnUint topK) {
+    const NnUint K = (NnUint)std::min<NnSize>(topK, n);
+    struct Item { float v; NnUint i; };
+    Item heap[256];
+    for (NnUint i = 0u; i < K; i++)
+        heap[i] = Item{slice[i], i};
+    auto siftDown = [&](NnUint idx) {
+        while (true) {
+            NnUint l = 2u * idx + 1u;
+            if (l >= K) break;
+            NnUint smallest = l;
+            NnUint r = l + 1u;
+            if (r < K && heap[r].v < heap[l].v) smallest = r;
+            if (heap[idx].v <= heap[smallest].v) break;
+            std::swap(heap[idx], heap[smallest]);
+            idx = smallest;
+        }
+    };
+    for (int i = (int)(K / 2u) - 1; i >= 0; i--)
+        siftDown((NnUint)i);
+    float thresh = heap[0].v;
+    for (NnSize i = K; i < n; i++) {
+        const float v = slice[i];
+        if (v > thresh) {
+            heap[0] = Item{v, (NnUint)i};
+            siftDown(0u);
+            thresh = heap[0].v;
+        }
+    }
+    std::sort(heap, heap + K, [](const Item &a, const Item &b) {
+        return a.v > b.v || (a.v == b.v && a.i < b.i);
+    });
+    const NnSize base = n * nodeIndex;
+    for (NnUint j = 0u; j < K; j++) {
+        slice[2u * j] = heap[j].v;
+        slice[2u * j + 1u] = (float)(base + heap[j].i);
+    }
+    for (NnUint j = K; j < topK; j++) {
+        slice[2u * j] = -1e30f;
+        slice[2u * j + 1u] = 0.0f;
+    }
+}
+
 static void syncNodeSlices(bool onlyFromWorkerToRoot, NnNetwork *network, NnUint nodeIndex, NnUint nNodes, NnByte *buffer, NnSize nBytes, NnUint nThreads, NnUint threadIndex) {
     bool isWorker = nodeIndex != 0;
     NnUint nSockets = onlyFromWorkerToRoot && isWorker ? 1 : network->nSockets;
@@ -1091,26 +1187,18 @@ static void syncNodeSlices(bool onlyFromWorkerToRoot, NnNetwork *network, NnUint
     const unsigned long long t0 = stats ? syncNowNs() : 0u;
     unsigned long long t1 = t0;
 
-    const bool compact = onlyFromWorkerToRoot && logitsArgmaxEnabled();
-    if (compact && isWorker) {
+    const bool compactArgmax = onlyFromWorkerToRoot && logitsArgmaxEnabled();
+    const NnUint topK = (onlyFromWorkerToRoot && !compactArgmax) ? logitsTopKCount() : 0u;
+    if (isWorker && (compactArgmax || topK > 0u)) {
         float *slice = (float *)&buffer[sliceBytes * nodeIndex];
         const NnSize n = sliceBytes / sizeof(float);
-        NnSize best = 0;
-        float second = -1e30f;
-        for (NnSize i = 1; i < n; i++) {
-            if (slice[i] > slice[best]) {
-                second = slice[best];
-                best = i;
-            } else if (slice[i] > second) {
-                second = slice[i];
-            }
-        }
-        const float value = slice[best];
-        slice[0] = value;
-        slice[1] = (float)(n * nodeIndex + best);
-        slice[2] = second;
+        if (compactArgmax)
+            packSliceArgmax(slice, n, nodeIndex);
+        else
+            packSliceTopK(slice, n, nodeIndex, topK);
     }
-    const NnSize sendBytes = compact ? 3u * sizeof(float) : sliceBytes;
+    const NnSize sendBytes = compactArgmax ? (3u * sizeof(float))
+        : (topK > 0u ? (2u * topK * sizeof(float)) : sliceBytes);
 
     if (!onlyFromWorkerToRoot || isWorker) {
         NnByte *mySliceData = &buffer[sliceBytes * nodeIndex];
@@ -1207,6 +1295,7 @@ static bool syncOnBoard(NnNetwork *network, NnNetExecution *execution, NnNetConf
     NnShmBoard *board = network->board;
     const std::uint64_t round = ++network->boardRound;
     const bool compactLogits = logitsArgmaxEnabled();
+    const NnUint topKLogits = compactLogits ? 0u : logitsTopKCount();
 
     // 2-slot lock-step board: entering round r requires every node to have published r-1 (which happens only
     // after reading slot (r-2)&1 == r&1), so slot r&1 is guaranteed free without a consumed barrier.
@@ -1230,44 +1319,12 @@ static bool syncOnBoard(NnNetwork *network, NnNetExecution *execution, NnNetConf
             for (NnUint b = 0; b < batchSize; b++) {
                 NnByte *mine = &pipe[b * rowBytes + me * sliceBytes];
                 NnSize sendBytes = sliceBytes;
-                if (compactLogits) { // as in syncNodeSlices: best value, its global index, second best value
-                    float *slice = (float *)mine;
-                    const NnSize n = sliceBytes / sizeof(float);
-                    NnSize best = 0;
-                    float bestVal = slice[0];
-                    float second = -1e30f;
-                    NnSize k = 0;
-#if defined(__AVX2__)
-                    if (n >= 16u) {
-                        __m256 vmax = _mm256_loadu_ps(slice);
-                        __m256i vidx = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
-                        const __m256i vstep = _mm256_set1_epi32(8);
-                        __m256i vcur = vidx;
-                        for (k = 8u; k + 8u <= n; k += 8u) {
-                            vcur = _mm256_add_epi32(vcur, vstep);
-                            const __m256 v = _mm256_loadu_ps(slice + k);
-                            const __m256 cmp = _mm256_cmp_ps(v, vmax, _CMP_GT_OQ);
-                            vmax = _mm256_blendv_ps(vmax, v, cmp);
-                            vidx = _mm256_blendv_epi8(vidx, vcur, _mm256_castps_si256(cmp));
-                        }
-                        float vals[8]; int idxs[8];
-                        _mm256_storeu_ps(vals, vmax);
-                        _mm256_storeu_si256((__m256i *)idxs, vidx);
-                        bestVal = vals[0]; best = (NnSize)idxs[0];
-                        for (int t = 1; t < 8; t++) {
-                            if (vals[t] > bestVal) { second = bestVal; bestVal = vals[t]; best = (NnSize)idxs[t]; }
-                            else if (vals[t] > second) { second = vals[t]; }
-                        }
-                    }
-#endif
-                    for (; k < n; k++) {
-                        if (slice[k] > bestVal) { second = bestVal; bestVal = slice[k]; best = k; }
-                        else if (slice[k] > second && k != best) { second = slice[k]; }
-                    }
-                    slice[0] = bestVal;
-                    slice[1] = (float)(n * me + best);
-                    slice[2] = second;
+                if (compactLogits) {
+                    packSliceArgmax((float *)mine, sliceBytes / sizeof(float), me);
                     sendBytes = 3u * sizeof(float);
+                } else if (topKLogits > 0u) {
+                    packSliceTopK((float *)mine, sliceBytes / sizeof(float), me, topKLogits);
+                    sendBytes = 2u * topKLogits * sizeof(float);
                 }
                 std::memcpy(&shared[b * rowBytes + me * sliceBytes], mine, sendBytes);
             }
@@ -1296,7 +1353,8 @@ static bool syncOnBoard(NnNetwork *network, NnNetExecution *execution, NnNetConf
                 std::memcpy(&pipe[b * rowBytes + after], &shared[b * rowBytes + after], rowBytes - after);
             }
         } else if (me == 0u) {
-            const NnSize recvBytes = compactLogits ? 3u * sizeof(float) : sliceBytes;
+            const NnSize recvBytes = compactLogits ? (3u * sizeof(float))
+                : (topKLogits > 0u ? (2u * topKLogits * sizeof(float)) : sliceBytes);
             for (NnUint b = 0; b < batchSize; b++)
                 for (NnUint j = 1; j < nNodes; j++)
                     std::memcpy(&pipe[b * rowBytes + j * sliceBytes], &shared[b * rowBytes + j * sliceBytes], recvBytes);
@@ -1364,6 +1422,55 @@ void NnNetworkNodeSynchronizer::sync(NnUint segmentIndex, NnUint nThreads, NnUin
         if (syncConfig->syncType == SYNC_NODE_SLICES && execution->batchSize > 1u && !perRow) {
             syncNodeSlicesBatched(network, nodeConfig->nodeIndex, netConfig->nNodes, pipe, batchBytes,
                 execution->batchSize, nThreads, threadIndex);
+            continue;
+        }
+        if (syncConfig->syncType == SYNC_NODE_SLICES_EXCEPT_ROOT && execution->batchSize > 1u && !perRow &&
+            (logitsArgmaxEnabled() || logitsTopKCount() > 0u)) {
+            const bool isWorker = nodeConfig->nodeIndex != 0u;
+            const NnUint nNodes = netConfig->nNodes;
+            const NnSize sliceBytes = batchBytes / nNodes;
+            const bool compactArgmax = logitsArgmaxEnabled();
+            const NnUint topK = compactArgmax ? 0u : logitsTopKCount();
+            const NnSize rowSendBytes = compactArgmax ? (3u * sizeof(float)) : (2u * topK * sizeof(float));
+            const NnUint bs = execution->batchSize;
+            const NnSize msgBytes = rowSendBytes * bs;
+            const NnUint nSockets = isWorker ? 1u : network->nSockets;
+            const NnUint nSocketsPerThread = nSockets / nThreads + (nSockets % nThreads > threadIndex ? 1u : 0u);
+            if (nSocketsPerThread > 0u) {
+                static thread_local std::vector<NnByte> cSendBuf, cRecvBuf;
+                std::vector<NnSocketIo> ios(nSocketsPerThread);
+                if (isWorker) {
+                    cSendBuf.resize(msgBytes);
+                    const NnSize nElems = sliceBytes / sizeof(float);
+                    for (NnUint b = 0u; b < bs; b++) {
+                        float *slice = (float *)&pipe[b * batchBytes + sliceBytes * nodeConfig->nodeIndex];
+                        if (compactArgmax)
+                            packSliceArgmax(slice, nElems, nodeConfig->nodeIndex);
+                        else
+                            packSliceTopK(slice, nElems, nodeConfig->nodeIndex, topK);
+                        std::memcpy(&cSendBuf[b * rowSendBytes], slice, rowSendBytes);
+                    }
+                    ios[0].socketIndex = 0u;
+                    ios[0].data = cSendBuf.data();
+                    ios[0].size = msgBytes;
+                    network->writeMany(1u, &ios[0]);
+                } else {
+                    cRecvBuf.resize(msgBytes * nSocketsPerThread);
+                    for (NnUint i = 0u; i < nSocketsPerThread; i++) {
+                        ios[i].socketIndex = threadIndex + i * nThreads;
+                        ios[i].data = &cRecvBuf[i * msgBytes];
+                        ios[i].size = msgBytes;
+                    }
+                    network->readMany(nSocketsPerThread, &ios[0]);
+                    for (NnUint i = 0u; i < nSocketsPerThread; i++) {
+                        const NnUint socketIndex = threadIndex + i * nThreads;
+                        const NnUint sliceIndex = socketIndex + 1u;
+                        for (NnUint b = 0u; b < bs; b++)
+                            std::memcpy(&pipe[b * batchBytes + sliceBytes * sliceIndex],
+                                &cRecvBuf[i * msgBytes + b * rowSendBytes], rowSendBytes);
+                    }
+                }
+            }
             continue;
         }
 

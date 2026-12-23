@@ -13,6 +13,7 @@
 #include "nn/nn-core.hpp"
 #include "nn/nn-cpu-ops.hpp"
 #include "tokenizer.hpp"
+#include <algorithm>
 #include <queue>
 #include <vector>
 #if defined(__ARM_NEON)
@@ -574,6 +575,96 @@ int Sampler::sample(float* logits) {
     printf("🕒 [%22s] %u μs\n", "SAMPLER", duration);
 #endif
     return next;
+}
+
+int Sampler::sampleDistributedTopK(const float *logits, unsigned int nNodes, unsigned int topK) {
+    const unsigned int scanLen = (unsigned int)vocab_size / nNodes;
+    const unsigned int K = std::min(topK, scanLen);
+    struct Cand { float v; int idx; };
+    std::vector<Cand> cands;
+    cands.reserve((size_t)nNodes * K);
+
+    // Root local top-K via min-heap
+    Cand heap[256];
+    for (unsigned int i = 0u; i < K; i++)
+        heap[i] = Cand{logits[i], (int)i};
+    auto siftDown = [&](unsigned int idx) {
+        while (true) {
+            unsigned int l = 2u * idx + 1u;
+            if (l >= K) break;
+            unsigned int smallest = l;
+            unsigned int r = l + 1u;
+            if (r < K && heap[r].v < heap[l].v) smallest = r;
+            if (heap[idx].v <= heap[smallest].v) break;
+            std::swap(heap[idx], heap[smallest]);
+            idx = smallest;
+        }
+    };
+    for (int i = (int)(K / 2u) - 1; i >= 0; i--)
+        siftDown((unsigned int)i);
+    float thresh = heap[0].v;
+    for (unsigned int i = K; i < scanLen; i++) {
+        const float v = logits[i];
+        if (v > thresh) {
+            heap[0] = Cand{v, (int)i};
+            siftDown(0u);
+            thresh = heap[0].v;
+        }
+    }
+    for (unsigned int i = 0u; i < K; i++)
+        cands.push_back(heap[i]);
+
+    // Worker slices: topK (value, global index) pairs packed at start of each slice
+    for (unsigned int w = 1u; w < nNodes; w++) {
+        const float *wl = logits + (size_t)w * scanLen;
+        for (unsigned int j = 0u; j < topK; j++)
+            cands.push_back(Cand{wl[2u * j], (int)wl[2u * j + 1u]});
+    }
+
+    // Keep global top-K sorted descending (guaranteed exact global top-K independent of nNodes)
+    const size_t keep = std::min<size_t>(topK, cands.size());
+    std::partial_sort(cands.begin(), cands.begin() + keep, cands.end(),
+        [](const Cand &a, const Cand &b) { return a.v > b.v || (a.v == b.v && a.idx < b.idx); });
+    if (temperature == 0.0f)
+        return cands[0].idx;
+
+    float probs[256];
+    const float maxL = cands[0].v / temperature;
+    float sum = 0.0f;
+    for (size_t i = 0; i < keep; i++) {
+        probs[i] = expf(cands[i].v / temperature - maxL);
+        sum += probs[i];
+    }
+    const float invSum = 1.0f / sum;
+    for (size_t i = 0; i < keep; i++)
+        probs[i] *= invSum;
+
+    const float coin = randomF32(&rngState);
+    if (topp <= 0.0f || topp >= 1.0f) {
+        float cdf = 0.0f;
+        for (size_t i = 0; i < keep; i++) {
+            cdf += probs[i];
+            if (coin < cdf) return cands[i].idx;
+        }
+        return cands[keep - 1].idx;
+    }
+
+    float cumProb = 0.0f;
+    size_t lastIdx = keep - 1;
+    for (size_t i = 0; i < keep; i++) {
+        cumProb += probs[i];
+        if (cumProb > topp) {
+            lastIdx = i;
+            break;
+        }
+    }
+    const float r = coin * cumProb;
+    float cdf = 0.0f;
+    for (size_t i = 0; i <= lastIdx; i++) {
+        cdf += probs[i];
+        if (r < cdf) return cands[i].idx;
+    }
+    return cands[lastIdx].idx;
 }
 
 void Sampler::setTemp(float temp) {

@@ -89,6 +89,7 @@ public:
     Sampler(int vocab_size, float temperature, float topp, unsigned long long rngSeed);
     ~Sampler();
     int sample(float *logits);
+    int sampleDistributedTopK(const float *logits, unsigned int nNodes, unsigned int topK);
     void setTemp(float temp);
     void setSeed(unsigned long long rngSeed);
 };
