@@ -4,7 +4,22 @@
 #include <algorithm>
 #include <cstdlib>
 #include <vector>
+#include <chrono>
 #include "app.hpp"
+
+struct SpecStepStats {
+    NnUint batchRows;
+    NnUint drafted;
+    NnUint accepted;
+    NnUint emitted;
+    NnUint draftSteps;
+    double draftMs;
+    double verifyMs;
+    double computeMs;
+    double syncMs;
+    NnSize sentBytes;
+    NnSize recvBytes;
+};
 #include "nn/nn-network.hpp"
 
 // Speculative decoding for a server loop: drafts tokens (prompt lookup, and the model's own draft block when the
@@ -16,7 +31,9 @@ public:
     std::vector<int> hist; // tokens of the context so far, for the prompt lookup
     NnUint nForwards, nDrafted, nAccepted, nTokens;
 
-    SpecDrafter(RootLlmInference *inference, NnNetwork *network, LlmHeader *header, AppCliArgs *args, Sampler *sampler) {
+    SpecDrafter(RootLlmInference *inference, NnNetwork *network, LlmHeader *header, AppCliArgs *args, Sampler *sampler, NnExecutor *executor = nullptr) {
+        this->network = network;
+        this->executor = executor;
         this->inference = inference;
         this->header = header;
         this->sampler = sampler;
@@ -41,10 +58,16 @@ public:
 
     // also used without drafts when the workers send compact logits, which only argmax() can read
     bool enabled() const { return maxDraft > 0u || compactLogits || topKLogits > 0u; }
+    NnUint getMaxDraft() const { return maxDraft; }
+    NnUint getMtpDraft() const { return mtpDraft; }
+    float getMtpMinMargin() const { return mtpMinMargin; }
 
     // Feeds `token` at `pos` and writes the next tokens (at least one, at most maxNew) to out.
     // The caller adds the tokens it keeps to hist.
-    void step(NnUint pos, int token, NnUint maxNew, std::vector<int> &out) {
+    void step(NnUint pos, int token, NnUint maxNew, std::vector<int> &out, SpecStepStats *stats = nullptr) {
+        if (network != nullptr && stats != nullptr) network->resetStats();
+        const auto tDraft0 = std::chrono::steady_clock::now();
+        NnUint stepDraftCalls = 0u;
         draft.clear();
         const NnUint limit = std::min(std::min(maxDraft, nBatches - 1u), maxNew > 0u ? maxNew - 1u : 0u);
         lookup(limit);
@@ -60,6 +83,7 @@ public:
                 inference->setPosition(pos + i);
                 inference->setToken(0, input);
                 inference->forward();
+                stepDraftCalls++;
                 input = argmax(0u);
                 if (i == 0u && !found.empty() && found[0] == input) {
                     draft = found;
@@ -71,6 +95,7 @@ public:
             }
             inference->setProgram(0u);
         }
+        const auto tVerify0 = std::chrono::steady_clock::now();
         const NnUint batch = 1u + (NnUint)draft.size();
         inference->setBatchSize(batch);
         inference->setPosition(pos);
@@ -78,6 +103,7 @@ public:
         for (NnUint i = 0; i < draft.size(); i++)
             inference->setToken(i + 1u, draft[i]);
         inference->forward();
+        const auto tVerify1 = std::chrono::steady_clock::now();
         inference->setBatchSize(1u);
 
         out.clear();
@@ -94,10 +120,33 @@ public:
         nDrafted += draft.size();
         nAccepted += a;
         nTokens += out.size();
+
+        if (stats != nullptr) {
+            stats->batchRows = batch;
+            stats->drafted = (NnUint)draft.size();
+            stats->accepted = a;
+            stats->emitted = (NnUint)out.size();
+            stats->draftSteps = stepDraftCalls;
+            stats->draftMs = std::chrono::duration<double, std::milli>(tVerify0 - tDraft0).count();
+            stats->verifyMs = std::chrono::duration<double, std::milli>(tVerify1 - tVerify0).count();
+            if (executor != nullptr) {
+                stats->computeMs = (double)executor->getTotalTime(STEP_EXECUTE_OP) / 1000.0;
+                stats->syncMs = (double)executor->getTotalTime(STEP_SYNC_NODES) / 1000.0;
+            } else {
+                stats->computeMs = stats->verifyMs;
+                stats->syncMs = 0.0;
+            }
+            stats->sentBytes = 0;
+            stats->recvBytes = 0;
+            if (network != nullptr)
+                network->getStats(&stats->sentBytes, &stats->recvBytes);
+        }
     }
 
 private:
     RootLlmInference *inference;
+    NnNetwork *network;
+    NnExecutor *executor;
     LlmHeader *header;
     Sampler *sampler;
     bool greedy;

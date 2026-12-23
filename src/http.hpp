@@ -44,6 +44,8 @@ public:
     void writeCors();
     void writeNotFound();
     void writeJson(const std::string &json, int status = 200);
+    void writeHtml(const std::string &html, int status = 200);
+    void writeText(const std::string &text, const char *contentType = "text/plain; charset=utf-8", int status = 200);
     void writeStreamStartChunk();
     void writeStreamChunk(const std::string &data);
     void writeStreamEndChunk();

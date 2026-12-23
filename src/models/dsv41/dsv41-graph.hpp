@@ -141,6 +141,10 @@ public:
     std::unique_ptr<LlmGraph> buildGraph(
         LlmHeader *header, NnUint nNodes, NnUint nBatches) const override;
     void loadGraph(const char *path, LlmGraph *graph, NnRootWeightLoader *loader) const override;
+    Summary summary(const LlmHeader *header) const override {
+        const Dsv41LlmHeader *h = (const Dsv41LlmHeader *)header;
+        return Summary{"DeepSeek-V4.1", h->dim, h->nLayers, h->nExperts, h->nActiveExperts};
+    }
 };
 
 #endif

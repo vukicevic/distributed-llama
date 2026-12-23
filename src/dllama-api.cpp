@@ -15,6 +15,8 @@
 #include "json.hpp"
 #include "dllama-api.hpp"
 #include "nn/nn-network.hpp"
+#include "metrics.hpp"
+#include "dashboard.hpp"
 
 typedef unsigned int pos_t;
 
@@ -162,11 +164,17 @@ private:
     NaiveCache naiveCache;
     std::mutex inferenceMutex;
     SpecDrafter *drafter;
+    MetricsCollector *metrics;
+    NnExecutor *executor;
+    NnNetwork *network;
     pos_t statePos; // position the model state is at (after the last request)
 
 public:
-    ApiServer(RootLlmInference *inference, Tokenizer *tokenizer, Sampler *sampler, AppCliArgs *args, LlmHeader *header, EosDetector *eosDetector, ChatTemplateGenerator *templateGenerator, SpecDrafter *drafter) {
+    ApiServer(RootLlmInference *inference, Tokenizer *tokenizer, Sampler *sampler, AppCliArgs *args, LlmHeader *header, EosDetector *eosDetector, ChatTemplateGenerator *templateGenerator, SpecDrafter *drafter, MetricsCollector *metrics, NnExecutor *executor, NnNetwork *network) {
         this->drafter = drafter;
+        this->metrics = metrics;
+        this->executor = executor;
+        this->network = network;
         this->statePos = 0;
         this->inference = inference;
         this->tokenizer = tokenizer;
@@ -183,13 +191,16 @@ public:
 
         pos_t startPos = 0;
         std::vector<ChatMessage> deltaPrompt = params.messages;
-        naiveCache.resolveDeltaPrompt(deltaPrompt, startPos);
+        bool cacheHit = naiveCache.resolveDeltaPrompt(deltaPrompt, startPos);
         if (resolveLlmModel(header->magic).hasRecurrentState() && startPos != 0 && startPos != statePos) {
             // the recurrent state of these models cannot go back to an earlier position: evaluate from the start
             naiveCache.clear();
             deltaPrompt = params.messages;
             startPos = 0;
+            cacheHit = false;
         }
+        metrics->beginPrefill(startPos, cacheHit);
+        const auto tReqStart = std::chrono::steady_clock::now();
 
         size_t nInputItems = deltaPrompt.size();
         std::unique_ptr<ChatItem[]> inputItemsPtr(new ChatItem[nInputItems]);
@@ -241,7 +252,8 @@ public:
         }
 
         NnUint pos = startPos;
-        int token;
+        int token = promptTokens[0];
+        const auto tPrefill0 = std::chrono::steady_clock::now();
         for (NnUint i = 0; ;) {
             long remainingTokens = promptEndPos - pos;
             if (remainingTokens <= 0)
@@ -262,6 +274,15 @@ public:
             pos += batchSize;
             token = promptTokens[i];
         }
+        const auto tPrefill1 = std::chrono::steady_clock::now();
+        const double prefillMs = std::chrono::duration<double, std::milli>(tPrefill1 - tPrefill0).count();
+        const NnUint evalPromptTok = promptEndPos - startPos;
+        const double reqPrefillTps = (evalPromptTok > 0u && prefillMs > 0.01) ? ((double)evalPromptTok / (prefillMs / 1000.0)) : 0.0;
+        metrics->finishPrefill(evalPromptTok, prefillMs, pos);
+        const auto tDecode0 = std::chrono::steady_clock::now();
+        double ttftMs = prefillMs;
+        bool gotFirstTok = false;
+        NnUint reqOutTok = 0u, reqForwards = 0u, reqDrafted = 0u, reqAccepted = 0u;
 
         inference->setBatchSize(1);
         tokenizer->resetDecoder();
@@ -295,28 +316,61 @@ public:
             std::vector<int> nextTokens;
             bool isEnd = false;
             while (pos < maxPredPos && !isEnd) {
-                drafter->step(pos, token, maxPredPos - pos, nextTokens);
+                SpecStepStats st;
+                drafter->step(pos, token, maxPredPos - pos, nextTokens, &st);
+                if (!gotFirstTok) {
+                    ttftMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tReqStart).count();
+                    gotFirstTok = true;
+                }
+                NnUint emittedNow = 0u;
                 for (size_t k = 0; k < nextTokens.size() && !isEnd; k++) {
                     token = nextTokens[k];
                     drafter->hist.push_back(token);
                     pos++;
+                    emittedNow++;
+                    reqOutTok++;
                     isEnd = emit(token);
                 }
+                st.emitted = emittedNow > 0u ? emittedNow : st.emitted;
+                reqForwards++;
+                reqDrafted += st.drafted;
+                reqAccepted += st.accepted;
+                metrics->recordStep(st, pos);
             }
             printf("\n🚀 %u tokens in %u forwards, %u of %u draft tokens accepted\n",
                 drafter->nTokens, drafter->nForwards, drafter->nAccepted, drafter->nDrafted);
             drafter->nTokens = drafter->nForwards = drafter->nAccepted = drafter->nDrafted = 0u;
         } else {
             for (; pos < maxPredPos;) {
+                if (network != nullptr) network->resetStats();
+                const auto tf0 = std::chrono::steady_clock::now();
                 inference->setPosition(pos);
                 inference->setToken(0, token);
                 inference->forward();
+                const auto tf1 = std::chrono::steady_clock::now();
 
                 token = sampler->sample(inference->outputPipe);
                 pos++;
+                reqOutTok++;
+                reqForwards++;
+                if (!gotFirstTok) {
+                    ttftMs = std::chrono::duration<double, std::milli>(tf1 - tReqStart).count();
+                    gotFirstTok = true;
+                }
+                SpecStepStats st{1u, 0u, 0u, 1u, 0u, 0.0,
+                    std::chrono::duration<double, std::milli>(tf1 - tf0).count(),
+                    executor != nullptr ? (double)executor->getTotalTime(STEP_EXECUTE_OP) / 1000.0 : 0.0,
+                    executor != nullptr ? (double)executor->getTotalTime(STEP_SYNC_NODES) / 1000.0 : 0.0,
+                    0, 0};
+                if (network != nullptr) network->getStats(&st.sentBytes, &st.recvBytes);
+                metrics->recordStep(st, pos);
                 if (emit(token)) break;
             }
         }
+        const double decodeSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tDecode0).count();
+        const double reqDecodeTps = (reqOutTok > 0u && decodeSec > 0.001) ? ((double)reqOutTok / decodeSec) : 0.0;
+        metrics->finishRequest(evalPromptTok, startPos, reqOutTok, ttftMs, reqPrefillTps, reqDecodeTps,
+            reqForwards, reqDrafted, reqAccepted, pos);
         statePos = pos;
 
         ChatMessage reply("assistant", buffer);
@@ -388,14 +442,45 @@ static void server(AppInferenceContext *context) {
     TokenizerChatStops stops(context->tokenizer);
     ChatTemplateGenerator templateGenerator(context->args->chatTemplateType, context->tokenizer->chatTemplate, stops.stops[0]);
     EosDetector eosDetector(stops.nStops, context->tokenizer->eosTokenIds.data(), stops.stops, stops.maxStopLength, stops.maxStopLength);
-    SpecDrafter drafter(context->inference, context->network, context->header, context->args, context->sampler);
-    ApiServer api(context->inference, context->tokenizer, context->sampler, context->args, context->header, &eosDetector, &templateGenerator, &drafter);
+    SpecDrafter drafter(context->inference, context->network, context->header, context->args, context->sampler, context->executor);
+    MetricsCollector metrics(context->args, context->header, context->network, &drafter);
+    ApiServer api(context->inference, context->tokenizer, context->sampler, context->args, context->header, &eosDetector, &templateGenerator, &drafter, &metrics, context->executor, context->network);
 
     if (strcmp(context->args->host, "0.0.0.0") == 0 ||
-        strcmp(context->args->host, "127.0.0.1") == 0)
+        strcmp(context->args->host, "127.0.0.1") == 0) {
         printf("Server URL: http://localhost:%d/v1/\n", context->args->port);
+        printf("Dashboard:  http://localhost:%d/dashboard\n", context->args->port);
+    }
 
     std::vector<Route> routes = {
+        {
+            "/",
+            HttpMethod::METHOD_GET,
+            [](HttpRequest &req) { req.writeHtml(RADIANCE_DASHBOARD_HTML); }
+        },
+        {
+            "/dashboard",
+            HttpMethod::METHOD_GET,
+            [](HttpRequest &req) { req.writeHtml(RADIANCE_DASHBOARD_HTML); }
+        },
+        {
+            "/api/metrics",
+            HttpMethod::METHOD_GET,
+            [&metrics](HttpRequest &req) { req.writeJson(metrics.toJson()); }
+        },
+        {
+            "/metrics",
+            HttpMethod::METHOD_GET,
+            [&metrics](HttpRequest &req) { req.writeText(metrics.toPrometheus(), "text/plain; version=0.0.4; charset=utf-8"); }
+        },
+        {
+            "/health",
+            HttpMethod::METHOD_GET,
+            [&metrics](HttpRequest &req) {
+                nlohmann::json h = {{"status", "ok"}, {"state", metrics.getState()}};
+                req.writeJson(h.dump());
+            }
+        },
         {
             "/v1/chat/completions",
             HttpMethod::METHOD_POST,
@@ -439,6 +524,7 @@ void usage() {
 
 int main(int argc, char *argv[]) {
     AppCliArgs args = AppCliArgs::parse(argc, argv, false);
+    args.benchmark = true;
     if (args.help) {
         usage();
         return EXIT_SUCCESS;

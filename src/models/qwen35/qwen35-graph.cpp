@@ -23,6 +23,10 @@ public:
     void loadGraph(const char *path, LlmGraph *graph, NnRootWeightLoader *loader) const override;
     bool hasRecurrentState() const override { return true; }
     NnUint maxSpecDraft() const override { return 0u; }
+    Summary summary(const LlmHeader *header) const override {
+        const Qwen35LlmHeader *h = (const Qwen35LlmHeader *)header;
+        return Summary{"Qwen3.5", h->dim, h->nLayers, 0u, 0u};
+    }
 };
 
 std::unique_ptr<LlmHeader> Qwen35LlmModel::loadHeader(

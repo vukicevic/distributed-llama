@@ -81,10 +81,19 @@ public:
         LlmHeader *header, NnUint nNodes, NnUint nBatches) const = 0;
     virtual void loadGraph(const char *path, LlmGraph *graph, NnRootWeightLoader *loader) const = 0;
 
+    struct Summary {
+        const char *arch;
+        NnUint dim;
+        NnUint nLayers;
+        NnUint nExperts;
+        NnUint nActiveExperts;
+    };
+
     // Model capabilities queried by dllama / dllama-api / SpecDrafter (no header->magic switches in app code)
     virtual bool hasRecurrentState() const { return false; }
     virtual NnUint maxSpecDraft() const { return UINT_MAX; }
     virtual bool hasDraftBlock(const LlmHeader *header) const { (void)header; return false; }
+    virtual Summary summary(const LlmHeader *header) const { (void)header; return Summary{"Unknown", 0u, 0u, 0u, 0u}; }
 };
 
 void registerLlmModel(const LlmModel *model);

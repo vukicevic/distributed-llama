@@ -204,12 +204,21 @@ static const char *httpStatusText(int status) {
 }
 
 void HttpRequest::writeJson(const std::string &json, int status) {
+    writeText(json, "application/json; charset=utf-8", status);
+}
+
+void HttpRequest::writeHtml(const std::string &html, int status) {
+    writeText(html, "text/html; charset=utf-8", status);
+}
+
+void HttpRequest::writeText(const std::string &text, const char *contentType, int status) {
     std::ostringstream buffer;
     buffer << "HTTP/1.1 " << status << " " << httpStatusText(status) << "\r\n"
         << "Access-Control-Allow-Origin: *\r\n"
-        << "Content-Type: application/json; charset=utf-8\r\n"
+        << "Cache-Control: no-store\r\n"
+        << "Content-Type: " << contentType << "\r\n"
         << "Connection: close\r\n"
-        << "Content-Length: " << json.length() << "\r\n\r\n" << json;
+        << "Content-Length: " << text.length() << "\r\n\r\n" << text;
     std::string data = buffer.str();
     writeSocket(socket, data.c_str(), data.size());
 }
@@ -242,7 +251,8 @@ static inline PthreadResult PTHREAD_CALL handleHttpRequest(void *arg) {
 
     try {
         HttpRequest request = parseRequest(worker->socket.fd);
-        printf("🔷 %s %s\n", request.getMethod().c_str(), request.path.c_str());
+        if (request.path != "/api/metrics" && request.path != "/api/cluster" && request.path != "/health" && request.path != "/metrics")
+            printf("🔷 %s %s\n", request.getMethod().c_str(), request.path.c_str());
         resolveRoute(request, worker->server->routes);
     } catch (const NnTransferSocketException &e) {
         printf("Socket error: %d %s\n", e.code, e.what());

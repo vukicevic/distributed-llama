@@ -25,6 +25,10 @@ public:
     std::unique_ptr<LlmGraph> buildGraph(
         LlmHeader *header, NnUint nNodes, NnUint nBatches) const override;
     void loadGraph(const char *path, LlmGraph *graph, NnRootWeightLoader *loader) const override;
+    Summary summary(const LlmHeader *header) const override {
+        const LlamaLlmHeader *h = (const LlamaLlmHeader *)header;
+        return Summary{archTypeToString(h->archType), h->dim, h->nLayers, h->nExperts, h->nActiveExperts};
+    }
 };
 
 std::unique_ptr<LlmHeader> LlamaLlmModel::loadHeader(

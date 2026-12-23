@@ -41,6 +41,10 @@ public:
     bool hasRecurrentState() const override { return true; }
     NnUint maxSpecDraft() const override { return QWEN4_REPLAY_DEPTH - 1u; }
     bool hasDraftBlock(const LlmHeader *header) const override { return qwen4HasMtp(header); }
+    Summary summary(const LlmHeader *header) const override {
+        const Qwen4LlmHeader *h = (const Qwen4LlmHeader *)header;
+        return Summary{"Qwen4", h->dim, h->nLayers, h->nExperts, h->nActiveExperts};
+    }
 };
 
 static NnSize3D sizeRows(NnFloatType type, NnSize nRows, NnUint rowSize) {
