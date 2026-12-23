@@ -17,7 +17,7 @@ public:
     virtual void forward(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize) = 0;
     virtual bool forwardGroup(NnUint opIndex, NnUint nOps, NnUint nThreads, NnUint threadIndex, NnUint batchSize) { return false; }
     virtual bool forwardSerialChain(NnUint opIndex, NnUint nOps, NnUint batchSize) { return false; }
-    virtual bool forwardW13ActQ80(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize) { return false; }
+    virtual bool forwardW13ActQ80(NnUint opIndex, NnUint nOps, NnUint nThreads, NnUint threadIndex, NnUint batchSize) { return false; }
     virtual bool forwardHcNormCast(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize) { return false; }
     virtual bool forwardHcMixCast(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize) { return false; }
     virtual bool forwardMoeMergeAddCast(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize) { return false; }

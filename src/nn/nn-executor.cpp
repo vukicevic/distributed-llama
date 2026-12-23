@@ -157,7 +157,7 @@ NnExecutor::NnExecutor(NnNetConfig *netConfig, NnNodeConfig *nodeConfig, std::ve
                 case OP_MERGE_ADD: case OP_EMBEDDING: case OP_INV_RMS: case OP_RMS_NORM: case OP_ROPE: case OP_GELU:
                 case OP_SILU: case OP_MUL: case OP_SCALE: case OP_CAST: case OP_SHIFT:
                 case OP_SCALE_SILU: case OP_SIGMOID:
-                case OP_PARTIAL_ROPE: case OP_MOE_GATE:
+                case OP_PARTIAL_ROPE: case OP_MOE_GATE: case OP_SHARED_GATE_SCALE:
                     return true;
                 default:
                     return false;
@@ -291,16 +291,26 @@ static void runSteps(NnExecutorThread *thread) {
         bool fusedW13 = false;
         bool fusedSyncSerial = false;
         NnUint fusedQwen4Kind = 0u; // 1=HcNorm+Cast, 2=HcMix+Cast, 3=MoeMergeSum+MergeAdd+Cast
-        // 1. Fuse [W1, W3, SILU, MUL, CAST(Q80)] into a single parallel step (no barrier, parallel silu*mul->Q80)
+        // 1. Fuse [W1, W3, SILU, MUL, CAST(Q80)] (5-op Llama) or [W1, W3, SILU(fusedMul), CAST(Q80)] (4-op Qwen4/MoE)
         if (context->fuseSerial && !serial && step->parallelLen == 2u &&
-            currentStepIndex + 5u <= context->stepEnd &&
-            step[0].type == STEP_EXECUTE_OP && step[2].type == STEP_EXECUTE_OP &&
-            step[3].type == STEP_EXECUTE_OP && step[4].type == STEP_EXECUTE_OP &&
-            step[2].opConfig->code == OP_SILU && step[3].opConfig->code == OP_MUL &&
-            step[4].opConfig->code == OP_CAST && !step[2].entry && !step[3].entry && !step[4].entry &&
-            step[0].segment == step[4].segment && step[0].arg0 + 4u == step[4].arg0) {
-            fusedW13 = true;
-            groupLen = 5u;
+            step[0].type == STEP_EXECUTE_OP) {
+            if (currentStepIndex + 5u <= context->stepEnd &&
+                step[2].type == STEP_EXECUTE_OP && step[3].type == STEP_EXECUTE_OP && step[4].type == STEP_EXECUTE_OP &&
+                step[2].opConfig->code == OP_SILU && step[3].opConfig->code == OP_MUL &&
+                step[4].opConfig->code == OP_CAST && !step[2].entry && !step[3].entry && !step[4].entry &&
+                step[0].segment == step[4].segment && step[0].arg0 + 4u == step[4].arg0) {
+                fusedW13 = true;
+                groupLen = 5u;
+            } else if (currentStepIndex + 4u <= context->stepEnd &&
+                step[2].type == STEP_EXECUTE_OP && step[3].type == STEP_EXECUTE_OP &&
+                step[2].opConfig->code == OP_SILU && step[3].opConfig->code == OP_CAST &&
+                step[2].opConfig->config != nullptr &&
+                ((const NnSiluOpCodeConfig *)step[2].opConfig->config)->fusedMulBufferIndexPlus1 > 0u &&
+                !step[2].entry && !step[3].entry &&
+                step[0].segment == step[3].segment && step[0].arg0 + 3u == step[3].arg0) {
+                fusedW13 = true;
+                groupLen = 4u;
+            }
         }
         // 1b. Fuse Qwen4 parallel pairs/triples: [HC_NORM, CAST], [HC_MIX, CAST], [MERGE_SUM, MERGE_ADD, CAST]
         if (context->fuseSerial && !serial && !fusedW13 && step[0].type == STEP_EXECUTE_OP) {
@@ -345,6 +355,13 @@ static void runSteps(NnExecutorThread *thread) {
             step[groupLen].serialLen == 1u && !step[groupLen].entry) {
             tailLen = 1u;
             finishRunsTail = true;
+        } else if (context->fuseSerial && !serial && !fusedW13 && !fusedSyncSerial && fusedQwen4Kind == 0u &&
+            step->type == STEP_EXECUTE_OP && step->opConfig->code == OP_MATMUL &&
+            currentStepIndex + groupLen < context->stepEnd &&
+            step[groupLen].type == STEP_EXECUTE_OP && step[groupLen].opConfig->code == OP_SHARED_GATE_SCALE &&
+            !step[groupLen].entry) {
+            tailLen = 1u;
+            finishRunsTail = true;
         } else if (context->fuseSerial && context->fuseTail && !serial && !fusedW13 && !fusedSyncSerial && fusedQwen4Kind == 0u &&
                    currentStepIndex + groupLen < context->stepEnd) {
             const NnExecutorStep *next = &step[groupLen];
@@ -370,10 +387,12 @@ static void runSteps(NnExecutorThread *thread) {
                     runSerialOps(&step[1], groupLen - 1u);
                 }
             } else if (fusedW13) {
-                if (!step[0].segment->forwardW13ActQ80(step[0].arg0, nThreads, thread->threadIndex, context->batchSize)) {
-                    // fallback
-                    executeStep(&step[0], nThreads, thread, context);
-                    executeStep(&step[1], nThreads, thread, context);
+                if (!step[0].segment->forwardW13ActQ80(step[0].arg0, groupLen, nThreads, thread->threadIndex, context->batchSize)) {
+                    // fallback: run [W1, W3] as a joint matmul group if possible (e.g. Qwen4 shared expert d0=64 on 16t)
+                    if (!step[0].segment->forwardGroup(step[0].arg0, 2u, nThreads, thread->threadIndex, context->batchSize)) {
+                        executeStep(&step[0], nThreads, thread, context);
+                        executeStep(&step[1], nThreads, thread, context);
+                    }
                     groupLen = 2u;
                 }
             } else if (fusedQwen4Kind == 1u) {

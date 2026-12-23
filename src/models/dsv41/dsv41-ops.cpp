@@ -1344,7 +1344,8 @@ static bool dsv4FusedW13ClampQ80(NnCpuOpContext *contexts, NnUint nThreads, NnUi
             const NnUint e = u / nBlocksOut;
             const NnUint blkOut = u % nBlocksOut;
             const NnUint ex = (m1->nActiveExperts == 0u) ? 0u : (NnUint)activeIdx[y * m1->nActiveExperts + e];
-            const NnBlockQ80 *x = (const NnBlockQ80 *)cw1.input[e * cw1.inputSize.y + y];
+            const NnUint inZ = (cw1.inputSize.z == 1u) ? 0u : e;
+            const NnBlockQ80 *x = (const NnBlockQ80 *)cw1.input[inZ * cw1.inputSize.y + y];
             const NnUint g0 = blkOut * 4u;
 
             if (wt == F_MXFP4) {

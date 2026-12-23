@@ -115,6 +115,7 @@ const char *opCodeToString(NnOpCode code) {
     if (code == OP_HC_PAIR) return "HC_PAIR";
     if (code == OP_HC_STACK) return "HC_STACK";
     if (code == OP_QWEN4_INDEXER) return "QWEN4_INDEXER";
+    if (code == OP_SHARED_GATE_SCALE) return "SHARED_GATE_SCALE";
     if (code == OP_DSV4_HC_FLAT_NORM) return "DSV4_HC_FLAT_NORM";
     if (code == OP_DSV4_HC_SINKHORN) return "DSV4_HC_SINKHORN";
     if (code == OP_DSV4_HC_PRE) return "DSV4_HC_PRE";

@@ -339,11 +339,9 @@ std::unique_ptr<LlmGraph> Qwen4LlmModel::buildGraph(
         const NnUint sharedDQBufferIndex = nodeBuilder.addBuffer("q_sh_d", size2D(h->syncType, nBatches, n.shared1Slice.d0));
         const NnUint sharedLBufferIndex = nodeBuilder.addBuffer("sh_l", size2D(F_32, nBatches, n.shared3Slice.d0));
         const NnUint sharedOutBufferIndex = nodeBuilder.addBuffer("sh_out", size2D(F_32, nBatches, h->dim));
-        const NnUint sharedGateBufferIndex = nodeBuilder.addBuffer("sh_gate", size2D(F_32, nBatches, 1));
         const NnUint moeGtBufferIndex = nodeBuilder.addBuffer("gt", size2D(F_32, nBatches, h->nExperts));
         const NnUint moeExpertIndexesBufferIndex = nodeBuilder.addBuffer("act_exp_ix", size2D(F_32, nBatches, h->nActiveExperts));
         const NnUint moeYBufferIndex = nodeBuilder.addBuffer("moe_y", size3D(F_32, h->nActiveExperts, nBatches, h->dim));
-        const NnUint moeYqBufferIndex = nodeBuilder.addBuffer("q_moe_y", size3D(h->syncType, h->nActiveExperts, nBatches, h->dim));
         const NnUint moeDBufferIndex = nodeBuilder.addBuffer("moe_d", size3D(F_32, h->nActiveExperts, nBatches, n.w1Slice.d0));
         const NnUint moeDQBufferIndex = nodeBuilder.addBuffer("q_moe_d", size3D(h->syncType, h->nActiveExperts, nBatches, n.w1Slice.d0));
         const NnUint moeLBufferIndex = nodeBuilder.addBuffer("moe_l", size3D(F_32, h->nActiveExperts, nBatches, n.w3Slice.d0));
@@ -487,24 +485,18 @@ std::unique_ptr<LlmGraph> Qwen4LlmModel::buildGraph(
                 size0(), NnCastOpCodeConfig{});
             ff.addOp(OP_MATMUL, "block_shared_matmul_w2", layerIndex, BUF(sharedDQBufferIndex), BUF(sharedOutBufferIndex),
                 size2D(wt, n.shared2Slice.n0, n.shared2Slice.d), plain);
-            ff.addOp(OP_MATMUL, "block_shared_gate", layerIndex, BUF(yBufferIndex), BUF(sharedGateBufferIndex),
-                n.sharedGateSize, plain);
-            ff.addOp(OP_SIGMOID, "block_shared_gate_act", layerIndex, BUF(sharedGateBufferIndex), BUF(sharedGateBufferIndex),
-                size0(), NnSigmoidOpConfig{});
-            ff.addOp(OP_SCALE, "block_shared_scale", layerIndex, BUF(sharedOutBufferIndex), BUF(sharedOutBufferIndex),
-                size0(), NnScaleOpCodeConfig{sharedGateBufferIndex});
+            ff.addOp(OP_SHARED_GATE_SCALE, "block_shared_gate", layerIndex, BUF(yBufferIndex), BUF(sharedOutBufferIndex),
+                n.sharedGateSize, NnSharedGateScaleOpConfig{});
 
-            // routed experts (reuse already-quantized yqBufferIndex instead of re-quantizing 8x)
-            ff.addOp(OP_REPEAT_Z, "block_moe_y_repeat", layerIndex, BUF(yqBufferIndex), BUF(moeYqBufferIndex),
-                size0(), NnRepeatZOpCodeConfig{});
+            // routed experts (OP_MATMUL broadcasts inputSize.z==1 directly, no OP_REPEAT_Z copy needed)
             ff.addOp(OP_MATMUL, "block_moe_gate", layerIndex, BUF(yBufferIndex), BUF(moeGtBufferIndex),
                 n.moeGateSize, NnMatmulOpConfig{0, 0, moeExpertIndexesBufferIndex});
             ff.addOp(OP_MOE_GATE, "block_moe_gate2", layerIndex, BUF(moeGtBufferIndex), BUF(moeSBufferIndex),
                 size0(), NnMoeGateOpCodeConfig{h->nActiveExperts, 1u, moeExpertIndexesBufferIndex, 1u});
-            ff.addOp(OP_MATMUL, "block_matmul_w1", layerIndex, BUF(moeYqBufferIndex), BUF(moeDBufferIndex),
+            ff.addOp(OP_MATMUL, "block_matmul_w1", layerIndex, BUF(yqBufferIndex), BUF(moeDBufferIndex),
                 size3D(wt, h->nExperts, n.w1Slice.n, n.w1Slice.d0),
                 NnMatmulOpConfig{h->nExperts, h->nActiveExperts, moeExpertIndexesBufferIndex});
-            ff.addOp(OP_MATMUL, "block_matmul_w3", layerIndex, BUF(moeYqBufferIndex), BUF(moeLBufferIndex),
+            ff.addOp(OP_MATMUL, "block_matmul_w3", layerIndex, BUF(yqBufferIndex), BUF(moeLBufferIndex),
                 size3D(wt, h->nExperts, n.w3Slice.n, n.w3Slice.d0),
                 NnMatmulOpConfig{h->nExperts, h->nActiveExperts, moeExpertIndexesBufferIndex});
             ff.addOp(OP_SILU, "block_act", layerIndex, BUF(moeDBufferIndex), BUF(moeDBufferIndex),

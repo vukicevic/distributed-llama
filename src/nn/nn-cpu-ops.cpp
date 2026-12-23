@@ -1719,7 +1719,7 @@ static void initMatmulForward(NnCpuOpContext *context) {
     ASSERT_EQ(context->inputSize.y, context->nBatches);
     ASSERT_EQ(context->outputSize.y, context->nBatches);
     ASSERT_EQ(context->inputSize.x, context->weightSize.y);
-    ASSERT_EQ(context->inputSize.z, std::max(config->nActiveExperts, 1u));
+    assert(context->inputSize.z == 1u || context->inputSize.z == std::max(config->nActiveExperts, 1u));
     ASSERT_EQ(context->outputSize.x, context->weightSize.x);
     ASSERT_EQ(context->outputSize.z, std::max(config->nActiveExperts, 1u));
     ASSERT_EQ(context->weightSize.z, std::max(config->nExperts, 1u));
@@ -1871,10 +1871,11 @@ static void matmulForward_F32_F32_F32(NnUint nThreads, NnUint threadIndex, NnUin
                 ? 0u
                 : (NnUint)activeExpertIndexes[y * config->nActiveExperts + e];
 
+            const NnUint inZ = (context->inputSize.z == 1u) ? 0u : e;
             float *output = (float *)context->output[e * context->outputSize.y + y];
             matmul_F32_F32_F32(
                 output,
-                (float *)context->input[e * context->inputSize.y + y],
+                (float *)context->input[inZ * context->inputSize.y + y],
                 (float *)&context->weight[activeExpertIndex * context->weightSize.nBytesXY],
                 context->weightSize.y,
                 context->weightSize.x,
@@ -2316,7 +2317,8 @@ static void matmulForward_Q80_Q40_F32(NnUint nThreads, NnUint threadIndex, NnUin
             for (NnUint y = batchRange.begin; y < batchRange.end; y++)
                 for (NnUint e = 0; e < nActiveExpertsOr1; e++) {
                     const NnUint ex = config->nActiveExperts == 0u ? 0u : (NnUint)activeExpertIndexes[y * config->nActiveExperts + e];
-                    items.push_back(Item{ex, (const NnBlockQ80 *)context->input[e * context->inputSize.y + y],
+                    const NnUint inZ = (context->inputSize.z == 1u) ? 0u : e;
+                    items.push_back(Item{ex, (const NnBlockQ80 *)context->input[inZ * context->inputSize.y + y],
                         (float *)context->output[e * context->outputSize.y + y]});
                 }
             std::stable_sort(items.begin(), items.end(), [](const Item &a, const Item &b) { return a.expert < b.expert; });
@@ -2369,9 +2371,10 @@ static void matmulForward_Q80_Q40_F32(NnUint nThreads, NnUint threadIndex, NnUin
                 const NnUint activeExpertIndex = config->nActiveExperts == 0u
                     ? 0u
                     : (NnUint)activeExpertIndexes[y * config->nActiveExperts + e];
+                const NnUint inZ = (context->inputSize.z == 1u) ? 0u : e;
                 matmulRepacked_Q80_Q40x8_F32(
                     (float *)context->output[e * context->outputSize.y + y],
-                    (NnBlockQ80 *)context->input[e * context->inputSize.y + y],
+                    (NnBlockQ80 *)context->input[inZ * context->inputSize.y + y],
                     (NnBlockQ40x8 *)&context->weight[(NnSize)activeExpertIndex * context->weightSize.nBytesXY],
                     context->weightSize.y,
                     gStart, gEnd);
@@ -2389,9 +2392,10 @@ static void matmulForward_Q80_Q40_F32(NnUint nThreads, NnUint threadIndex, NnUin
                 : (NnUint)activeExpertIndexes[y * config->nActiveExperts + e];
 
             float *output = (float *)context->output[e * context->outputSize.y + y];
+            const NnUint inZ = (context->inputSize.z == 1u) ? 0u : e;
             matmul_Q80_Q40_F32(
                 output,
-                (NnBlockQ80 *)context->input[e * context->inputSize.y + y],
+                (NnBlockQ80 *)context->input[inZ * context->inputSize.y + y],
                 (NnBlockQ40 *)&context->weight[activeExpertIndex * context->weightSize.nBytesXY],
                 context->weightSize.y,
                 context->weightSize.x,
@@ -2818,7 +2822,8 @@ static void matmulForward_Q80_MXFP4_F32(NnUint nThreads, NnUint threadIndex, NnU
             for (NnUint y = batchRange.begin; y < batchRange.end; y++)
                 for (NnUint e = 0u; e < nActiveExpertsOr1; e++) {
                     const NnUint ex = config->nActiveExperts == 0u ? 0u : (NnUint)activeExpertIndexes[y * config->nActiveExperts + e];
-                    items.push_back(Item{ex, (const NnBlockQ80 *)context->input[e * context->inputSize.y + y],
+                    const NnUint inZ = (context->inputSize.z == 1u) ? 0u : e;
+                    items.push_back(Item{ex, (const NnBlockQ80 *)context->input[inZ * context->inputSize.y + y],
                         (float *)context->output[e * context->outputSize.y + y]});
                 }
             std::stable_sort(items.begin(), items.end(), [](const Item &a, const Item &b) { return a.expert < b.expert; });
@@ -2871,9 +2876,10 @@ static void matmulForward_Q80_MXFP4_F32(NnUint nThreads, NnUint threadIndex, NnU
                 const NnUint activeExpertIndex = config->nActiveExperts == 0u
                     ? 0u
                     : (NnUint)activeExpertIndexes[y * config->nActiveExperts + e];
+                const NnUint inZ = (context->inputSize.z == 1u) ? 0u : e;
                 matmulRepacked_Q80_MXFP4x8_F32(
                     (float *)context->output[e * context->outputSize.y + y],
-                    (const NnBlockQ80 *)context->input[e * context->inputSize.y + y],
+                    (const NnBlockQ80 *)context->input[inZ * context->inputSize.y + y],
                     (const NnBlockMXFP4x8 *)&context->weight[(NnSize)activeExpertIndex * context->weightSize.nBytesXY],
                     context->weightSize.y,
                     gStart, gEnd);
@@ -2890,9 +2896,10 @@ static void matmulForward_Q80_MXFP4_F32(NnUint nThreads, NnUint threadIndex, NnU
                 ? 0u
                 : (NnUint)activeExpertIndexes[y * config->nActiveExperts + e];
             float *output = (float *)context->output[e * context->outputSize.y + y];
+            const NnUint inZ = (context->inputSize.z == 1u) ? 0u : e;
             matmul_Q80_MXFP4_F32(
                 output,
-                (const NnBlockQ80 *)context->input[e * context->inputSize.y + y],
+                (const NnBlockQ80 *)context->input[inZ * context->inputSize.y + y],
                 (const NnBlockMXFP4 *)&context->weight[(NnSize)activeExpertIndex * context->weightSize.nBytesXY],
                 context->weightSize.y,
                 context->weightSize.x,
@@ -2951,7 +2958,8 @@ static void matmulForward_Q80_Q80_F32(NnUint nThreads, NnUint threadIndex, NnUin
             for (NnUint y = batchRange.begin; y < batchRange.end; y++)
                 for (NnUint e = 0u; e < nActiveExpertsOr1; e++) {
                     const NnUint ex = config->nActiveExperts == 0u ? 0u : (NnUint)activeExpertIndexes[y * config->nActiveExperts + e];
-                    items.push_back(Item{ex, (const NnBlockQ80 *)context->input[e * context->inputSize.y + y],
+                    const NnUint inZ = (context->inputSize.z == 1u) ? 0u : e;
+                    items.push_back(Item{ex, (const NnBlockQ80 *)context->input[inZ * context->inputSize.y + y],
                         (float *)context->output[e * context->outputSize.y + y]});
                 }
             std::stable_sort(items.begin(), items.end(), [](const Item &a, const Item &b) { return a.expert < b.expert; });
@@ -3004,9 +3012,10 @@ static void matmulForward_Q80_Q80_F32(NnUint nThreads, NnUint threadIndex, NnUin
                 const NnUint activeExpertIndex = config->nActiveExperts == 0u
                     ? 0u
                     : (NnUint)activeExpertIndexes[y * config->nActiveExperts + e];
+                const NnUint inZ = (context->inputSize.z == 1u) ? 0u : e;
                 matmulRepacked_Q80_Q80x8_F32(
                     (float *)context->output[e * context->outputSize.y + y],
-                    (const NnBlockQ80 *)context->input[e * context->inputSize.y + y],
+                    (const NnBlockQ80 *)context->input[inZ * context->inputSize.y + y],
                     (const NnBlockQ80x8 *)&context->weight[(NnSize)activeExpertIndex * context->weightSize.nBytesXY],
                     context->weightSize.y,
                     gStart, gEnd);
@@ -3023,9 +3032,10 @@ static void matmulForward_Q80_Q80_F32(NnUint nThreads, NnUint threadIndex, NnUin
                 ? 0u
                 : (NnUint)activeExpertIndexes[y * config->nActiveExperts + e];
             float *output = (float *)context->output[e * context->outputSize.y + y];
+            const NnUint inZ = (context->inputSize.z == 1u) ? 0u : e;
             matmul_Q80_Q80_F32(
                 output,
-                (const NnBlockQ80 *)context->input[e * context->inputSize.y + y],
+                (const NnBlockQ80 *)context->input[inZ * context->inputSize.y + y],
                 (const NnBlockQ80 *)&context->weight[(NnSize)activeExpertIndex * context->weightSize.nBytesXY],
                 context->weightSize.y,
                 context->weightSize.x,
@@ -3116,29 +3126,43 @@ bool fusedMergeAddNormCast_F32_Q80(NnCpuOpContext *contexts, NnUint nOps, NnUint
 #endif
 }
 
-// Parallel fused [matmul_w1, matmul_w3, silu(w1), mul(w1, w3), cast(F32->Q80)]:
+// Parallel fused [matmul_w1, matmul_w3, silu(w1), mul(w1, w3), cast(F32->Q80)] (5-op)
+// or [matmul_w1, matmul_w3, silu(fusedMul), cast(F32->Q80)] (4-op), for both dense and MoE Q40x8!
 // Each thread computes 32 rows (4 Q40x8 groups) of W1 and W3 into L1, runs AVX2 SiLU*W3, and quantizes to 1 Q80 block.
-bool fusedW13ActQ80_Q80_Q40x8_Q80(NnCpuOpContext *contexts, NnUint nThreads, NnUint threadIndex, NnUint batchSize) {
+bool fusedW13ActQ80_Q80_Q40x8_Q80(NnCpuOpContext *contexts, NnUint nOps, NnUint nThreads, NnUint threadIndex, NnUint batchSize) {
 #if defined(__AVX2__) && defined(__F16C__)
-    if (batchSize == 0u || batchSize > 16u) return false;
+    if (batchSize == 0u || batchSize > 16u || (nOps != 4u && nOps != 5u)) return false;
     const NnCpuOpContext &cw1 = contexts[0];
     const NnCpuOpContext &cw3 = contexts[1];
-    const NnCpuOpContext &ccast = contexts[4];
+    const NnCpuOpContext &ccast = contexts[nOps - 1u];
     if (!cw1.isMatmul || !cw1.weightRepacked || !cw3.isMatmul || !cw3.weightRepacked) return false;
-    if (cw1.input[0] != cw3.input[0] || cw1.weightSize.x != cw3.weightSize.x || cw1.weightSize.y != cw3.weightSize.y) return false;
+    if (cw1.weightSize.floatType != F_Q40 || cw3.weightSize.floatType != F_Q40) return false;
+    if (cw1.input[0] != cw3.input[0] || cw1.inputSize.z != cw3.inputSize.z ||
+        cw1.weightSize.x != cw3.weightSize.x || cw1.weightSize.y != cw3.weightSize.y) return false;
+    if (nOps == 4u) {
+        const NnSiluOpCodeConfig *siluCfg = (const NnSiluOpCodeConfig *)contexts[2].opConfig;
+        if (siluCfg == nullptr || siluCfg->fusedMulBufferIndexPlus1 == 0u) return false;
+        if (contexts[2].input[0] != cw1.output[0] || contexts[2].output[0] != ccast.input[0]) return false;
+        if (contexts[2].buffers[siluCfg->fusedMulBufferIndexPlus1 - 1u] != cw3.output[0]) return false;
+    }
     const NnMatmulOpConfig *m1 = (const NnMatmulOpConfig *)cw1.opConfig;
     const NnMatmulOpConfig *m3 = (const NnMatmulOpConfig *)cw3.opConfig;
-    if (m1->nExperts != 0u || m3->nExperts != 0u) return false;
+    if (m1->nExperts != m3->nExperts || m1->nActiveExperts != m3->nActiveExperts ||
+        m1->activeExpertIndexesBufferIndex != m3->activeExpertIndexesBufferIndex ||
+        m1->batchMode != BATCH_MODE_ALL || m3->batchMode != BATCH_MODE_ALL) return false;
     const NnUint d = cw1.weightSize.x;
     if (d % 32u != 0u || ccast.outputSize.floatType != F_Q80 || ccast.outputSize.x != d) return false;
 
+    const NnUint nActiveOr1 = std::max(m1->nActiveExperts, 1u);
     const NnUint nBlocksOut = d / 32u;
-    SPLIT_THREADS(bStart, bEnd, nBlocksOut, nThreads, threadIndex);
-    if (bStart >= bEnd) return true;
+    const NnUint totalUnits = nActiveOr1 * nBlocksOut;
+    // Do not under-parallelize narrow slices (e.g. Qwen4 shared expert d0=64 -> 2 blocks on 16t;
+    // falling back to forwardGroup(w1, w3) keeps all 16 threads busy on 16 8-row groups!).
+    if (nThreads > 1u && totalUnits * 2u < nThreads) return false;
 
     const NnUint nb = cw1.weightSize.y / Q80_BLOCK_SIZE;
-    const NnBlockQ40x8 *w1 = (const NnBlockQ40x8 *)cw1.weight;
-    const NnBlockQ40x8 *w3 = (const NnBlockQ40x8 *)cw3.weight;
+    const float *activeIdx = (m1->nActiveExperts > 0u)
+        ? (const float *)cw1.buffers[m1->activeExpertIndexesBufferIndex] : nullptr;
     const __m256 ones = _mm256_set1_ps(1.0f);
     const __m256 zero = _mm256_setzero_ps();
     const __m256 absMask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
@@ -3175,7 +3199,8 @@ bool fusedW13ActQ80_Q80_Q40x8_Q80(NnCpuOpContext *contexts, NnUint nThreads, NnU
     };
 
     if (batchSize == 1u) {
-        const NnBlockQ80 *x = (const NnBlockQ80 *)cw1.input[0];
+        SPLIT_THREADS(uStart, uEnd, totalUnits, nThreads, threadIndex);
+        if (uStart >= uEnd) return true;
         float xdStack[1024];
         int32_t xbiasStack[1024];
         std::vector<float> xdHeap;
@@ -3183,23 +3208,38 @@ bool fusedW13ActQ80_Q80_Q40x8_Q80(NnCpuOpContext *contexts, NnUint nThreads, NnU
         float *xd = xdStack;
         int32_t *xbias = xbiasStack;
         if (nb > 1024u) { xdHeap.resize(nb); xbiasHeap.resize(nb); xd = xdHeap.data(); xbias = xbiasHeap.data(); }
+        const NnBlockQ80 *x0 = (const NnBlockQ80 *)cw1.input[0];
         for (NnUint j = 0u; j < nb; j++) {
-            xd[j] = CONVERT_F16_TO_F32(x[j].d);
-            xbias[j] = q80BlockSum8_avx2(&x[j]);
+            xd[j] = CONVERT_F16_TO_F32(x0[j].d);
+            xbias[j] = q80BlockSum8_avx2(&x0[j]);
         }
-        NnBlockQ80 *outQ = (NnBlockQ80 *)ccast.output[0];
+        const NnBlockQ80 *prevX = x0;
         float buf1[32], buf3[32];
-        for (NnUint b = bStart; b < bEnd; b++) {
-            const NnUint g0 = b * 4u;
+        for (NnUint u = uStart; u < uEnd; u++) {
+            const NnUint e = u / nBlocksOut;
+            const NnUint blkOut = u % nBlocksOut;
+            const NnUint g0 = blkOut * 4u;
+            const NnUint inZ = (cw1.inputSize.z == 1u) ? 0u : e;
+            const NnBlockQ80 *x = (const NnBlockQ80 *)cw1.input[inZ * cw1.inputSize.y];
+            if (x != prevX) {
+                for (NnUint j = 0u; j < nb; j++) {
+                    xd[j] = CONVERT_F16_TO_F32(x[j].d);
+                    xbias[j] = q80BlockSum8_avx2(&x[j]);
+                }
+                prevX = x;
+            }
+            const NnUint ex = (m1->nActiveExperts == 0u) ? 0u : (NnUint)activeIdx[e];
+            const NnBlockQ40x8 *w1 = (const NnBlockQ40x8 *)&cw1.weight[(NnSize)ex * cw1.weightSize.nBytesXY];
+            const NnBlockQ40x8 *w3 = (const NnBlockQ40x8 *)&cw3.weight[(NnSize)ex * cw3.weightSize.nBytesXY];
             matmulRepackedCore_Q80_Q40x8_F32(buf1 - (NnSize)g0 * 8u, x, xd, xbias, w1, nb, g0, g0 + 4u);
             matmulRepackedCore_Q80_Q40x8_F32(buf3 - (NnSize)g0 * 8u, x, xd, xbias, w3, nb, g0, g0 + 4u);
-            quantizeSiluMul(buf1, buf3, &outQ[b]);
+            NnBlockQ80 *outQ = (NnBlockQ80 *)ccast.output[e * ccast.outputSize.y];
+            quantizeSiluMul(buf1, buf3, &outQ[blkOut]);
         }
         return true;
     }
 
-    // Batched path (2..16 rows, e.g. speculative verification): unpack each W1/W3 weight block ONCE across all rows!
-    const NnBlockQ80 *xs[16];
+    // Batched path (2..16 rows, e.g. speculative verification): unpack each W1/W3 weight block ONCE across all rows sharing an expert!
     float xdBuf[16 * 512];
     int32_t xbBuf[16 * 512];
     std::vector<float> xdVec;
@@ -3207,34 +3247,103 @@ bool fusedW13ActQ80_Q80_Q40x8_Q80(NnCpuOpContext *contexts, NnUint nThreads, NnU
     float *xdMem = xdBuf;
     int32_t *xbMem = xbBuf;
     if (nb > 512u) { xdVec.resize((NnSize)batchSize * nb); xbVec.resize((NnSize)batchSize * nb); xdMem = xdVec.data(); xbMem = xbVec.data(); }
+    const NnBlockQ80 *rowXs[16];
+    const float *rowXds[16];
+    const int32_t *rowXbs[16];
+    for (NnUint y = 0u; y < batchSize; y++) {
+        rowXs[y] = (const NnBlockQ80 *)cw1.input[y];
+        float *dp = xdMem + (NnSize)y * nb;
+        int32_t *bp = xbMem + (NnSize)y * nb;
+        for (NnUint j = 0u; j < nb; j++) {
+            dp[j] = CONVERT_F16_TO_F32(rowXs[y][j].d);
+            bp[j] = q80BlockSum8_avx2(&rowXs[y][j]);
+        }
+        rowXds[y] = dp;
+        rowXbs[y] = bp;
+    }
+
+    if (m1->nActiveExperts == 0u) {
+        SPLIT_THREADS(bStart, bEnd, nBlocksOut, nThreads, threadIndex);
+        if (bStart >= bEnd) return true;
+        const NnBlockQ40x8 *w1 = (const NnBlockQ40x8 *)cw1.weight;
+        const NnBlockQ40x8 *w3 = (const NnBlockQ40x8 *)cw3.weight;
+        float buf1[16][32], buf3[16][32];
+        float *outs1[16], *outs3[16];
+        for (NnUint b = bStart; b < bEnd; b++) {
+            const NnUint g0 = b * 4u;
+            for (NnUint k = 0u; k < 4u; k++) {
+                for (NnUint m = 0u; m < batchSize; m++) { outs1[m] = &buf1[m][k * 8u]; outs3[m] = &buf3[m][k * 8u]; }
+                matmulRepackedMultiPre_Q80_Q40x8_F32(w1 + (NnSize)(g0 + k) * nb, nb, rowXs, rowXds, rowXbs, outs1, batchSize);
+                matmulRepackedMultiPre_Q80_Q40x8_F32(w3 + (NnSize)(g0 + k) * nb, nb, rowXs, rowXds, rowXbs, outs3, batchSize);
+            }
+            for (NnUint m = 0u; m < batchSize; m++)
+                quantizeSiluMul(buf1[m], buf3[m], &((NnBlockQ80 *)ccast.output[m])[b]);
+        }
+        return true;
+    }
+
+    // Batched MoE: group (y, e) pairs by expert so W1/W3 weight blocks are unpacked once across all rows selecting the same expert.
+    struct Item { NnUint expert; NnUint y; NnUint e; };
+    static thread_local std::vector<Item> items;
+    static thread_local std::vector<NnUint> segStart;
+    items.clear();
+    for (NnUint y = 0u; y < batchSize; y++)
+        for (NnUint e = 0u; e < nActiveOr1; e++)
+            items.push_back(Item{(NnUint)activeIdx[y * m1->nActiveExperts + e], y, e});
+    std::stable_sort(items.begin(), items.end(), [](const Item &a, const Item &b) { return a.expert < b.expert; });
+    segStart.clear();
+    for (NnUint i = 0u; i < items.size(); i++)
+        if (i == 0u || items[i].expert != items[i - 1u].expert) segStart.push_back(i);
+    segStart.push_back((NnUint)items.size());
+    const NnUint nSeg = (NnUint)segStart.size() - 1u;
+    SPLIT_THREADS(uStart, uEnd, nSeg * nBlocksOut, nThreads, threadIndex);
+    if (uStart >= uEnd) return true;
+
+    const bool sharedInZ = (cw1.inputSize.z == 1u);
+    const NnBlockQ80 *xs[16];
     const float *xds[16];
     const int32_t *xbs[16];
-    for (NnUint m = 0u; m < batchSize; m++) {
-        xs[m] = (const NnBlockQ80 *)cw1.input[m];
-        float *dp = xdMem + (NnSize)m * nb;
-        int32_t *bp = xbMem + (NnSize)m * nb;
-        for (NnUint j = 0u; j < nb; j++) {
-            dp[j] = CONVERT_F16_TO_F32(xs[m][j].d);
-            bp[j] = q80BlockSum8_avx2(&xs[m][j]);
-        }
-        xds[m] = dp;
-        xbs[m] = bp;
-    }
     float buf1[16][32], buf3[16][32];
     float *outs1[16], *outs3[16];
-    for (NnUint b = bStart; b < bEnd; b++) {
-        const NnUint g0 = b * 4u;
-        for (NnUint k = 0u; k < 4u; k++) {
-            for (NnUint m = 0u; m < batchSize; m++) { outs1[m] = &buf1[m][k * 8u]; outs3[m] = &buf3[m][k * 8u]; }
-            matmulRepackedMultiPre_Q80_Q40x8_F32(w1 + (NnSize)(g0 + k) * nb, nb, xs, xds, xbs, outs1, batchSize);
-            matmulRepackedMultiPre_Q80_Q40x8_F32(w3 + (NnSize)(g0 + k) * nb, nb, xs, xds, xbs, outs3, batchSize);
+    for (NnUint u = uStart; u < uEnd; u++) {
+        const NnUint s = u / nBlocksOut;
+        const NnUint blkOut = u % nBlocksOut;
+        const NnUint g0 = blkOut * 4u;
+        const NnUint ex = items[segStart[s]].expert;
+        const NnBlockQ40x8 *w1 = (const NnBlockQ40x8 *)&cw1.weight[(NnSize)ex * cw1.weightSize.nBytesXY];
+        const NnBlockQ40x8 *w3 = (const NnBlockQ40x8 *)&cw3.weight[(NnSize)ex * cw3.weightSize.nBytesXY];
+        for (NnUint i = segStart[s]; i < segStart[s + 1u]; ) {
+            NnUint M = 0u;
+            const NnUint i0 = i;
+            for (; M < 16u && i < segStart[s + 1u]; M++, i++) {
+                const NnUint y = items[i].y;
+                if (sharedInZ) {
+                    xs[M] = rowXs[y];
+                    xds[M] = rowXds[y];
+                    xbs[M] = rowXbs[y];
+                } else {
+                    xs[M] = (const NnBlockQ80 *)cw1.input[items[i].e * cw1.inputSize.y + y];
+                }
+            }
+            for (NnUint k = 0u; k < 4u; k++) {
+                for (NnUint m = 0u; m < M; m++) { outs1[m] = &buf1[m][k * 8u]; outs3[m] = &buf3[m][k * 8u]; }
+                if (sharedInZ) {
+                    matmulRepackedMultiPre_Q80_Q40x8_F32(w1 + (NnSize)(g0 + k) * nb, nb, xs, xds, xbs, outs1, M);
+                    matmulRepackedMultiPre_Q80_Q40x8_F32(w3 + (NnSize)(g0 + k) * nb, nb, xs, xds, xbs, outs3, M);
+                } else {
+                    matmulRepackedMulti_Q80_Q40x8_F32(w1 + (NnSize)(g0 + k) * nb, nb, xs, outs1, M);
+                    matmulRepackedMulti_Q80_Q40x8_F32(w3 + (NnSize)(g0 + k) * nb, nb, xs, outs3, M);
+                }
+            }
+            for (NnUint m = 0u; m < M; m++) {
+                const Item &it = items[i0 + m];
+                quantizeSiluMul(buf1[m], buf3[m], &((NnBlockQ80 *)ccast.output[it.e * ccast.outputSize.y + it.y])[blkOut]);
+            }
         }
-        for (NnUint m = 0u; m < batchSize; m++)
-            quantizeSiluMul(buf1[m], buf3[m], &((NnBlockQ80 *)ccast.output[m])[b]);
     }
     return true;
 #else
-    (void)contexts; (void)nThreads; (void)threadIndex; (void)batchSize;
+    (void)contexts; (void)nOps; (void)nThreads; (void)threadIndex; (void)batchSize;
     return false;
 #endif
 }
@@ -3335,10 +3444,12 @@ bool matmulGroupForward_Q80_Q40_F32(NnCpuOpContext *contexts, NnUint nOps, NnUin
         }
     }
     SPLIT_THREADS(uStart, uEnd, totalGroups, nThreads, threadIndex);
+    // Assign remainder small rows to highest thread indices (which receive fewer repacked groups when totalGroups % nThreads != 0)
     const NnUint rSlice = totalSmallRows / nThreads;
     const NnUint rRest = totalSmallRows % nThreads;
-    const NnUint rStart = threadIndex * rSlice + (threadIndex < rRest ? threadIndex : rRest);
-    const NnUint rEnd = rStart + rSlice + (threadIndex < rRest ? 1u : 0u);
+    const NnUint revIdx = nThreads - 1u - threadIndex;
+    const NnUint rStart = revIdx * rSlice + (revIdx < rRest ? revIdx : rRest);
+    const NnUint rEnd = rStart + rSlice + (revIdx < rRest ? 1u : 0u);
     if (uStart >= uEnd && rStart >= rEnd) return true;
     const NnUint nb = sharedN / Q80_BLOCK_SIZE;
     if (batchSize > 1u) {

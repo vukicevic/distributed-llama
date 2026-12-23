@@ -1118,6 +1118,35 @@ static void initHcStackForward(NnCpuOpContext *context) {
     ASSERT_EQ(context->inputSize.z, config->nStreams);
 }
 
+static void initSharedGateScaleForward(NnCpuOpContext *context) {
+    ASSERT_EQ(context->inputSize.x, context->outputSize.x);
+    ASSERT_EQ(context->inputSize.x, context->weightSize.y);
+    ASSERT_EQ(context->weightSize.x, 1u);
+    ASSERT_EQ(context->inputSize.z, 1u);
+    ASSERT_EQ(context->outputSize.z, 1u);
+}
+
+static void sharedGateScaleForward_F32_F32_F32(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
+    const NnUint dim = context->inputSize.x;
+    const float *w = (const float *)context->weight;
+    SPLIT_THREADS(start, end, dim, nThreads, threadIndex);
+    if (start >= end) return;
+    for (NnUint b = 0u; b < batchSize; b++) {
+        const float *x = (const float *)context->input[b];
+        const float dot = nnDotProduct_F32(x, w, dim);
+        const float g = 1.0f / (1.0f + std::exp(-dot));
+        float *out = (float *)context->output[b];
+        NnUint i = start;
+#if defined(__AVX2__)
+        const __m256 vg = _mm256_set1_ps(g);
+        for (; i + 7u < end; i += 8u)
+            _mm256_storeu_ps(out + i, _mm256_mul_ps(_mm256_loadu_ps(out + i), vg));
+#endif
+        for (; i < end; i++)
+            out[i] *= g;
+    }
+}
+
 
 
 namespace {
@@ -1136,6 +1165,7 @@ struct Qwen4OpsRegistrar {
         registerCpuOp(OP_HC_PAIR, F32_F32_F32, initHcPairForward, hcPairForward_F32_F32);
         registerCpuOp(OP_HC_STACK, F32_F32_F32, initHcStackForward, hcStackForward_F32_F32);
         registerCpuOp(OP_QWEN4_INDEXER, F32_F32_F32, initQwen4IndexerForward, qwen4IndexerForward_F32_F32_F32);
+        registerCpuOp(OP_SHARED_GATE_SCALE, F32_F32_F32, initSharedGateScaleForward, sharedGateScaleForward_F32_F32_F32);
         registerCpuFusionHcNormCast(qwen4FusedHcNormCast_F32_Q80);
         registerCpuFusionHcMixCast(qwen4FusedHcMixCast_F32_Q80);
         registerCpuFusionMoeMergeAddCast(qwen4FusedMoeMergeAddCast_F32_Q80);

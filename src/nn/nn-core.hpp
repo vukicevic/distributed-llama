@@ -105,6 +105,7 @@ enum NnOpCode {
     OP_HC_PAIR,
     OP_HC_STACK,
     OP_QWEN4_INDEXER,
+    OP_SHARED_GATE_SCALE,
     OP_DSV4_HC_FLAT_NORM,
     OP_DSV4_HC_SINKHORN,
     OP_DSV4_HC_PRE,
@@ -420,6 +421,10 @@ typedef struct {
 typedef struct {
     // empty
 } NnSigmoidOpConfig;
+
+typedef struct {
+    // empty
+} NnSharedGateScaleOpConfig;
 
 typedef struct {
     NnUint positionPipeIndex;

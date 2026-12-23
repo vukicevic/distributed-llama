@@ -274,7 +274,6 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
         const NnUint yarnRopeCacheBuf = nodeBuilder.addBuffer("rope_yarn", size2D(F_32, h->seqLen, h->rotaryDim));
 
         // MoE & Shared buffers
-        const NnUint moeInQBuf = nodeBuilder.addBuffer("moe_in_q", size3D(F_Q80, h->nActiveExperts, nBatches, h->dim));
         const NnUint moeLogitsBuf = nodeBuilder.addBuffer("moe_logits", size2D(F_32, nBatches, h->nExperts));
         const NnUint moeIdxBuf = nodeBuilder.addBuffer("moe_idx", size2D(F_32, nBatches, h->nActiveExperts));
         const NnUint moeWeightBuf = nodeBuilder.addBuffer("moe_w", size3D(F_32, h->nActiveExperts, nBatches, 1u));
@@ -443,7 +442,6 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
             // Fused FFN pre-collapse + RMSNorm + Q80 cast (also writes F32 curBuf for router!)
             ff.addOp(OP_DSV4_HC_PRE_NORM_CAST, "block_ffn_norm", il, BUF(hcResBuf), BUF(curQBuf),
                 g.rmsNormSize, NnDsv4HcPreNormCastOpConfig{ attnMixBuf, curBuf, hc, 0u, h->normEpsilon });
-            ff.addOp(OP_REPEAT_Z, "block_moe_repeat", il, BUF(curQBuf), BUF(moeInQBuf), size0(), NnRepeatZOpCodeConfig{});
 
             // Router (F32 matmul + sqrtsoftplus + bias + top-6 + norm * 1.5)
             ff.addOp(OP_MATMUL, "block_moe_gate", il, BUF(curBuf), BUF(moeLogitsBuf), g.moeGateSize, plainMatmul);
@@ -452,9 +450,9 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
 
             // Routed experts (MXFP4) — executor fuses [w1, w3, SWIGLU_CLAMP_Q80] into 1 L1-hot pass!
             const NnMatmulOpConfig moeMatmul{ h->nExperts, h->nActiveExperts, moeIdxBuf, BATCH_MODE_ALL };
-            ff.addOp(OP_MATMUL, "block_moe_w1", il, BUF(moeInQBuf), BUF(moeDBuf),
+            ff.addOp(OP_MATMUL, "block_moe_w1", il, BUF(curQBuf), BUF(moeDBuf),
                 size3D(et, h->nExperts, g.moeW1Slice.n, g.moeW1Slice.d0), moeMatmul);
-            ff.addOp(OP_MATMUL, "block_moe_w3", il, BUF(moeInQBuf), BUF(moeLBuf),
+            ff.addOp(OP_MATMUL, "block_moe_w3", il, BUF(curQBuf), BUF(moeLBuf),
                 size3D(et, h->nExperts, g.moeW3Slice.n, g.moeW3Slice.d0), moeMatmul);
             ff.addOp(OP_DSV4_SWIGLU_CLAMP, "block_moe_act", il, BUF(moeDBuf), BUF(moeDQBuf),
                 size0(), NnDsv4SwigluClampOpConfig{ moeLBuf, h->swigluLimit });
