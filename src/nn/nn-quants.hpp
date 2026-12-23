@@ -52,6 +52,7 @@ NnFp16 convertF32ToF16Impl(const float x);
 
 #define Q40_BLOCK_SIZE 32
 #define Q80_BLOCK_SIZE 32
+#define MXFP4_BLOCK_SIZE 32
 
 enum NnFloatType {
     F_UNK = -1,
@@ -59,6 +60,7 @@ enum NnFloatType {
     F_16 = 1,
     F_Q40 = 2,
     F_Q80 = 3,
+    F_MXFP4 = 4,
 };
 
 typedef struct {
@@ -71,11 +73,30 @@ typedef struct {
     std::int8_t qs[Q80_BLOCK_SIZE];
 } NnBlockQ80;
 
+typedef struct {
+    std::uint8_t e;
+    std::uint8_t qs[MXFP4_BLOCK_SIZE / 2];
+} NnBlockMXFP4;
+static_assert(sizeof(NnBlockMXFP4) == 17, "NnBlockMXFP4 must be 17 bytes");
+
+extern const std::int8_t mxfp4Values[16];
+extern float e8m0ToF32HalfLookup[256];
+
+inline static float convertE8M0toF32HalfImpl(const std::uint8_t e) {
+    const std::uint32_t bits = (e < 2u) ? (0x00200000u << e) : ((std::uint32_t)(e - 1u) << 23);
+    float result;
+    std::memcpy(&result, &bits, sizeof(float));
+    return result;
+}
+
+#define CONVERT_E8M0_TO_F32_HALF(e) (e8m0ToF32HalfLookup[(std::uint8_t)(e)])
+
 void initQuants();
 void quantizeF32toQ80(const float *input, NnBlockQ80 *output, const NnUint k, const NnUint nThreads, const NnUint threadIndex);
 void dequantizeQ80toF32(const NnBlockQ80 *input, float* output, const NnUint k, const NnUint nThreads, const NnUint threadIndex);
 void quantizeF32toQ40(const float *x, NnBlockQ40 *output, const NnUint n, const NnUint nThreads, const NnUint threadIndex);
 void dequantizeQ40toF32(const NnBlockQ40 *x, float *output, const NnUint n, const NnUint nThreads, const NnUint threadIndex);
+void dequantizeMXFP4toF32(const NnBlockMXFP4 *x, float *output, const NnUint n, const NnUint nThreads, const NnUint threadIndex);
 
 const char *floatTypeToString(NnFloatType type);
 

@@ -1,0 +1,525 @@
+#include "nn-quants.hpp"
+#include "nn-core.hpp"
+#include "nn-cpu.hpp"
+#include "nn-cpu-ops.hpp"
+#include "nn-executor.hpp"
+#include "nn-network.hpp"
+#include "../graphs/dsv41-graph.hpp"
+#include <cassert>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <random>
+#include <thread>
+#include <vector>
+
+static void runThreaded(NnUint nThreads, NnUint batchSize, NnCpuOpContext *ctx, NnCpuOpForward fn) {
+    if (nThreads <= 1u) { fn(1u, 0u, batchSize, ctx); return; }
+    std::vector<std::thread> ts;
+    for (NnUint t = 0u; t < nThreads; t++) ts.emplace_back([=]() { fn(nThreads, t, batchSize, ctx); });
+    for (auto &th : ts) th.join();
+}
+
+static void assertClose(float a, float b, float tol, const char *label) {
+    if (!std::isfinite(a) || !std::isfinite(b) || std::fabs(a - b) > tol) {
+        printf("[FAIL] %s: got=%.7f ref=%.7f diff=%.3e tol=%.3e\n", label, a, b, std::fabs(a - b), tol);
+        std::exit(1);
+    }
+}
+
+static void testHcOps() {
+    std::mt19937 rng(101);
+    std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+    const NnUint hc = 4u, dim = 64u, hcDim = hc * dim, mixDim = 24u, B = 2u;
+
+    std::vector<float> inp(B * hcDim), normed(B * hcDim);
+    for (float &v : inp) v = dist(rng);
+
+    // 1. HC_FLAT_NORM
+    NnDsv4HcFlatNormOpConfig fnCfg{ 1e-20f };
+    NnByte *inP[2] = { (NnByte *)&inp[0], (NnByte *)&inp[hcDim] };
+    NnByte *outP[2] = { (NnByte *)&normed[0], (NnByte *)&normed[hcDim] };
+    NnCpuOpContext ctx; std::memset(&ctx, 0, sizeof(ctx));
+    ctx.opConfig = &fnCfg; ctx.nBatches = B;
+    ctx.input = inP; ctx.inputSize = size2D(F_32, B, hcDim);
+    ctx.output = outP; ctx.outputSize = size2D(F_32, B, hcDim);
+    runThreaded(4u, B, &ctx, getCpuOpForward(OP_DSV4_HC_FLAT_NORM, F32_F32_F32));
+    for (NnUint b = 0; b < B; b++) {
+        double ss = 0.0;
+        for (NnUint i = 0; i < hcDim; i++) ss += (double)inp[b * hcDim + i] * inp[b * hcDim + i];
+        float inv = 1.0f / std::sqrt((float)(ss / hcDim) + 1e-20f);
+        for (NnUint i = 0; i < hcDim; i++) assertClose(normed[b * hcDim + i], inp[b * hcDim + i] * inv, 1e-5f, "hc_flat_norm");
+    }
+
+    // 2. HC_SINKHORN
+    std::vector<float> raw(B * mixDim), mix(B * mixDim), w(mixDim + 3u);
+    for (float &v : raw) v = dist(rng);
+    for (float &v : w) v = dist(rng);
+    NnDsv4HcSinkhornOpConfig shCfg{ hc, 20u, 1e-6f };
+    NnByte *rawP[2] = { (NnByte *)&raw[0], (NnByte *)&raw[mixDim] };
+    NnByte *mixP[2] = { (NnByte *)&mix[0], (NnByte *)&mix[mixDim] };
+    std::memset(&ctx, 0, sizeof(ctx));
+    ctx.opConfig = &shCfg; ctx.nBatches = B;
+    ctx.input = rawP; ctx.inputSize = size2D(F_32, B, mixDim);
+    ctx.output = mixP; ctx.outputSize = size2D(F_32, B, mixDim);
+    ctx.weight = (NnByte *)w.data(); ctx.weightSize = size1D(F_32, mixDim + 3u);
+    runThreaded(4u, B, &ctx, getCpuOpForward(OP_DSV4_HC_SINKHORN, F32_F32_F32));
+    // Verify doubly stochastic (row & col sums ~ 1) + pre/post ranges
+    for (NnUint b = 0; b < B; b++) {
+        const float *m = &mix[b * mixDim];
+        for (NnUint k = 0; k < 4; k++) {
+            assert(m[k] > 0.0f && m[k] <= 1.0001f);
+            assert(m[4 + k] > 0.0f && m[4 + k] < 2.0f);
+        }
+        for (NnUint dst = 0; dst < 4; dst++) {
+            float cs = 0.0f;
+            for (NnUint src = 0; src < 4; src++) cs += m[8 + src * 4 + dst];
+            assertClose(cs, 1.0f, 1e-4f, "sinkhorn_col_sum");
+        }
+        for (NnUint src = 0; src < 4; src++) {
+            float rs = 0.0f;
+            for (NnUint dst = 0; dst < 4; dst++) rs += m[8 + src * 4 + dst];
+            assertClose(rs, 1.0f, 1e-3f, "sinkhorn_row_sum");
+        }
+    }
+
+    // 3. HC_PRE (copyStream0=1 and copyStream0=0)
+    std::vector<float> cur(B * dim);
+    NnByte *bufs[2] = { (NnByte *)mix.data(), (NnByte *)inp.data() };
+    NnByte *curP[2] = { (NnByte *)&cur[0], (NnByte *)&cur[dim] };
+    NnDsv4HcPreOpConfig preCfg{ 0u, hc, 0u };
+    std::memset(&ctx, 0, sizeof(ctx));
+    ctx.opConfig = &preCfg; ctx.nBatches = B; ctx.buffers = bufs;
+    ctx.input = inP; ctx.inputSize = size2D(F_32, B, hcDim);
+    ctx.output = curP; ctx.outputSize = size2D(F_32, B, dim);
+    runThreaded(4u, B, &ctx, getCpuOpForward(OP_DSV4_HC_PRE, F32_F32_F32));
+    for (NnUint b = 0; b < B; b++) {
+        for (NnUint i = 0; i < dim; i++) {
+            float ref = 0.0f;
+            for (NnUint s = 0; s < 4; s++) ref += mix[b * mixDim + s] * inp[b * hcDim + s * dim + i];
+            assertClose(cur[b * dim + i], ref, 1e-5f, "hc_pre");
+        }
+    }
+
+    // 4. HC_POST IN-PLACE (output aliases residual!) with 4-slice Q80 input!
+    std::vector<float> resOrig = inp;
+    std::vector<float> resWork = inp;
+    std::vector<float> curSlices(B * 4u * dim);
+    for (float &v : curSlices) v = dist(rng);
+    std::vector<NnBlockQ80> curSlicesQ(B * 4u * (dim / 32u));
+    quantizeF32toQ80(curSlices.data(), curSlicesQ.data(), B * 4u * dim, 1u, 0u);
+    std::vector<float> curSlicesDequant(B * 4u * dim);
+    dequantizeQ80toF32(curSlicesQ.data(), curSlicesDequant.data(), B * 4u * dim, 1u, 0u);
+
+    bufs[1] = (NnByte *)resWork.data();
+    NnByte *qInP[2] = { (NnByte *)&curSlicesQ[0], (NnByte *)&curSlicesQ[4u * (dim / 32u)] };
+    NnByte *resOutP[2] = { (NnByte *)&resWork[0], (NnByte *)&resWork[hcDim] };
+    NnDsv4HcPostOpConfig postCfg{ 1u, 0u, hc };
+    std::memset(&ctx, 0, sizeof(ctx));
+    ctx.opConfig = &postCfg; ctx.nBatches = B; ctx.buffers = bufs;
+    ctx.input = qInP; ctx.inputSize = size2D(F_Q80, B, 4u * dim);
+    ctx.output = resOutP; ctx.outputSize = size2D(F_32, B, hcDim);
+    runThreaded(4u, B, &ctx, getCpuOpForward(OP_DSV4_HC_POST, Q80_Q80_F32));
+    for (NnUint b = 0; b < B; b++) {
+        const float *post = &mix[b * mixDim + 4];
+        const float *comb = &mix[b * mixDim + 8];
+        for (NnUint dst = 0; dst < 4; dst++) {
+            for (NnUint i = 0; i < dim; i++) {
+                float xSum = 0.0f;
+                for (NnUint sl = 0; sl < 4; sl++) xSum += curSlicesDequant[(b * 4u + sl) * dim + i];
+                float ref = post[dst] * xSum;
+                for (NnUint src = 0; src < 4; src++) ref += comb[src * 4 + dst] * resOrig[b * hcDim + src * dim + i];
+                assertClose(resWork[b * hcDim + dst * dim + i], ref, 1e-4f, "hc_post_q80_inplace");
+            }
+        }
+    }
+    printf("[PASS] mHC ops (FLAT_NORM, SINKHORN-20, PRE, POST in-place Q80 4-slice)\n");
+}
+
+static void testRopeAndSwa() {
+    std::mt19937 rng(202);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    const NnUint nHeads = 4u, headDim = 512u, rotDim = 64u, rotOff = 448u, seqLen = 256u, win = 8u;
+    std::vector<float> qOrig(nHeads * headDim), qWork;
+    for (float &v : qOrig) v = dist(rng);
+    qWork = qOrig;
+
+    std::vector<float> ropeCache(seqLen * rotDim, 0.0f);
+    NnByte bufFlags[2] = { 0, 0 };
+    float posVal = 37.0f;
+    NnByte *pipes[1] = { (NnByte *)&posVal };
+    NnByte *bufs[2] = { (NnByte *)ropeCache.data(), nullptr };
+    NnByte *qPtr = (NnByte *)qWork.data();
+
+    NnDsv4RopeOpConfig rFwd{ 0u, 0u, nHeads, headDim, rotDim, rotOff, seqLen, 160000.0f, 65536u, 16.0f, 32.0f, 1.0f, 0u };
+    NnCpuOpContext ctx; std::memset(&ctx, 0, sizeof(ctx));
+    ctx.opConfig = &rFwd; ctx.nBatches = 1u; ctx.pipes = pipes; ctx.buffers = bufs; ctx.bufferFlags = bufFlags;
+    ctx.input = &qPtr; ctx.inputSize = size2D(F_32, 1u, nHeads * headDim);
+    ctx.output = &qPtr; ctx.outputSize = size2D(F_32, 1u, nHeads * headDim);
+    getCpuOpForwardInit(OP_DSV4_ROPE, F32_F32_F32)(&ctx);
+    runThreaded(4u, 1u, &ctx, getCpuOpForward(OP_DSV4_ROPE, F32_F32_F32));
+    // First 448 dims untouched, last 64 rotated
+    for (NnUint h = 0; h < nHeads; h++)
+        for (NnUint i = 0; i < rotOff; i++)
+            assertClose(qWork[h * headDim + i], qOrig[h * headDim + i], 0.0f, "rope_nope_untouched");
+    // Inverse RoPE restores original!
+    NnDsv4RopeOpConfig rInv = rFwd; rInv.isInverse = 1u;
+    ctx.opConfig = &rInv;
+    runThreaded(4u, 1u, &ctx, getCpuOpForward(OP_DSV4_ROPE, F32_F32_F32));
+    for (NnUint i = 0; i < nHeads * headDim; i++)
+        assertClose(qWork[i], qOrig[i], 1e-5f, "rope_inv_roundtrip");
+
+    // SWA-8 wrap test with learned sinks
+    std::vector<float> kvCache(win * headDim, 0.0f);
+    std::vector<std::vector<float>> allKv(15, std::vector<float>(headDim));
+    NnDsv4KvWriteOpConfig kwCfg{ 0u, win };
+    NnByte *kvCachePtr = (NnByte *)kvCache.data();
+    for (NnUint p = 0; p < 15u; p++) {
+        for (float &v : allKv[p]) v = dist(rng);
+        posVal = (float)p;
+        NnByte *kvInP = (NnByte *)allKv[p].data();
+        std::memset(&ctx, 0, sizeof(ctx));
+        ctx.opConfig = &kwCfg; ctx.nBatches = 1u; ctx.pipes = pipes;
+        ctx.input = &kvInP; ctx.inputSize = size2D(F_32, 1u, headDim);
+        ctx.output = &kvCachePtr; ctx.outputSize = size2D(F_32, win, headDim);
+        runThreaded(4u, 1u, &ctx, getCpuOpForward(OP_DSV4_KV_WRITE, F32_F32_F32));
+    }
+    // Attend at pos=14 -> should see positions [7..14] (8 tokens) + sink!
+    std::vector<float> sinks = { 0.5f, -1.0f, 3.0f, 0.0f };
+    std::vector<float> attOut(nHeads * headDim, 0.0f);
+    bufs[1] = (NnByte *)kvCache.data();
+    NnByte *attOutP = (NnByte *)attOut.data();
+    NnDsv4SwaAttOpConfig swaCfg{ 0u, 1u, nHeads, headDim, win, 1.0f / std::sqrt((float)headDim) };
+    std::memset(&ctx, 0, sizeof(ctx));
+    ctx.opConfig = &swaCfg; ctx.nBatches = 1u; ctx.pipes = pipes; ctx.buffers = bufs;
+    ctx.input = &qPtr; ctx.inputSize = size2D(F_32, 1u, nHeads * headDim);
+    ctx.output = &attOutP; ctx.outputSize = size2D(F_32, 1u, nHeads * headDim);
+    ctx.weight = (NnByte *)sinks.data(); ctx.weightSize = size1D(F_32, nHeads);
+    runThreaded(4u, 1u, &ctx, getCpuOpForward(OP_DSV4_SWA_ATT, F32_F32_F32));
+
+    for (NnUint h = 0; h < nHeads; h++) {
+        float sc[8];
+        float mx = sinks[h];
+        for (NnUint t = 0; t < 8u; t++) {
+            float dot = 0.0f;
+            for (NnUint d = 0; d < headDim; d++) dot += qWork[h * headDim + d] * allKv[7u + t][d];
+            sc[t] = dot / std::sqrt((float)headDim);
+            if (sc[t] > mx) mx = sc[t];
+        }
+        float den = std::exp(sinks[h] - mx);
+        for (NnUint t = 0; t < 8u; t++) { sc[t] = std::exp(sc[t] - mx); den += sc[t]; }
+        for (NnUint d = 0; d < headDim; d++) {
+            float ref = 0.0f;
+            for (NnUint t = 0; t < 8u; t++) ref += (sc[t] / den) * allKv[7u + t][d];
+            assertClose(attOut[h * headDim + d], ref, 1e-5f, "swa_att_sinks");
+        }
+    }
+    printf("[PASS] YaRN RoPE/deRoPE round-trip + SWA ring wrap + learned sinks\n");
+}
+
+static void testMoeSwigluEngram() {
+    std::mt19937 rng(303);
+    std::uniform_real_distribution<float> dist(-25.0f, 25.0f);
+
+    // 1. MOE_GATE sqrtsoftplus + bias + top-6 + norm * 1.5
+    const NnUint nExp = 384u, k = 6u;
+    std::vector<float> logits(nExp), bias(nExp), wOut(k), idxOut(k);
+    for (float &v : logits) v = dist(rng);
+    for (float &v : bias) v = dist(rng) * 0.05f;
+    NnByte *bufs[2] = { (NnByte *)idxOut.data(), nullptr };
+    NnByte *inP = (NnByte *)logits.data(), *outP = (NnByte *)wOut.data();
+    NnByte *wOutPtrs[6]; for (NnUint j = 0; j < k; j++) wOutPtrs[j] = (NnByte *)&wOut[j];
+    NnDsv4MoeGateOpConfig mgCfg{ k, 0u, 1u, 1.5f, 1e-20f };
+    NnCpuOpContext ctx; std::memset(&ctx, 0, sizeof(ctx));
+    ctx.opConfig = &mgCfg; ctx.nBatches = 1u; ctx.buffers = bufs;
+    ctx.input = &inP; ctx.inputSize = size2D(F_32, 1u, nExp);
+    ctx.output = wOutPtrs; ctx.outputSize = size3D(F_32, k, 1u, 1u);
+    ctx.weight = (NnByte *)bias.data(); ctx.weightSize = size1D(F_32, nExp);
+    runThreaded(2u, 1u, &ctx, getCpuOpForward(OP_DSV4_MOE_GATE, F32_F32_F32));
+    float wSum = 0.0f;
+    for (NnUint j = 0; j < k; j++) { assert(wOut[j] >= 0.0f); wSum += wOut[j]; }
+    assertClose(wSum, 1.5f, 1e-5f, "moe_gate_sum");
+
+    // 2. SWIGLU_CLAMP
+    std::vector<float> gate = { -15.0f, 0.0f, 5.0f, 15.0f, 100.0f };
+    std::vector<float> up   = { -20.0f, 20.0f, -5.0f, 12.0f, -12.0f };
+    std::vector<float> swOut(5);
+    NnBufferConfig bCfg[1]; bCfg[0].size = size3D(F_32, 1u, 1u, 5u);
+    bufs[0] = (NnByte *)up.data();
+    inP = (NnByte *)gate.data(); outP = (NnByte *)swOut.data();
+    NnDsv4SwigluClampOpConfig swCfg{ 0u, 10.0f };
+    std::memset(&ctx, 0, sizeof(ctx));
+    ctx.opConfig = &swCfg; ctx.nBatches = 1u; ctx.buffers = bufs; ctx.bufferConfigs = bCfg;
+    ctx.input = &inP; ctx.inputSize = size3D(F_32, 1u, 1u, 5u);
+    ctx.output = &outP; ctx.outputSize = size3D(F_32, 1u, 1u, 5u);
+    runThreaded(2u, 1u, &ctx, getCpuOpForward(OP_DSV4_SWIGLU_CLAMP, F32_F32_F32));
+    for (int i = 0; i < 5; i++) {
+        float g = std::min(gate[i], 10.0f);
+        float u = std::max(-10.0f, std::min(10.0f, up[i]));
+        assertClose(swOut[i], (g / (1.0f + std::exp(-g))) * u, 1e-5f, "swiglu_clamp");
+    }
+
+    // 3. ENGRAM_EMBED (with real temp external file pread!) + ENGRAM_GATE
+    const char *tmpTable = "/tmp/dsv41_engram_test.bin";
+    const NnUint nRows = 128u, hDim = 64u, nBlocks = hDim / 32u;
+    std::vector<NnBlockQ80> tbl(nRows * nBlocks);
+    for (NnUint r = 0; r < nRows; r++) {
+        for (NnUint b = 0; b < nBlocks; b++) {
+            tbl[r * nBlocks + b].d = CONVERT_F32_TO_F16(0.01f * (float)(r + 1));
+            std::memset(tbl[r * nBlocks + b].qs, (int8_t)((r % 100) + 1), 32);
+        }
+    }
+    const std::uint64_t hdrSkip = 128u;
+    {
+        std::ofstream ofs(tmpTable, std::ios::binary);
+        std::vector<char> pad(hdrSkip, 0);
+        ofs.write(pad.data(), pad.size());
+        ofs.write((const char *)tbl.data(), tbl.size() * sizeof(NnBlockQ80));
+    }
+    std::vector<std::int32_t> tokMap = { 10, 20, 3, -1, 50, 60 }; // token 3 is dead (-1), token 2 is pad (cid=3)
+    std::vector<std::int32_t> hist(16, 0);
+    std::vector<NnBlockQ80> embOut(6u * nBlocks); // nGram=4, headsPerGram=2 -> 6 heads
+    NnDsv4EngramEmbedOpConfig eCfg; std::memset(&eCfg, 0, sizeof(eCfg));
+    eCfg.positionPipeIndex = 0u; eCfg.historyBufferIndex = 0u;
+    eCfg.nGram = 4u; eCfg.headsPerGram = 2u; eCfg.headDim = hDim; eCfg.padTokenId = 2u; eCfg.nRows = nRows;
+    eCfg.multipliers[0] = 3; eCfg.multipliers[1] = 5; eCfg.multipliers[2] = 7; eCfg.multipliers[3] = 11;
+    for (NnUint h = 0; h < 6u; h++) { eCfg.offsets[h] = h * 17u; eCfg.vocabSizes[h] = 17u; }
+    eCfg.tableFileOffset = hdrSkip;
+    std::strncpy(eCfg.tableFilePath, tmpTable, NN_DSV4_ENGRAM_MAX_PATH - 1);
+
+    float posV = 0.0f, tokV = 4.0f;
+    NnByte *pipes[1] = { (NnByte *)&posV };
+    bufs[0] = (NnByte *)hist.data();
+    inP = (NnByte *)&tokV; outP = (NnByte *)embOut.data();
+    std::memset(&ctx, 0, sizeof(ctx));
+    ctx.opConfig = &eCfg; ctx.nBatches = 1u; ctx.pipes = pipes; ctx.buffers = bufs;
+    ctx.input = &inP; ctx.inputSize = size2D(F_32, 1u, 1u);
+    ctx.output = &outP; ctx.outputSize = size2D(F_Q80, 1u, 6u * hDim);
+    ctx.weight = (NnByte *)tokMap.data(); ctx.weightSize = size1D(F_32, (NnUint)tokMap.size());
+    runThreaded(2u, 1u, &ctx, getCpuOpForward(OP_DSV4_ENGRAM_EMBED, F32_F32_Q80));
+    // Verify expected row for pos=0, tok=4 (cid=50), shifts 1..3 blocked -> pad=3
+    std::uint64_t rolling = 50ull * 3ull;
+    for (NnUint o = 1u; o < 4u; o++) {
+        rolling ^= 3ull * eCfg.multipliers[o];
+        for (NnUint h = 0; h < 2u; h++) {
+            NnUint col = (o - 1u) * 2u + h;
+            NnUint expRow = (NnUint)((rolling % 17ull) + col * 17u);
+            assert(embOut[col * nBlocks].qs[0] == (int8_t)((expRow % 100) + 1));
+        }
+    }
+    std::remove(tmpTable);
+
+    // 4. ENGRAM_GATE
+    const NnUint dim = 64u, hc = 4u;
+    std::vector<float> kv(5u * dim), eg(4u * dim), res(4u * dim), resOrig(4u * dim);
+    for (float &v : kv) v = dist(rng) * 0.1f;
+    for (float &v : eg) v = dist(rng) * 0.1f;
+    for (float &v : res) v = dist(rng) * 0.1f;
+    resOrig = res;
+    bufs[0] = (NnByte *)res.data();
+    inP = (NnByte *)kv.data(); outP = (NnByte *)res.data();
+    NnDsv4EngramGateOpConfig egCfg{ 0u, hc, dim, 1e-20f };
+    std::memset(&ctx, 0, sizeof(ctx));
+    ctx.opConfig = &egCfg; ctx.nBatches = 1u; ctx.buffers = bufs;
+    ctx.input = &inP; ctx.inputSize = size2D(F_32, 1u, 5u * dim);
+    ctx.output = &outP; ctx.outputSize = size2D(F_32, 1u, 4u * dim);
+    ctx.weight = (NnByte *)eg.data(); ctx.weightSize = size1D(F_32, 4u * dim);
+    runThreaded(4u, 1u, &ctx, getCpuOpForward(OP_DSV4_ENGRAM_GATE, F32_F32_F32));
+    for (NnUint s = 0; s < 4u; s++) {
+        float sx = 0, sk = 0;
+        for (NnUint i = 0; i < dim; i++) { sx += resOrig[s * dim + i] * resOrig[s * dim + i]; sk += kv[s * dim + i] * kv[s * dim + i]; }
+        float ix = 1.0f / std::sqrt(sx / dim + 1e-20f), ik = 1.0f / std::sqrt(sk / dim + 1e-20f);
+        float dot = 0.0f;
+        for (NnUint i = 0; i < dim; i++) dot += (resOrig[s * dim + i] * ix) * (kv[s * dim + i] * ik) * eg[s * dim + i];
+        dot /= std::sqrt((float)dim);
+        float mag = std::sqrt(std::max(std::fabs(dot), 1e-6f));
+        float g = 1.0f / (1.0f + std::exp(-((dot < 0.0f) ? -mag : mag)));
+        for (NnUint i = 0; i < dim; i++)
+            assertClose(res[s * dim + i], resOrig[s * dim + i] + g * kv[4u * dim + i], 1e-5f, "engram_gate");
+    }
+    printf("[PASS] MoE sqrtsoftplus gate, clamped SwiGLU, Engram hash/pread & gate\n");
+}
+
+// End-to-end synthetic DeepSeek-V4.1 .m model test (builds tiny valid .m, loads via Dsv41LlmModel, executes 1-node & verifies 8-node graph build!)
+static void testEndToEndSyntheticModel() {
+    const char *mPath = "/tmp/dsv41_synth.m";
+    const char *ePath = "/tmp/dsv41_synth_engram.bin";
+    const char *jPath = "/tmp/dsv41_synth.m.json";
+
+    const int dim = 128, nLayers = 3, nHeads = 8, headDim = 64, rotDim = 32;
+    const int qRank = 64, oRank = 32, oGroups = 8, swa = 8;
+    const int nExp = 16, nAct = 4, moeH = 64, shH = 64, hc = 4, vocab = 64;
+    const int engramLayers = 1, engramNgram = 4, engramHpg = 2, engramHDim = 32, engramRows = 128;
+    const int engramNHeads = (engramNgram - 1) * engramHpg; // 6
+    const int engramDim = engramNHeads * engramHDim; // 192
+    const int hcDim = hc * dim, hcMix = (2 + hc) * hc;
+    const int groupIn = (nHeads / oGroups) * headDim; // 64
+
+    // Write tiny external Engram Q80 table
+    std::mt19937 rng(404);
+    {
+        std::vector<NnBlockQ80> tbl(engramRows * (engramHDim / 32));
+        for (auto &b : tbl) { b.d = CONVERT_F32_TO_F16(0.01f); for (int k = 0; k < 32; k++) b.qs[k] = (int8_t)((rng() % 21) - 10); }
+        std::ofstream ofs(ePath, std::ios::binary);
+        ofs.write((const char *)tbl.data(), tbl.size() * sizeof(NnBlockQ80));
+    }
+    {
+        std::ofstream ofs(jPath);
+        ofs << "{\"external\": {\"engram_table\": {\"shard_path\": \"" << ePath << "\", \"data_offset\": 0}}}\n";
+    }
+
+    // Write tiny .m file matching converter/convert-model-dsv41-gguf.py layout
+    std::vector<std::pair<int, int>> hkv = {
+        {DSV41_VERSION, 1}, {DSV41_ARCH_TYPE, DSV41_ARCH}, {DSV41_DIM, dim}, {DSV41_N_LAYERS, nLayers},
+        {DSV41_N_HEADS, nHeads}, {DSV41_N_KV_HEADS, 1}, {DSV41_VOCAB_SIZE, vocab}, {DSV41_MAX_SEQ_LEN, 64},
+        {DSV41_ROPE_THETA, 10000}, {DSV41_COMPRESS_ROPE_THETA, 160000}, {DSV41_ROPE_ORIG_CTX, 65536},
+        {DSV41_ROPE_YARN_FACTOR, 16}, {DSV41_ROPE_YARN_BETA_FAST, 32}, {DSV41_ROPE_YARN_BETA_SLOW, 1},
+        {DSV41_WEIGHT_FLOAT_TYPE, F_Q80}, {DSV41_EXPERT_FLOAT_TYPE, F_MXFP4},
+        {DSV41_HEAD_DIM, headDim}, {DSV41_ROTARY_DIM, rotDim}, {DSV41_Q_LORA_RANK, qRank},
+        {DSV41_O_LORA_RANK, oRank}, {DSV41_O_GROUPS, oGroups}, {DSV41_SLIDING_WINDOW, swa},
+        {DSV41_N_EXPERTS, nExp}, {DSV41_N_ACTIVE_EXPERTS, nAct}, {DSV41_MOE_HIDDEN_DIM, moeH},
+        {DSV41_SHARED_HIDDEN_DIM, shH}, {DSV41_ROUTED_SCALE_X1000, 1500}, {DSV41_SWIGLU_LIMIT_X1000, 10000},
+        {DSV41_HC_COUNT, hc}, {DSV41_HC_SINKHORN_ITERS, 20},
+        {DSV41_ENGRAM_N_LAYERS, engramLayers}, {DSV41_ENGRAM_LAYER_0, 1}, {DSV41_ENGRAM_LAYER_1, -1},
+        {DSV41_ENGRAM_NGRAM_SIZE, engramNgram}, {DSV41_ENGRAM_HEADS_PER_NGRAM, engramHpg},
+        {DSV41_ENGRAM_HEAD_DIM, engramHDim}, {DSV41_ENGRAM_N_ROWS, engramRows}, {DSV41_ENGRAM_PAD_ID, 2},
+    };
+    {
+        std::ofstream f(mPath, std::ios::binary);
+        int magic = LLM_MAGIC_DSV41;
+        int hSize = 8 + (int)hkv.size() * 8;
+        f.write((const char *)&magic, 4);
+        f.write((const char *)&hSize, 4);
+        for (auto &kv : hkv) { f.write((const char *)&kv.first, 4); f.write((const char *)&kv.second, 4); }
+
+        auto writeF32 = [&](NnSize n, float scale) {
+            std::vector<float> v(n);
+            for (NnSize i = 0; i < n; i++) v[i] = ((float)((int)(rng() % 200) - 100)) * scale;
+            f.write((const char *)v.data(), n * 4);
+        };
+        auto writeQ80 = [&](NnSize n) {
+            std::vector<NnBlockQ80> b(n / 32);
+            for (auto &x : b) { x.d = CONVERT_F32_TO_F16(0.005f); for (int k = 0; k < 32; k++) x.qs[k] = (int8_t)((int)(rng() % 21) - 10); }
+            f.write((const char *)b.data(), b.size() * sizeof(NnBlockQ80));
+        };
+        auto writeMXFP4 = [&](NnSize n) {
+            std::vector<NnBlockMXFP4> b(n / 32);
+            for (auto &x : b) { x.e = 122; for (int k = 0; k < 16; k++) x.qs[k] = (uint8_t)(rng() & 0xFF); }
+            f.write((const char *)b.data(), b.size() * sizeof(NnBlockMXFP4));
+        };
+
+        // embedding
+        writeQ80((NnSize)vocab * dim);
+        // engram_hash_data: mults[4], offs[6], primes[6]
+        std::vector<int64_t> hd = {3, 5, 7, 11, 0, 17, 34, 51, 68, 85, 17, 17, 17, 17, 17, 17};
+        f.write((const char *)hd.data(), hd.size() * 8);
+        // engram_token_map
+        std::vector<int32_t> tm(vocab);
+        for (int i = 0; i < vocab; i++) tm[i] = i;
+        f.write((const char *)tm.data(), tm.size() * 4);
+        // compress_ratios: [0, 0, 2]
+        int32_t cr[3] = {0, 0, 2};
+        f.write((const char *)cr, sizeof(cr));
+
+        for (int il = 0; il < nLayers; il++) {
+            if (il == 1) {
+                writeQ80((NnSize)(dim * (hc + 1)) * engramDim);
+                writeF32((NnSize)hcDim, 0.01f);
+            }
+            writeF32((NnSize)hcMix * hcDim, 0.002f); // hc_attn_fn
+            writeF32((NnSize)hcMix, 0.01f);          // hc_attn_base
+            writeF32(3u, 0.01f);                     // hc_attn_scale
+            writeF32((NnSize)dim, 0.01f);            // attn_norm
+            writeQ80((NnSize)qRank * dim);           // wq_a
+            writeF32((NnSize)qRank, 0.01f);          // attn_q_a_norm
+            writeQ80((NnSize)(nHeads * headDim) * qRank); // wq_b
+            writeQ80((NnSize)headDim * dim);         // wkv
+            writeF32((NnSize)headDim, 0.01f);        // attn_kv_norm
+            writeF32((NnSize)nHeads, 0.01f);         // attn_sinks
+            writeQ80((NnSize)oGroups * oRank * groupIn); // wo_a
+            writeQ80((NnSize)dim * (oGroups * oRank));   // wo_b
+            writeF32((NnSize)hcMix * hcDim, 0.002f); // hc_ffn_fn
+            writeF32((NnSize)hcMix, 0.01f);          // hc_ffn_base
+            writeF32(3u, 0.01f);                     // hc_ffn_scale
+            writeF32((NnSize)dim, 0.01f);            // ffn_norm
+            writeF32((NnSize)nExp * dim, 0.005f);    // moe_gate
+            writeF32((NnSize)nExp, 0.001f);          // moe_bias
+            writeMXFP4((NnSize)nExp * moeH * dim);   // moe_w1
+            writeMXFP4((NnSize)nExp * moeH * dim);   // moe_w3
+            writeMXFP4((NnSize)nExp * dim * moeH);   // moe_w2
+            writeQ80((NnSize)shH * dim);             // sh_w1
+            writeQ80((NnSize)shH * dim);             // sh_w3
+            writeQ80((NnSize)dim * shH);             // sh_w2
+        }
+        writeF32((NnSize)dim, 0.01f);                // final_norm
+        writeQ80((NnSize)vocab * dim);               // final_logits
+    }
+
+    // 1. Verify 8-node graph construction succeeds cleanly
+    int magic = loadLlmMagic(mPath);
+    assert(magic == LLM_MAGIC_DSV41);
+    const LlmModel &model = resolveLlmModel(magic);
+    auto hdr8 = loadLlmHeader(model, magic, mPath, 64u, F_Q80);
+    auto g8 = model.buildGraph(hdr8.get(), 8u, 4u);
+    assert(g8->netConfig.nNodes == 8u);
+    printf("[PASS] 8-node DeepSeek-V4.1 graph build succeeded (%u segments/node)\n", g8->nodeConfigs[0].nSegments);
+
+    // 2. Execute 1-node forward: 10 sequential tokens (crossing swa=8 wrap) AND compare against batch=4 prefill!
+    auto hdr1 = loadLlmHeader(model, magic, mPath, 64u, F_Q80);
+    model.printHeader(hdr1.get());
+    auto g1 = model.buildGraph(hdr1.get(), 1u, 4u);
+    NnNetExecution exec(4u, &g1->netConfig);
+    std::vector<NnExecutorDevice> devs;
+    devs.push_back(NnExecutorDevice(new NnCpuDevice(&g1->netConfig, &g1->nodeConfigs[0], &exec), -1, -1));
+    NnFakeNodeSynchronizer fakeSync;
+    NnExecutor executor(&g1->netConfig, &g1->nodeConfigs[0], &devs, &exec, &fakeSync, false);
+    NnRootWeightLoader loader(&executor, nullptr, 1u);
+    model.loadGraph(mPath, g1.get(), &loader);
+
+    float *posPipe = (float *)exec.pipes[g1->positionPipeIndex];
+    float *tokPipe = (float *)exec.pipes[g1->tokenPipeIndex];
+    float *outPipe = (float *)exec.pipes[g1->outputPipeIndex];
+
+    const int seq[10] = { 5, 12, 3, 27, 41, 8, 19, 2, 55, 11 };
+    std::vector<float> logitsSeq3(vocab);
+    for (int t = 0; t < 10; t++) {
+        exec.setBatchSize(1u);
+        posPipe[0] = (float)t;
+        tokPipe[0] = (float)seq[t];
+        executor.forward();
+        bool anyNonZero = false;
+        for (int v = 0; v < vocab; v++) {
+            assert(std::isfinite(outPipe[v]));
+            if (std::fabs(outPipe[v]) > 1e-6f) anyNonZero = true;
+        }
+        assert(anyNonZero);
+        if (t == 3) std::memcpy(logitsSeq3.data(), outPipe, vocab * sizeof(float));
+    }
+
+    // Re-run first 4 tokens as a single batchSize=4 prefill and verify token 3 logits match sequential!
+    exec.setBatchSize(4u);
+    for (int t = 0; t < 4; t++) { posPipe[t] = (float)t; tokPipe[t] = (float)seq[t]; }
+    executor.forward();
+    float maxDiff = 0.0f;
+    for (int v = 0; v < vocab; v++) {
+        float d = std::fabs(outPipe[3 * vocab + v] - logitsSeq3[v]);
+        if (d > maxDiff) maxDiff = d;
+    }
+    // Wait: during batch=4 prefill, KV_WRITE writes all 4 tokens before SWA_ATT runs; token 3 sees 0..3 identically!
+    assertClose(maxDiff, 0.0f, 1e-4f, "batch4_vs_seq_token3");
+    printf("[PASS] End-to-end DeepSeek-V4.1 synthetic model (10-tok seq + SWA wrap + batch=4 prefill, maxDiff=%.2e)\n", maxDiff);
+
+    std::remove(mPath); std::remove(ePath); std::remove(jPath);
+}
+
+int main() {
+    initQuants();
+    testHcOps();
+    testRopeAndSwa();
+    testMoeSwigluEngram();
+    testEndToEndSyntheticModel();
+    printf("ALL DEEPSEEK-V4.1 TESTS PASSED!\n");
+    return 0;
+}

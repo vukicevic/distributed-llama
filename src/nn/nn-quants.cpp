@@ -9,11 +9,20 @@
 float f16ToF32Lookup[65536];
 #endif
 
+const std::int8_t mxfp4Values[16] = {
+    0, 1, 2, 3, 4, 6, 8, 12,
+    0, -1, -2, -3, -4, -6, -8, -12,
+};
+
+float e8m0ToF32HalfLookup[256];
+
 void initQuants() {
 #if defined(CONVERT_F16_TO_F32_LOOKUP)
     for (NnUint i = 0; i < 65536; i++)
         f16ToF32Lookup[i] = convertF16toF32Impl((NnFp16)i);
 #endif
+    for (NnUint i = 0; i < 256; i++)
+        e8m0ToF32HalfLookup[i] = convertE8M0toF32HalfImpl((std::uint8_t)i);
 }
 
 float convertF16toF32Impl(const NnFp16 value) {
@@ -233,11 +242,29 @@ void dequantizeQ40toF32(const NnBlockQ40 *x, float *output, const NnUint n, cons
     }
 }
 
+void dequantizeMXFP4toF32(const NnBlockMXFP4 *x, float *output, const NnUint n, const NnUint nThreads, const NnUint threadIndex) {
+    assert(n % MXFP4_BLOCK_SIZE == 0);
+    const NnUint nBlocks = n / MXFP4_BLOCK_SIZE;
+    SPLIT_THREADS(start, end, nBlocks, nThreads, threadIndex);
+
+    for (NnUint i = start; i < end; i++) {
+        const NnBlockMXFP4 *b = &x[i];
+        const float d = CONVERT_E8M0_TO_F32_HALF(b->e);
+        for (NnUint j = 0; j < MXFP4_BLOCK_SIZE / 2; j++) {
+            const int x0 = mxfp4Values[b->qs[j] & 0x0F];
+            const int x1 = mxfp4Values[b->qs[j] >> 4];
+            output[i * MXFP4_BLOCK_SIZE + j] = x0 * d;
+            output[i * MXFP4_BLOCK_SIZE + j + MXFP4_BLOCK_SIZE / 2] = x1 * d;
+        }
+    }
+}
+
 const char *floatTypeToString(NnFloatType type) {
     if (type == F_UNK) return "F_UNK";
     if (type == F_32) return "F_32";
     if (type == F_16) return "F_16";
     if (type == F_Q40) return "F_Q40";
     if (type == F_Q80) return "F_Q80";
+    if (type == F_MXFP4) return "F_MXFP4";
     throw std::invalid_argument("Unknown float type");
 }

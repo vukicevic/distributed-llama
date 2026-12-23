@@ -105,6 +105,18 @@ enum NnOpCode {
     OP_HC_PAIR,
     OP_HC_STACK,
     OP_QWEN4_INDEXER,
+    OP_DSV4_HC_FLAT_NORM,
+    OP_DSV4_HC_SINKHORN,
+    OP_DSV4_HC_PRE,
+    OP_DSV4_HC_POST,
+    OP_DSV4_ROPE,
+    OP_DSV4_KV_WRITE,
+    OP_DSV4_SWA_ATT,
+    OP_DSV4_GROUP_MATMUL,
+    OP_DSV4_MOE_GATE,
+    OP_DSV4_SWIGLU_CLAMP,
+    OP_DSV4_ENGRAM_EMBED,
+    OP_DSV4_ENGRAM_GATE,
 };
 
 enum NnOpQuantType {
@@ -112,14 +124,16 @@ enum NnOpQuantType {
     F32_F32_F32,
     F32_Q40_F32,
     F32_Q40_Q80,
+    F32_Q80_F32,
     F32_F32_Q80,
     Q80_Q80_Q80,
     Q80_Q80_F32,
     Q80_Q40_F32,
+    Q80_MXFP4_F32,
     Q80_F32_F32,
 };
 
-#define N_OP_CODES (OP_QWEN4_INDEXER + 1)
+#define N_OP_CODES (OP_DSV4_ENGRAM_GATE + 1)
 #define N_OP_QUANTS (Q80_F32_F32 + 1)
 
 enum NnPointerSource {
@@ -466,6 +480,101 @@ typedef struct {
     NnUint pooledF16;
     float epsilon;
 } NnQwen4IndexerOpConfig;
+
+// DeepSeek-V4.1 op configs
+typedef struct {
+    float epsilon;
+} NnDsv4HcFlatNormOpConfig;
+
+typedef struct {
+    NnUint hcCount;       // 4
+    NnUint sinkhornIters; // 20
+    float hcEps;          // 1e-6
+} NnDsv4HcSinkhornOpConfig;
+
+typedef struct {
+    NnUint mixBufferIndex;
+    NnUint hcCount;       // 4
+    NnUint copyStream0;   // 1 on layer 0 attention (identity stream 0), 0 otherwise
+} NnDsv4HcPreOpConfig;
+
+typedef struct {
+    NnUint residualBufferIndex;
+    NnUint mixBufferIndex;
+    NnUint hcCount;       // 4
+} NnDsv4HcPostOpConfig;
+
+typedef struct {
+    NnUint positionPipeIndex;
+    NnUint ropeCacheBufferIndex;
+    NnUint nHeads;
+    NnUint headDim;       // 512
+    NnUint rotaryDim;     // 64
+    NnUint rotaryOffset;  // 448
+    NnUint seqLen;
+    float ropeTheta;      // 10000 (layers 0-1) or 160000 (layers 2-39)
+    NnUint ropeOrigCtx;   // 0 (no YaRN) or 65536 (YaRN)
+    float yarnFactor;     // 16.0
+    float yarnBetaFast;   // 32.0
+    float yarnBetaSlow;   // 1.0
+    NnUint isInverse;     // 0 forward, 1 inverse (deRoPE after attention)
+} NnDsv4RopeOpConfig;
+
+typedef struct {
+    NnUint positionPipeIndex;
+    NnUint windowSize;    // 128
+} NnDsv4KvWriteOpConfig;
+
+typedef struct {
+    NnUint positionPipeIndex;
+    NnUint kvCacheBufferIndex; // persistent [windowSize, headDim] F32 ring
+    NnUint localHeads;
+    NnUint headDim;            // 512
+    NnUint windowSize;         // 128
+    float kqScale;             // 1 / sqrt(headDim)
+} NnDsv4SwaAttOpConfig;
+
+typedef struct {
+    NnUint nGroups;       // localGroups = oGroups / nNodes
+    NnUint groupIn;       // (nHeads / oGroups) * headDim = 4096
+    NnUint groupOut;      // oLoraRank = 1024
+} NnDsv4GroupMatmulOpConfig;
+
+typedef struct {
+    NnUint k;                  // 6
+    NnUint indexesBufferIndex; // [nBatches, k] F32 expert indices
+    NnUint normWeights;        // 1
+    float routedScale;         // 1.5
+    float normEps;             // 1e-20
+} NnDsv4MoeGateOpConfig;
+
+typedef struct {
+    NnUint upBufferIndex;
+    float limit;               // 10.0
+} NnDsv4SwigluClampOpConfig;
+
+#define NN_DSV4_ENGRAM_MAX_PATH 512
+typedef struct {
+    NnUint positionPipeIndex;
+    NnUint historyBufferIndex; // persistent [seqLen] int32 stored as F32-typed buffer
+    NnUint nGram;              // 4
+    NnUint headsPerGram;       // 8
+    NnUint headDim;            // 256
+    NnUint padTokenId;         // 2
+    NnUint nRows;              // 768022850
+    std::uint64_t multipliers[NN_NGRAM_MAX_GRAM];
+    std::uint64_t offsets[NN_NGRAM_MAX_HEADS];
+    std::uint64_t vocabSizes[NN_NGRAM_MAX_HEADS];
+    std::uint64_t tableFileOffset; // byte offset of per_layer_token_embd.weight inside external shard
+    char tableFilePath[NN_DSV4_ENGRAM_MAX_PATH]; // path to external GGUF shard 8 (optional)
+} NnDsv4EngramEmbedOpConfig;
+
+typedef struct {
+    NnUint resBufferIndex; // inpL [nBatches, hcCount * dim], updated in place
+    NnUint hcCount;        // 4
+    NnUint dim;            // 5120
+    float normEps;         // 1e-20
+} NnDsv4EngramGateOpConfig;
 
 // utility functions
 

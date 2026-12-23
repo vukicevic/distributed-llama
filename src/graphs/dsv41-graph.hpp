@@ -1,0 +1,147 @@
+#ifndef DSV41_GRAPH_HPP
+#define DSV41_GRAPH_HPP
+
+#include "graph.hpp"
+#include <cstdint>
+
+// Header keys of a DeepSeek-V4.1-Flash model file written by converter/convert-model-dsv41-gguf.py
+enum Dsv41LlmHeaderKey {
+    DSV41_VERSION = 0,
+    DSV41_ARCH_TYPE = 1,
+    DSV41_DIM = 2,
+    DSV41_N_LAYERS = 3,
+    DSV41_N_HEADS = 4,
+    DSV41_N_KV_HEADS = 5,
+    DSV41_VOCAB_SIZE = 6,
+    DSV41_MAX_SEQ_LEN = 7,
+    DSV41_ROPE_THETA = 8,
+    DSV41_COMPRESS_ROPE_THETA = 9,
+    DSV41_ROPE_ORIG_CTX = 10,
+    DSV41_ROPE_YARN_FACTOR = 11,
+    DSV41_ROPE_YARN_BETA_FAST = 12,
+    DSV41_ROPE_YARN_BETA_SLOW = 13,
+    DSV41_WEIGHT_FLOAT_TYPE = 14,
+    DSV41_EXPERT_FLOAT_TYPE = 15,
+    DSV41_HEAD_DIM = 16,
+    DSV41_ROTARY_DIM = 17,
+    DSV41_Q_LORA_RANK = 18,
+    DSV41_O_LORA_RANK = 19,
+    DSV41_O_GROUPS = 20,
+    DSV41_SLIDING_WINDOW = 21,
+    DSV41_N_EXPERTS = 22,
+    DSV41_N_ACTIVE_EXPERTS = 23,
+    DSV41_MOE_HIDDEN_DIM = 24,
+    DSV41_SHARED_HIDDEN_DIM = 25,
+    DSV41_ROUTED_SCALE_X1000 = 26,
+    DSV41_SWIGLU_LIMIT_X1000 = 27,
+    DSV41_HC_COUNT = 28,
+    DSV41_HC_SINKHORN_ITERS = 29,
+    DSV41_ENGRAM_N_LAYERS = 30,
+    DSV41_ENGRAM_LAYER_0 = 31,
+    DSV41_ENGRAM_LAYER_1 = 32,
+    DSV41_ENGRAM_NGRAM_SIZE = 33,
+    DSV41_ENGRAM_HEADS_PER_NGRAM = 34,
+    DSV41_ENGRAM_HEAD_DIM = 35,
+    DSV41_ENGRAM_N_ROWS = 36,
+    DSV41_ENGRAM_PAD_ID = 37,
+    DSV41_INDEXER_N_HEADS = 38,
+    DSV41_INDEXER_HEAD_DIM = 39,
+    DSV41_INDEXER_TOP_K = 40,
+    DSV41_CAND_SRC_LAYER = 41,
+    DSV41_CAND_TOPK_BLOCKS = 42,
+    DSV41_CAND_BLOCK_SIZE = 43,
+    DSV41_N_HEADER_KEYS = 44,
+};
+
+#define DSV41_ARCH 0xABD001
+#define DSV41_DEFAULT_SEQ_LEN 4096u
+#define DSV41_MAX_ENGRAM_LAYERS 2u
+#define DSV41_MAX_LAYERS 64u
+
+struct Dsv41LlmHeader : public LlmHeader {
+    int values[DSV41_N_HEADER_KEYS];
+    NnUint dim;
+    NnUint nLayers;
+    NnUint nHeads;
+    NnUint headDim;
+    NnUint rotaryDim;
+    NnUint qLoraRank;
+    NnUint oLoraRank;
+    NnUint oGroups;
+    NnUint slidingWindow;
+    NnFloatType expertType;
+    float ropeTheta;
+    float compressRopeTheta;
+    NnUint ropeOrigCtx;
+    float ropeYarnFactor;
+    float ropeYarnBetaFast;
+    float ropeYarnBetaSlow;
+    float normEpsilon;
+    float hcEpsilon;
+    NnUint nExperts;
+    NnUint nActiveExperts;
+    NnUint moeHiddenDim;
+    NnUint sharedHiddenDim;
+    float routedScale;
+    float swigluLimit;
+    NnUint hcCount;
+    NnUint hcSinkhornIters;
+    NnUint engramNLayers;
+    int engramLayers[DSV41_MAX_ENGRAM_LAYERS];
+    NnUint engramNgramSize;
+    NnUint engramHeadsPerNgram;
+    NnUint engramNHeads; // (ngramSize - 1) * headsPerNgram = 24
+    NnUint engramHeadDim;
+    NnUint engramDim;    // engramNHeads * engramHeadDim = 6144
+    NnUint engramNRows;
+    NnUint engramPadId;
+    NnUint engramHashCount;
+    std::int64_t engramHash[DSV41_MAX_ENGRAM_LAYERS * (NN_NGRAM_MAX_GRAM + 2u * NN_NGRAM_MAX_HEADS)];
+    std::int32_t compressRatios[DSV41_MAX_LAYERS];
+};
+
+struct Dsv41LlmGraph : public LlmGraph {
+    NnUint xPipeIndex;
+    NnUint engramPipeIndices[DSV41_MAX_ENGRAM_LAYERS];
+    NnSize3D tokenEmbeddingSize;
+    NnSize3D engramTokenMapSize;
+    NnSize3D engramGateSize;
+    NnSize3D hcFnSize;
+    NnSize3D hcSinkhornWeightSize;
+    NnSize3D rmsNormSize;
+    NnSize3D qANormSize;
+    NnSize3D kvNormSize;
+    NnSize3D wqaSize;
+    NnSize3D wkvSize;
+    NnSize3D moeGateSize;
+    NnSize3D moeBiasSize;
+    NnRowMatmulSlice engramKvSlice;
+    NnRowMatmulSlice wqbSlice;
+    NnRowMatmulSlice sinksSlice;
+    NnColMatmulSlice wobSlice;
+    NnRowMatmulSlice moeW1Slice;
+    NnRowMatmulSlice moeW3Slice;
+    NnColMatmulSlice moeW2Slice;
+    NnRowMatmulSlice shW1Slice;
+    NnRowMatmulSlice shW3Slice;
+    NnColMatmulSlice shW2Slice;
+    NnRowMatmulSlice wclsSlice;
+    NnUint localGroups;
+    NnUint groupIn;
+    NnSize woAGroupBytes;
+    // Direct pointers into node 0 engram_embed op configs so loadGraph can populate external table path/offset from .m.json
+    NnDsv4EngramEmbedOpConfig *engramOpConfigs[DSV41_MAX_ENGRAM_LAYERS];
+};
+
+class Dsv41LlmModel : public LlmModel {
+public:
+    Dsv41LlmModel();
+    std::unique_ptr<LlmHeader> loadHeader(
+        FILE *file, int magic, NnUint maxSeqLen, NnFloatType syncType) const override;
+    void printHeader(const LlmHeader *header) const override;
+    std::unique_ptr<LlmGraph> buildGraph(
+        LlmHeader *header, NnUint nNodes, NnUint nBatches) const override;
+    void loadGraph(const char *path, LlmGraph *graph, NnRootWeightLoader *loader) const override;
+};
+
+#endif

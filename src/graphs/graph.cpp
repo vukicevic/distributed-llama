@@ -12,6 +12,7 @@ const LlmModel &resolveLlmModel(int magic) {
         &getLlamaLlmModel(),
         &getQwen35LlmModel(),
         &getQwen4LlmModel(),
+        &getDsv41LlmModel(),
     };
     for (const LlmModel *model : models) {
         if (model->isMagicSupported(magic))

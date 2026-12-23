@@ -22,6 +22,10 @@ NnSize getBytes(NnFloatType floatType, NnSize n) {
         assert(n % Q80_BLOCK_SIZE == 0);
         return (n / Q80_BLOCK_SIZE) * sizeof(NnBlockQ80);
     }
+    if (floatType == F_MXFP4) {
+        assert(n % MXFP4_BLOCK_SIZE == 0);
+        return (n / MXFP4_BLOCK_SIZE) * sizeof(NnBlockMXFP4);
+    }
     throw std::invalid_argument("Unsupported float type: " + std::to_string(floatType));
 }
 
@@ -34,6 +38,8 @@ NnSize getBlockSize(NnFloatType floatType) {
         return Q40_BLOCK_SIZE;
     if (floatType == F_Q80)
         return Q80_BLOCK_SIZE;
+    if (floatType == F_MXFP4)
+        return MXFP4_BLOCK_SIZE;
     throw std::invalid_argument("Unsupported float type");
 }
 
@@ -45,6 +51,8 @@ NnOpQuantType getOpQuantType(NnFloatType input, NnFloatType weight, NnFloatType 
             return F32_F32_F32;
         if (weight == F_Q40)
             return F32_Q40_F32;
+        if (weight == F_Q80)
+            return F32_Q80_F32;
     }
     if (input == F_32 && output == F_Q80) {
         if (weight == F_UNK || weight == F_32)
@@ -59,6 +67,8 @@ NnOpQuantType getOpQuantType(NnFloatType input, NnFloatType weight, NnFloatType 
             return Q80_F32_F32;
         if (weight == F_Q40)
             return Q80_Q40_F32;
+        if (weight == F_MXFP4)
+            return Q80_MXFP4_F32;
     }
     if (input == F_Q80 && output == F_Q80) {
         if (weight == F_UNK || weight == F_Q80)
@@ -105,6 +115,18 @@ const char *opCodeToString(NnOpCode code) {
     if (code == OP_HC_PAIR) return "HC_PAIR";
     if (code == OP_HC_STACK) return "HC_STACK";
     if (code == OP_QWEN4_INDEXER) return "QWEN4_INDEXER";
+    if (code == OP_DSV4_HC_FLAT_NORM) return "DSV4_HC_FLAT_NORM";
+    if (code == OP_DSV4_HC_SINKHORN) return "DSV4_HC_SINKHORN";
+    if (code == OP_DSV4_HC_PRE) return "DSV4_HC_PRE";
+    if (code == OP_DSV4_HC_POST) return "DSV4_HC_POST";
+    if (code == OP_DSV4_ROPE) return "DSV4_ROPE";
+    if (code == OP_DSV4_KV_WRITE) return "DSV4_KV_WRITE";
+    if (code == OP_DSV4_SWA_ATT) return "DSV4_SWA_ATT";
+    if (code == OP_DSV4_GROUP_MATMUL) return "DSV4_GROUP_MATMUL";
+    if (code == OP_DSV4_MOE_GATE) return "DSV4_MOE_GATE";
+    if (code == OP_DSV4_SWIGLU_CLAMP) return "DSV4_SWIGLU_CLAMP";
+    if (code == OP_DSV4_ENGRAM_EMBED) return "DSV4_ENGRAM_EMBED";
+    if (code == OP_DSV4_ENGRAM_GATE) return "DSV4_ENGRAM_GATE";
     throw std::invalid_argument("Unknown op code: " + std::to_string(code));
 }
 
@@ -112,10 +134,12 @@ const char *opQuantTypeToString(NnOpQuantType type) {
     if (type == F32_F32_F32) return "F32_F32_F32";
     if (type == F32_Q40_F32) return "F32_Q40_F32";
     if (type == F32_Q40_Q80) return "F32_Q40_Q80";
+    if (type == F32_Q80_F32) return "F32_Q80_F32";
     if (type == F32_F32_Q80) return "F32_F32_Q80";
     if (type == Q80_Q80_Q80) return "Q80_Q80_Q80";
     if (type == Q80_Q80_F32) return "Q80_Q80_F32";
     if (type == Q80_Q40_F32) return "Q80_Q40_F32";
+    if (type == Q80_MXFP4_F32) return "Q80_MXFP4_F32";
     if (type == Q80_F32_F32) return "Q80_F32_F32";
     throw std::invalid_argument("Unknown op quant type");
 }

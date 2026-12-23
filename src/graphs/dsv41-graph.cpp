@@ -1,0 +1,653 @@
+#include "dsv41-graph.hpp"
+#include "../nn/nn-config-builder.hpp"
+#include "../mmap.hpp"
+#include <cassert>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#define PIPE(i) pointerBatchConfig(SRC_PIPE, i)
+#define BUF(i) pointerBatchConfig(SRC_BUFFER, i)
+
+Dsv41LlmModel::Dsv41LlmModel() : LlmModel({ LLM_MAGIC_DSV41 }) {}
+
+static int findEngramIndex(const Dsv41LlmHeader *h, NnUint layer) {
+    for (NnUint e = 0u; e < h->engramNLayers; e++) {
+        if (h->engramLayers[e] == (int)layer)
+            return (int)e;
+    }
+    return -1;
+}
+
+static bool parseEngramFromManifest(const char *modelPath, std::string &outPath, std::uint64_t &outOffset) {
+    std::string manifestPath = std::string(modelPath) + ".json";
+    std::ifstream ifs(manifestPath.c_str());
+    if (!ifs.is_open()) return false;
+    std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    std::size_t pos = content.find("\"engram_table\"");
+    if (pos == std::string::npos) return false;
+    std::size_t sp = content.find("\"shard_path\"", pos);
+    if (sp != std::string::npos) {
+        std::size_t q1 = content.find("\"", content.find(":", sp) + 1);
+        std::size_t q2 = (q1 != std::string::npos) ? content.find("\"", q1 + 1) : std::string::npos;
+        if (q1 != std::string::npos && q2 != std::string::npos)
+            outPath = content.substr(q1 + 1, q2 - q1 - 1);
+    }
+    std::size_t op = content.find("\"data_offset\"", pos);
+    if (op != std::string::npos) {
+        std::size_t colon = content.find(":", op);
+        if (colon != std::string::npos)
+            outOffset = std::strtoull(content.c_str() + colon + 1, nullptr, 10);
+    }
+    return !outPath.empty();
+}
+
+std::unique_ptr<LlmHeader> Dsv41LlmModel::loadHeader(
+    FILE *file, int magic, const NnUint maxSeqLen, const NnFloatType syncType) const {
+    (void)magic;
+    std::unique_ptr<Dsv41LlmHeader> header(new Dsv41LlmHeader());
+    Dsv41LlmHeader *h = header.get();
+    std::memset(h->values, 0, sizeof(h->values));
+    std::memset(h->engramHash, 0, sizeof(h->engramHash));
+    std::memset(h->compressRatios, 0, sizeof(h->compressRatios));
+
+    int headerSize = 0;
+    if (fread(&headerSize, sizeof(int), 1, file) != 1)
+        throw std::runtime_error("Cannot read DeepSeek-V4.1 header size");
+    if (headerSize < 8 || (headerSize - 8) % (int)(2 * sizeof(int)) != 0)
+        throw std::runtime_error("Invalid DeepSeek-V4.1 header size");
+    h->headerSize = (NnSize)headerSize;
+
+    const int nInts = (headerSize - 8) / (int)sizeof(int);
+    std::vector<int> buf(nInts);
+    if (fread(buf.data(), sizeof(int), nInts, file) != (size_t)nInts)
+        throw std::runtime_error("Cannot read DeepSeek-V4.1 header");
+    for (size_t i = 0; i < buf.size(); i += 2) {
+        if (buf[i] < 0 || buf[i] >= DSV41_N_HEADER_KEYS)
+            throw std::runtime_error("Unsupported DeepSeek-V4.1 header key: " + std::to_string(buf[i]));
+        h->values[buf[i]] = buf[i + 1];
+    }
+
+    const int *v = h->values;
+    if (v[DSV41_ARCH_TYPE] != DSV41_ARCH)
+        throw std::runtime_error("Unsupported DeepSeek-V4.1 architecture");
+
+    h->version = v[DSV41_VERSION];
+    h->dim = (NnUint)v[DSV41_DIM];
+    h->nLayers = (NnUint)v[DSV41_N_LAYERS];
+    h->nHeads = (NnUint)v[DSV41_N_HEADS];
+    h->nKvHeads = (NnUint)v[DSV41_N_KV_HEADS];
+    h->vocabSize = (NnUint)v[DSV41_VOCAB_SIZE];
+    h->seqLen = (NnUint)v[DSV41_MAX_SEQ_LEN];
+    h->ropeTheta = (float)v[DSV41_ROPE_THETA];
+    h->compressRopeTheta = (float)v[DSV41_COMPRESS_ROPE_THETA];
+    h->ropeOrigCtx = (NnUint)v[DSV41_ROPE_ORIG_CTX];
+    h->ropeYarnFactor = (float)v[DSV41_ROPE_YARN_FACTOR];
+    h->ropeYarnBetaFast = (float)v[DSV41_ROPE_YARN_BETA_FAST];
+    h->ropeYarnBetaSlow = (float)v[DSV41_ROPE_YARN_BETA_SLOW];
+    h->weightType = (NnFloatType)v[DSV41_WEIGHT_FLOAT_TYPE];
+    h->expertType = (NnFloatType)v[DSV41_EXPERT_FLOAT_TYPE];
+    h->headDim = (NnUint)v[DSV41_HEAD_DIM];
+    h->rotaryDim = (NnUint)v[DSV41_ROTARY_DIM];
+    h->qLoraRank = (NnUint)v[DSV41_Q_LORA_RANK];
+    h->oLoraRank = (NnUint)v[DSV41_O_LORA_RANK];
+    h->oGroups = (NnUint)v[DSV41_O_GROUPS];
+    h->slidingWindow = (NnUint)v[DSV41_SLIDING_WINDOW];
+    h->nExperts = (NnUint)v[DSV41_N_EXPERTS];
+    h->nActiveExperts = (NnUint)v[DSV41_N_ACTIVE_EXPERTS];
+    h->moeHiddenDim = (NnUint)v[DSV41_MOE_HIDDEN_DIM];
+    h->sharedHiddenDim = (NnUint)v[DSV41_SHARED_HIDDEN_DIM];
+    h->routedScale = (float)v[DSV41_ROUTED_SCALE_X1000] / 1000.0f;
+    h->swigluLimit = (float)v[DSV41_SWIGLU_LIMIT_X1000] / 1000.0f;
+    h->hcCount = (NnUint)v[DSV41_HC_COUNT];
+    h->hcSinkhornIters = (NnUint)v[DSV41_HC_SINKHORN_ITERS];
+    h->normEpsilon = 1e-20f;
+    h->hcEpsilon = 1e-6f;
+
+    h->engramNLayers = (NnUint)v[DSV41_ENGRAM_N_LAYERS];
+    h->engramLayers[0] = v[DSV41_ENGRAM_LAYER_0];
+    h->engramLayers[1] = v[DSV41_ENGRAM_LAYER_1];
+    h->engramNgramSize = (NnUint)v[DSV41_ENGRAM_NGRAM_SIZE];
+    h->engramHeadsPerNgram = (NnUint)v[DSV41_ENGRAM_HEADS_PER_NGRAM];
+    h->engramHeadDim = (NnUint)v[DSV41_ENGRAM_HEAD_DIM];
+    h->engramNRows = (NnUint)v[DSV41_ENGRAM_N_ROWS];
+    h->engramPadId = (NnUint)v[DSV41_ENGRAM_PAD_ID];
+    h->engramNHeads = (h->engramNgramSize - 1u) * h->engramHeadsPerNgram;
+    h->engramDim = h->engramNHeads * h->engramHeadDim;
+
+    if (h->weightType != F_Q80 && h->weightType != F_Q40)
+        throw std::runtime_error("DeepSeek-V4.1 needs Q80 or Q40 non-expert weights");
+    if (h->expertType != F_MXFP4 && h->expertType != F_Q40)
+        throw std::runtime_error("DeepSeek-V4.1 needs MXFP4 or Q40 expert weights");
+    if (h->nLayers == 0u || h->nLayers > DSV41_MAX_LAYERS)
+        throw std::runtime_error("Unsupported DeepSeek-V4.1 layer count");
+    if (h->hcCount == 0u || h->hcCount > NN_HC_MAX_STREAMS)
+        throw std::runtime_error("Unsupported DeepSeek-V4.1 hcCount");
+    if (h->engramNLayers > DSV41_MAX_ENGRAM_LAYERS || h->engramNHeads > NN_NGRAM_MAX_HEADS)
+        throw std::runtime_error("Unsupported DeepSeek-V4.1 Engram config");
+
+    h->origSeqLen = h->seqLen;
+    if (maxSeqLen > 0u) {
+        if (h->seqLen > maxSeqLen) h->seqLen = maxSeqLen;
+    } else if (h->seqLen > DSV41_DEFAULT_SEQ_LEN) {
+        h->seqLen = DSV41_DEFAULT_SEQ_LEN;
+    }
+    h->syncType = syncType;
+
+    // Read engram_hash_data + compress_ratios stored right after embedding (+ token_map)
+    h->engramHashCount = h->engramNLayers * (h->engramNgramSize + 2u * h->engramNHeads);
+    const NnSize embBytes = size2D(h->weightType, h->vocabSize, h->dim).nBytes;
+    const NnSize hashOffset = h->headerSize + embBytes;
+    const NnSize ratiosOffset = hashOffset + (NnSize)h->engramHashCount * sizeof(std::int64_t)
+        + (NnSize)h->vocabSize * sizeof(std::int32_t);
+    const off_t pos = ftello(file);
+    if (h->engramHashCount > 0u) {
+        if (fseeko(file, (off_t)hashOffset, SEEK_SET) != 0 ||
+            fread(h->engramHash, sizeof(std::int64_t), h->engramHashCount, file) != h->engramHashCount)
+            throw std::runtime_error("Cannot read DeepSeek-V4.1 Engram hash constants");
+    }
+    if (fseeko(file, (off_t)ratiosOffset, SEEK_SET) != 0 ||
+        fread(h->compressRatios, sizeof(std::int32_t), h->nLayers, file) != h->nLayers ||
+        fseeko(file, pos, SEEK_SET) != 0)
+        throw std::runtime_error("Cannot read DeepSeek-V4.1 compress ratios");
+
+    return std::unique_ptr<LlmHeader>(header.release());
+}
+
+void Dsv41LlmModel::printHeader(const LlmHeader *baseHeader) const {
+    const Dsv41LlmHeader *h = static_cast<const Dsv41LlmHeader *>(baseHeader);
+    printf("💡 Arch: DeepSeek-V4.1-Flash\n");
+    printf("💡 Dim: %u, Layers: %u, Vocab: %u\n", h->dim, h->nLayers, h->vocabSize);
+    printf("💡 Attention: %u Q heads, %u KV head (MQA), headDim=%u, rotaryDim=%u, SWA=%u\n",
+        h->nHeads, h->nKvHeads, h->headDim, h->rotaryDim, h->slidingWindow);
+    printf("💡 LoRA: q_rank=%u, o_rank=%u x %u groups\n", h->qLoraRank, h->oLoraRank, h->oGroups);
+    printf("💡 MoE: %u/%u experts (%s), hidden=%u, shared=%u, scale=%.2f, clamp=%.1f\n",
+        h->nActiveExperts, h->nExperts, floatTypeToString(h->expertType),
+        h->moeHiddenDim, h->sharedHiddenDim, h->routedScale, h->swigluLimit);
+    printf("💡 Weights: non-expert=%s, sync=%s\n",
+        floatTypeToString(h->weightType), floatTypeToString(h->syncType));
+    printf("💡 mHC: %u streams, %u Sinkhorn iters\n", h->hcCount, h->hcSinkhornIters);
+    printf("💡 Engram: %u layers (%d, %d), %u-gram, %u heads x %u (%u rows external)\n",
+        h->engramNLayers, h->engramLayers[0], h->engramLayers[1],
+        h->engramNgramSize, h->engramNHeads, h->engramHeadDim, h->engramNRows);
+    printf("💡 SeqLen: %u (orig %u)\n", h->seqLen, h->origSeqLen);
+}
+
+std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
+    LlmHeader *baseHeader, const NnUint nNodes, const NnUint nBatches) const {
+    Dsv41LlmHeader *h = static_cast<Dsv41LlmHeader *>(baseHeader);
+    if (h->oGroups % nNodes != 0u)
+        throw std::runtime_error("DeepSeek-V4.1 requires nNodes to divide o_groups (8)");
+    if (h->nHeads % nNodes != 0u || h->moeHiddenDim % nNodes != 0u || h->vocabSize % nNodes != 0u)
+        throw std::runtime_error("DeepSeek-V4.1 requires nNodes to divide nHeads, moeHiddenDim, and vocabSize");
+
+    std::unique_ptr<Dsv41LlmGraph> gPtr(new Dsv41LlmGraph());
+    Dsv41LlmGraph &g = *gPtr;
+    g.header = h;
+    for (NnUint e = 0u; e < DSV41_MAX_ENGRAM_LAYERS; e++) {
+        g.engramPipeIndices[e] = UINT_MAX;
+        g.engramOpConfigs[e] = nullptr;
+    }
+
+    const NnFloatType wt = h->weightType;
+    const NnFloatType et = h->expertType;
+    const NnUint hc = h->hcCount;
+    const NnUint hcDim = hc * h->dim;
+    const NnUint hcMixDim = (2u + hc) * hc;
+    const NnUint localHeads = h->nHeads / nNodes;
+    const NnUint qDim = h->nHeads * h->headDim;
+    const NnUint localQDim = localHeads * h->headDim;
+    g.localGroups = h->oGroups / nNodes;
+    g.groupIn = (h->nHeads / h->oGroups) * h->headDim;
+    g.woAGroupBytes = size2D(wt, g.groupIn, h->oLoraRank).nBytes;
+
+    g.tokenEmbeddingSize = size2D(wt, h->vocabSize, h->dim);
+    g.engramTokenMapSize = size1D(F_32, h->vocabSize); // raw int32[vocabSize]
+    g.engramGateSize = size1D(F_32, hcDim);
+    g.hcFnSize = size2D(F_32, hcDim, hcMixDim);
+    g.hcSinkhornWeightSize = size1D(F_32, hcMixDim + 3u);
+    g.rmsNormSize = size1D(F_32, h->dim);
+    g.qANormSize = size1D(F_32, h->qLoraRank);
+    g.kvNormSize = size1D(F_32, h->headDim);
+    g.wqaSize = size2D(wt, h->dim, h->qLoraRank);
+    g.wkvSize = size2D(wt, h->dim, h->headDim);
+    g.moeGateSize = size2D(F_32, h->dim, h->nExperts);
+    g.moeBiasSize = size1D(F_32, h->nExperts);
+
+    g.engramKvSlice = sliceRowMatmul(wt, nNodes, h->engramDim, h->dim * (hc + 1u));
+    g.wqbSlice = sliceRowMatmul(wt, nNodes, h->qLoraRank, qDim);
+    g.sinksSlice = sliceRowMatmul(F_32, nNodes, 1u, h->nHeads);
+    g.wobSlice = sliceColMatmul(wt, nNodes, h->oGroups * h->oLoraRank, h->dim);
+    g.moeW1Slice = sliceRowMatmul(et, nNodes, h->dim, h->moeHiddenDim);
+    g.moeW3Slice = sliceRowMatmul(et, nNodes, h->dim, h->moeHiddenDim);
+    g.moeW2Slice = sliceColMatmul(et, nNodes, h->moeHiddenDim, h->dim);
+    g.shW1Slice = sliceRowMatmul(wt, nNodes, h->dim, h->sharedHiddenDim);
+    g.shW3Slice = sliceRowMatmul(wt, nNodes, h->dim, h->sharedHiddenDim);
+    g.shW2Slice = sliceColMatmul(wt, nNodes, h->sharedHiddenDim, h->dim);
+    g.wclsSlice = sliceRowMatmul(wt, nNodes, h->dim, h->vocabSize);
+
+    NnNetConfigBuilder netBuilder(nNodes, nBatches);
+    g.positionPipeIndex = netBuilder.addPipe("POS", size2D(F_32, nBatches, 1u));
+    g.tokenPipeIndex = netBuilder.addPipe("TOKEN", size2D(F_32, nBatches, 1u));
+    g.xPipeIndex = netBuilder.addPipe("X", size2D(F_32, nBatches, h->dim));
+    const NnUint zSyncPipeIndex = netBuilder.addPipe("Z_SYNC", size2D(h->syncType, nBatches, h->dim * nNodes));
+    const NnUint engramKvPipeIndex = netBuilder.addPipe("ENGRAM_KV", size2D(F_32, nBatches, h->dim * (hc + 1u)));
+    for (NnUint e = 0u; e < h->engramNLayers; e++) {
+        g.engramPipeIndices[e] = netBuilder.addPipe("ENGRAM_IN", size2D(F_Q80, nBatches, h->engramDim));
+    }
+    g.outputPipeIndex = netBuilder.addPipe("LOGITS", size2D(F_32, nBatches, h->vocabSize));
+    netBuilder.addPreSync(g.positionPipeIndex);
+    g.netConfig = netBuilder.build();
+    g.nodeConfigs = new NnNodeConfig[nNodes];
+
+    const NnMatmulOpConfig plainMatmul{ 0u, 0u, 0u, BATCH_MODE_ALL };
+    const float kqScale = 1.0f / std::sqrt((float)h->headDim);
+
+    for (NnUint nodeIndex = 0u; nodeIndex < nNodes; nodeIndex++) {
+        NnNodeConfigBuilder nodeBuilder(nodeIndex);
+
+        // Persistent buffers
+        const NnUint hcResBuf = nodeBuilder.addBuffer("hc_res", size2D(F_32, nBatches, hcDim));
+        const NnUint hcFlatNormBuf = nodeBuilder.addBuffer("hc_flat_norm", size2D(F_32, nBatches, hcDim));
+        const NnUint hcMixRawBuf = nodeBuilder.addBuffer("hc_mix_raw", size2D(F_32, nBatches, hcMixDim));
+        const NnUint attnMixBuf = nodeBuilder.addBuffer("hc_attn_mix", size2D(F_32, nBatches, hcMixDim));
+        const NnUint ffnMixBuf = nodeBuilder.addBuffer("hc_ffn_mix", size2D(F_32, nBatches, hcMixDim));
+
+        const NnUint curBuf = nodeBuilder.addBuffer("cur", size2D(F_32, nBatches, h->dim));
+        const NnUint curQBuf = nodeBuilder.addBuffer("cur_q", size2D(F_Q80, nBatches, h->dim));
+        const NnUint invRmsBuf = nodeBuilder.addBuffer("inv_rms", size2D(F_32, nBatches, 1u));
+
+        // Attention buffers
+        const NnUint qrBuf = nodeBuilder.addBuffer("qr", size2D(F_32, nBatches, h->qLoraRank));
+        const NnUint qrQBuf = nodeBuilder.addBuffer("qr_q", size2D(F_Q80, nBatches, h->qLoraRank));
+        const NnUint qBuf = nodeBuilder.addBuffer("q", size2D(F_32, nBatches, localQDim));
+        const NnUint kvBuf = nodeBuilder.addBuffer("kv", size2D(F_32, nBatches, h->headDim));
+        const NnUint attOutBuf = nodeBuilder.addBuffer("att_out", size2D(F_32, nBatches, localQDim));
+        const NnUint attOutQBuf = nodeBuilder.addBuffer("att_out_q", size2D(F_Q80, nBatches, localQDim));
+        const NnUint oaBuf = nodeBuilder.addBuffer("oa", size2D(F_32, nBatches, g.localGroups * h->oLoraRank));
+        const NnUint oaQBuf = nodeBuilder.addBuffer("oa_q", size2D(F_Q80, nBatches, g.localGroups * h->oLoraRank));
+        const NnUint outSliceBuf = nodeBuilder.addBuffer("out_slice", size2D(F_32, nBatches, h->dim));
+
+        const NnUint plainRopeCacheBuf = nodeBuilder.addBuffer("rope_plain", size2D(F_32, h->seqLen, h->rotaryDim));
+        const NnUint yarnRopeCacheBuf = nodeBuilder.addBuffer("rope_yarn", size2D(F_32, h->seqLen, h->rotaryDim));
+
+        // MoE & Shared buffers
+        const NnUint moeInQBuf = nodeBuilder.addBuffer("moe_in_q", size3D(F_Q80, h->nActiveExperts, nBatches, h->dim));
+        const NnUint moeLogitsBuf = nodeBuilder.addBuffer("moe_logits", size2D(F_32, nBatches, h->nExperts));
+        const NnUint moeIdxBuf = nodeBuilder.addBuffer("moe_idx", size2D(F_32, nBatches, h->nActiveExperts));
+        const NnUint moeWeightBuf = nodeBuilder.addBuffer("moe_w", size3D(F_32, h->nActiveExperts, nBatches, 1u));
+        const NnUint moeDBuf = nodeBuilder.addBuffer("moe_d", size3D(F_32, h->nActiveExperts, nBatches, g.moeW1Slice.d0));
+        const NnUint moeLBuf = nodeBuilder.addBuffer("moe_l", size3D(F_32, h->nActiveExperts, nBatches, g.moeW3Slice.d0));
+        const NnUint moeDQBuf = nodeBuilder.addBuffer("moe_d_q", size3D(F_Q80, h->nActiveExperts, nBatches, g.moeW1Slice.d0));
+        const NnUint moeOutBuf = nodeBuilder.addBuffer("moe_out", size3D(F_32, h->nActiveExperts, nBatches, h->dim));
+
+        const NnUint shDBuf = nodeBuilder.addBuffer("sh_d", size2D(F_32, nBatches, g.shW1Slice.d0));
+        const NnUint shLBuf = nodeBuilder.addBuffer("sh_l", size2D(F_32, nBatches, g.shW3Slice.d0));
+        const NnUint shDQBuf = nodeBuilder.addBuffer("sh_d_q", size2D(F_Q80, nBatches, g.shW1Slice.d0));
+        const NnUint shOutBuf = nodeBuilder.addBuffer("sh_out", size2D(F_32, nBatches, h->dim));
+
+        const NnUint engramKvSliceBuf = nodeBuilder.addBuffer("engram_kv_slice", size2D(F_32, nBatches, g.engramKvSlice.d0));
+        const NnUint logitsSliceBuf = nodeBuilder.addBuffer("logits_slice", size2D(F_32, nBatches, g.wclsSlice.d0));
+
+        // Segment 0: Embedding + root-only Engram lookup
+        NnSegmentConfigBuilder start;
+        if (nodeIndex == 0u) {
+            start.addOp(OP_EMBEDDING, "embedding", 0u, PIPE(g.tokenPipeIndex), PIPE(g.xPipeIndex),
+                g.tokenEmbeddingSize, NnEmbeddingOpConfig{});
+            for (NnUint e = 0u; e < h->engramNLayers; e++) {
+                const NnUint histBuf = nodeBuilder.addBuffer("engram_hist", size1D(F_32, h->seqLen));
+                NnDsv4EngramEmbedOpConfig ecfg;
+                std::memset(&ecfg, 0, sizeof(ecfg));
+                ecfg.positionPipeIndex = g.positionPipeIndex;
+                ecfg.historyBufferIndex = histBuf;
+                ecfg.nGram = h->engramNgramSize;
+                ecfg.headsPerGram = h->engramHeadsPerNgram;
+                ecfg.headDim = h->engramHeadDim;
+                ecfg.padTokenId = h->engramPadId;
+                ecfg.nRows = h->engramNRows;
+                const NnUint multOff = e * h->engramNgramSize;
+                const NnUint offBase = h->engramNLayers * h->engramNgramSize + e * h->engramNHeads;
+                const NnUint primeBase = h->engramNLayers * (h->engramNgramSize + h->engramNHeads) + e * h->engramNHeads;
+                for (NnUint k = 0u; k < h->engramNgramSize; k++)
+                    ecfg.multipliers[k] = (std::uint64_t)h->engramHash[multOff + k];
+                for (NnUint k = 0u; k < h->engramNHeads; k++) {
+                    ecfg.offsets[k] = (std::uint64_t)h->engramHash[offBase + k];
+                    ecfg.vocabSizes[k] = (std::uint64_t)h->engramHash[primeBase + k];
+                }
+                start.addOp(OP_DSV4_ENGRAM_EMBED, "engram_embed", e,
+                    PIPE(g.tokenPipeIndex), PIPE(g.engramPipeIndices[e]),
+                    g.engramTokenMapSize, ecfg);
+            }
+        }
+        start.addSync(g.xPipeIndex, SYNC_WITH_ROOT);
+        for (NnUint e = 0u; e < h->engramNLayers; e++)
+            start.addSync(g.engramPipeIndices[e], SYNC_WITH_ROOT);
+        NnSegmentConfig startSeg = start.build();
+        if (nodeIndex == 0u) {
+            for (NnUint oi = 0u; oi < startSeg.nOps; oi++) {
+                if (startSeg.ops[oi].code == OP_DSV4_ENGRAM_EMBED) {
+                    const NnUint e = startSeg.ops[oi].index;
+                    if (e < DSV41_MAX_ENGRAM_LAYERS)
+                        g.engramOpConfigs[e] = (NnDsv4EngramEmbedOpConfig *)startSeg.ops[oi].config;
+                }
+            }
+        }
+        nodeBuilder.addSegment(startSeg);
+
+        // Layers 0 .. nLayers-1
+        for (NnUint il = 0u; il < h->nLayers; il++) {
+            const int eIdx = findEngramIndex(h, il);
+            if (eIdx >= 0) {
+                // Engram KV matmul (row-sliced) + sync + gate update on hcRes
+                NnSegmentConfigBuilder es;
+                if (il == 0u) {
+                    es.addOp(OP_HC_COMBINE, "hc_init", 0u, PIPE(g.xPipeIndex), BUF(hcResBuf),
+                        size0(), NnHcCombineOpConfig{ 0u, hc, 0.0f, 1u });
+                } else {
+                    es.addOp(OP_DSV4_HC_POST, "block_hc_ffn_post", il - 1u, PIPE(zSyncPipeIndex), BUF(hcResBuf),
+                        size0(), NnDsv4HcPostOpConfig{ hcResBuf, ffnMixBuf, hc });
+                }
+                es.addOp(OP_MATMUL, "block_engram_kv", il,
+                    PIPE(g.engramPipeIndices[eIdx]), BUF(engramKvSliceBuf),
+                    size2D(wt, g.engramKvSlice.n, g.engramKvSlice.d0), plainMatmul);
+                es.addOp(OP_CAST, "block_engram_kv_cast", il,
+                    BUF(engramKvSliceBuf), pointerBatchedSliceConfig(SRC_PIPE, engramKvPipeIndex),
+                    size0(), NnCastOpCodeConfig{});
+                es.addSync(engramKvPipeIndex, SYNC_NODE_SLICES);
+                nodeBuilder.addSegment(es.build());
+            }
+
+            // Attention segment
+            NnSegmentConfigBuilder att;
+            if (eIdx >= 0) {
+                att.addOp(OP_DSV4_ENGRAM_GATE, "block_engram_gate", il,
+                    PIPE(engramKvPipeIndex), BUF(hcResBuf),
+                    g.engramGateSize, NnDsv4EngramGateOpConfig{ hcResBuf, hc, h->dim, h->normEpsilon });
+            } else if (il == 0u) {
+                att.addOp(OP_HC_COMBINE, "hc_init", 0u, PIPE(g.xPipeIndex), BUF(hcResBuf),
+                    size0(), NnHcCombineOpConfig{ 0u, hc, 0.0f, 1u });
+            } else {
+                att.addOp(OP_DSV4_HC_POST, "block_hc_ffn_post", il - 1u, PIPE(zSyncPipeIndex), BUF(hcResBuf),
+                    size0(), NnDsv4HcPostOpConfig{ hcResBuf, ffnMixBuf, hc });
+            }
+
+            // Attention mHC mixes
+            att.addOp(OP_DSV4_HC_FLAT_NORM, "block_hc_attn_norm", il, BUF(hcResBuf), BUF(hcFlatNormBuf),
+                size0(), NnDsv4HcFlatNormOpConfig{ h->normEpsilon });
+            att.addOp(OP_MATMUL, "block_hc_attn_fn", il, BUF(hcFlatNormBuf), BUF(hcMixRawBuf),
+                g.hcFnSize, plainMatmul);
+            att.addOp(OP_DSV4_HC_SINKHORN, "block_hc_attn_sink", il, BUF(hcMixRawBuf), BUF(attnMixBuf),
+                g.hcSinkhornWeightSize, NnDsv4HcSinkhornOpConfig{ hc, h->hcSinkhornIters, h->hcEpsilon });
+
+            // Pre-collapse (layer 0 -> stream 0; layer > 0 -> previous layer FFN pre_prev)
+            att.addOp(OP_DSV4_HC_PRE, "block_hc_attn_pre", il, BUF(hcResBuf), BUF(curBuf),
+                size0(), NnDsv4HcPreOpConfig{ ffnMixBuf, hc, (il == 0u) ? 1u : 0u });
+
+            // RMSNorm + Q80 cast
+            att.addOp(OP_INV_RMS, "block_attn_inv_rms", il, BUF(curBuf), BUF(invRmsBuf),
+                size0(), NnInvRmsOpConfig{ h->normEpsilon, 1u });
+            att.addOp(OP_RMS_NORM, "block_attn_norm", il, BUF(curBuf), BUF(curBuf),
+                g.rmsNormSize, NnRmsNormOpConfig{ invRmsBuf, 1u });
+            att.addOp(OP_CAST, "block_attn_cast", il, BUF(curBuf), BUF(curQBuf),
+                size0(), NnCastOpCodeConfig{});
+
+            // Q LoRA: wq_a -> norm -> wq_b -> RoPE
+            att.addOp(OP_MATMUL, "block_wq_a", il, BUF(curQBuf), BUF(qrBuf), g.wqaSize, plainMatmul);
+            att.addOp(OP_INV_RMS, "block_qa_inv_rms", il, BUF(qrBuf), BUF(invRmsBuf),
+                size0(), NnInvRmsOpConfig{ h->normEpsilon, 1u });
+            att.addOp(OP_RMS_NORM, "block_attn_q_a_norm", il, BUF(qrBuf), BUF(qrBuf),
+                g.qANormSize, NnRmsNormOpConfig{ invRmsBuf, 1u });
+            att.addOp(OP_CAST, "block_qa_cast", il, BUF(qrBuf), BUF(qrQBuf), size0(), NnCastOpCodeConfig{});
+            att.addOp(OP_MATMUL, "block_wq_b", il, BUF(qrQBuf), BUF(qBuf),
+                size2D(wt, g.wqbSlice.n, g.wqbSlice.d0), plainMatmul);
+
+            const bool useYarn = (h->compressRatios[il] != 0);
+            const NnUint ropeCache = useYarn ? yarnRopeCacheBuf : plainRopeCacheBuf;
+            const float ropeTheta = useYarn ? h->compressRopeTheta : h->ropeTheta;
+            const NnUint ropeOrig = useYarn ? h->ropeOrigCtx : 0u;
+            const NnUint rotaryOff = h->headDim - h->rotaryDim;
+
+            att.addOp(OP_DSV4_ROPE, "block_q_rope", il, BUF(qBuf), BUF(qBuf), size0(),
+                NnDsv4RopeOpConfig{ g.positionPipeIndex, ropeCache, localHeads, h->headDim, h->rotaryDim, rotaryOff,
+                    h->seqLen, ropeTheta, ropeOrig, h->ropeYarnFactor, h->ropeYarnBetaFast, h->ropeYarnBetaSlow, 0u });
+
+            // KV MQA: wkv -> norm -> RoPE -> ring write
+            const NnUint kvCacheBuf = nodeBuilder.addBuffer("swa_kv_cache", size2D(F_32, h->slidingWindow, h->headDim));
+            att.addOp(OP_MATMUL, "block_wkv", il, BUF(curQBuf), BUF(kvBuf), g.wkvSize, plainMatmul);
+            att.addOp(OP_INV_RMS, "block_kv_inv_rms", il, BUF(kvBuf), BUF(invRmsBuf),
+                size0(), NnInvRmsOpConfig{ h->normEpsilon, 1u });
+            att.addOp(OP_RMS_NORM, "block_attn_kv_norm", il, BUF(kvBuf), BUF(kvBuf),
+                g.kvNormSize, NnRmsNormOpConfig{ invRmsBuf, 1u });
+            att.addOp(OP_DSV4_ROPE, "block_kv_rope", il, BUF(kvBuf), BUF(kvBuf), size0(),
+                NnDsv4RopeOpConfig{ g.positionPipeIndex, ropeCache, 1u, h->headDim, h->rotaryDim, rotaryOff,
+                    h->seqLen, ropeTheta, ropeOrig, h->ropeYarnFactor, h->ropeYarnBetaFast, h->ropeYarnBetaSlow, 0u });
+            att.addOp(OP_DSV4_KV_WRITE, "block_kv_write", il, BUF(kvBuf), pointerRawConfig(SRC_BUFFER, kvCacheBuf),
+                size0(), NnDsv4KvWriteOpConfig{ g.positionPipeIndex, h->slidingWindow });
+
+            // SWA-128 attention with learned sinks -> Inverse RoPE -> wo_a -> wo_b -> sync
+            att.addOp(OP_DSV4_SWA_ATT, "block_attn_sinks", il, BUF(qBuf), BUF(attOutBuf),
+                size1D(F_32, localHeads),
+                NnDsv4SwaAttOpConfig{ g.positionPipeIndex, kvCacheBuf, localHeads, h->headDim, h->slidingWindow, kqScale });
+            att.addOp(OP_DSV4_ROPE, "block_out_derope", il, BUF(attOutBuf), BUF(attOutBuf), size0(),
+                NnDsv4RopeOpConfig{ g.positionPipeIndex, ropeCache, localHeads, h->headDim, h->rotaryDim, rotaryOff,
+                    h->seqLen, ropeTheta, ropeOrig, h->ropeYarnFactor, h->ropeYarnBetaFast, h->ropeYarnBetaSlow, 1u });
+            att.addOp(OP_CAST, "block_att_cast", il, BUF(attOutBuf), BUF(attOutQBuf), size0(), NnCastOpCodeConfig{});
+            att.addOp(OP_DSV4_GROUP_MATMUL, "block_wo_a", il, BUF(attOutQBuf), BUF(oaBuf),
+                size3D(wt, g.localGroups, g.groupIn, h->oLoraRank),
+                NnDsv4GroupMatmulOpConfig{ g.localGroups, g.groupIn, h->oLoraRank });
+            att.addOp(OP_CAST, "block_oa_cast", il, BUF(oaBuf), BUF(oaQBuf), size0(), NnCastOpCodeConfig{});
+            att.addOp(OP_MATMUL, "block_wo_b", il, BUF(oaQBuf), BUF(outSliceBuf),
+                size2D(wt, g.wobSlice.n0, g.wobSlice.d), plainMatmul);
+            att.addOp(OP_CAST, "block_att_sync_cast", il, BUF(outSliceBuf),
+                pointerBatchedSliceConfig(SRC_PIPE, zSyncPipeIndex), size0(), NnCastOpCodeConfig{});
+            att.addSync(zSyncPipeIndex, SYNC_NODE_SLICES);
+            nodeBuilder.addSegment(att.build());
+
+            // FFN / MoE segment
+            NnSegmentConfigBuilder ff;
+            // Fused slice sum + attention mHC post-update
+            ff.addOp(OP_DSV4_HC_POST, "block_hc_attn_post", il, PIPE(zSyncPipeIndex), BUF(hcResBuf),
+                size0(), NnDsv4HcPostOpConfig{ hcResBuf, attnMixBuf, hc });
+
+            // FFN mHC mixes
+            ff.addOp(OP_DSV4_HC_FLAT_NORM, "block_hc_ffn_norm", il, BUF(hcResBuf), BUF(hcFlatNormBuf),
+                size0(), NnDsv4HcFlatNormOpConfig{ h->normEpsilon });
+            ff.addOp(OP_MATMUL, "block_hc_ffn_fn", il, BUF(hcFlatNormBuf), BUF(hcMixRawBuf),
+                g.hcFnSize, plainMatmul);
+            ff.addOp(OP_DSV4_HC_SINKHORN, "block_hc_ffn_sink", il, BUF(hcMixRawBuf), BUF(ffnMixBuf),
+                g.hcSinkhornWeightSize, NnDsv4HcSinkhornOpConfig{ hc, h->hcSinkhornIters, h->hcEpsilon });
+
+            // FFN pre-collapse using attnMixBuf.pre (1-sublayer lagged!)
+            ff.addOp(OP_DSV4_HC_PRE, "block_hc_ffn_pre", il, BUF(hcResBuf), BUF(curBuf),
+                size0(), NnDsv4HcPreOpConfig{ attnMixBuf, hc, 0u });
+
+            // FFN RMSNorm + Q80 cast + repeat for routed experts
+            ff.addOp(OP_INV_RMS, "block_ffn_inv_rms", il, BUF(curBuf), BUF(invRmsBuf),
+                size0(), NnInvRmsOpConfig{ h->normEpsilon, 1u });
+            ff.addOp(OP_RMS_NORM, "block_ffn_norm", il, BUF(curBuf), BUF(curBuf),
+                g.rmsNormSize, NnRmsNormOpConfig{ invRmsBuf, 1u });
+            ff.addOp(OP_CAST, "block_ffn_cast", il, BUF(curBuf), BUF(curQBuf), size0(), NnCastOpCodeConfig{});
+            ff.addOp(OP_REPEAT_Z, "block_moe_repeat", il, BUF(curQBuf), BUF(moeInQBuf), size0(), NnRepeatZOpCodeConfig{});
+
+            // Router (F32 matmul + sqrtsoftplus + bias + top-6 + norm * 1.5)
+            ff.addOp(OP_MATMUL, "block_moe_gate", il, BUF(curBuf), BUF(moeLogitsBuf), g.moeGateSize, plainMatmul);
+            ff.addOp(OP_DSV4_MOE_GATE, "block_moe_bias", il, BUF(moeLogitsBuf), BUF(moeWeightBuf),
+                g.moeBiasSize, NnDsv4MoeGateOpConfig{ h->nActiveExperts, moeIdxBuf, 1u, h->routedScale, h->normEpsilon });
+
+            // Routed experts (MXFP4)
+            const NnMatmulOpConfig moeMatmul{ h->nExperts, h->nActiveExperts, moeIdxBuf, BATCH_MODE_ALL };
+            ff.addOp(OP_MATMUL, "block_moe_w1", il, BUF(moeInQBuf), BUF(moeDBuf),
+                size3D(et, h->nExperts, g.moeW1Slice.n, g.moeW1Slice.d0), moeMatmul);
+            ff.addOp(OP_MATMUL, "block_moe_w3", il, BUF(moeInQBuf), BUF(moeLBuf),
+                size3D(et, h->nExperts, g.moeW3Slice.n, g.moeW3Slice.d0), moeMatmul);
+            ff.addOp(OP_DSV4_SWIGLU_CLAMP, "block_moe_act", il, BUF(moeDBuf), BUF(moeDBuf),
+                size0(), NnDsv4SwigluClampOpConfig{ moeLBuf, h->swigluLimit });
+            ff.addOp(OP_CAST, "block_moe_cast", il, BUF(moeDBuf), BUF(moeDQBuf), size0(), NnCastOpCodeConfig{});
+            ff.addOp(OP_MATMUL, "block_moe_w2", il, BUF(moeDQBuf), BUF(moeOutBuf),
+                size3D(et, h->nExperts, g.moeW2Slice.n0, g.moeW2Slice.d), moeMatmul);
+
+            // Shared expert
+            ff.addOp(OP_MATMUL, "block_sh_w1", il, BUF(curQBuf), BUF(shDBuf),
+                size2D(wt, g.shW1Slice.n, g.shW1Slice.d0), plainMatmul);
+            ff.addOp(OP_MATMUL, "block_sh_w3", il, BUF(curQBuf), BUF(shLBuf),
+                size2D(wt, g.shW3Slice.n, g.shW3Slice.d0), plainMatmul);
+            ff.addOp(OP_DSV4_SWIGLU_CLAMP, "block_sh_act", il, BUF(shDBuf), BUF(shDBuf),
+                size0(), NnDsv4SwigluClampOpConfig{ shLBuf, h->swigluLimit });
+            ff.addOp(OP_CAST, "block_sh_cast", il, BUF(shDBuf), BUF(shDQBuf), size0(), NnCastOpCodeConfig{});
+            ff.addOp(OP_MATMUL, "block_sh_w2", il, BUF(shDQBuf), BUF(shOutBuf),
+                size2D(wt, g.shW2Slice.n0, g.shW2Slice.d), plainMatmul);
+
+            // Combine routed (weighted) + shared partial sum -> sync
+            ff.addOp(OP_MERGE_SUM, "block_moe_sum", il, BUF(moeOutBuf), BUF(outSliceBuf),
+                size0(), NnMergeSumOpCodeConfig{ moeWeightBuf + 1u });
+            ff.addOp(OP_MERGE_ADD, "block_sh_add", il, BUF(shOutBuf), BUF(outSliceBuf),
+                size0(), NnMergeAddOpCodeConfig{});
+            ff.addOp(OP_CAST, "block_ffn_sync_cast", il, BUF(outSliceBuf),
+                pointerBatchedSliceConfig(SRC_PIPE, zSyncPipeIndex), size0(), NnCastOpCodeConfig{});
+            ff.addSync(zSyncPipeIndex, SYNC_NODE_SLICES);
+            nodeBuilder.addSegment(ff.build());
+        }
+
+        // Final segment: last FFN post-update -> collapse with last FFN pre_prev -> output_norm -> logits
+        NnSegmentConfigBuilder end;
+        end.addOp(OP_DSV4_HC_POST, "block_hc_ffn_post", h->nLayers - 1u, PIPE(zSyncPipeIndex), BUF(hcResBuf),
+            size0(), NnDsv4HcPostOpConfig{ hcResBuf, ffnMixBuf, hc });
+        end.addOp(OP_DSV4_HC_PRE, "final_hc_pre", 0u, BUF(hcResBuf), BUF(curBuf),
+            size0(), NnDsv4HcPreOpConfig{ ffnMixBuf, hc, 0u });
+        end.addOp(OP_INV_RMS, "final_inv_rms", 0u, BUF(curBuf), BUF(invRmsBuf),
+            size0(), NnInvRmsOpConfig{ h->normEpsilon, 1u });
+        end.addOp(OP_RMS_NORM, "final_norm", 0u, BUF(curBuf), BUF(curBuf),
+            g.rmsNormSize, NnRmsNormOpConfig{ invRmsBuf, 1u });
+        end.addOp(OP_CAST, "final_cast", 0u, BUF(curBuf), BUF(curQBuf), size0(), NnCastOpCodeConfig{});
+        end.addOp(OP_MATMUL, "final_logits", 0u, BUF(curQBuf), BUF(logitsSliceBuf),
+            size2D(wt, g.wclsSlice.n, g.wclsSlice.d0), plainMatmul);
+        end.addOp(OP_CAST, "final_cast_logits", 0u, BUF(logitsSliceBuf),
+            pointerBatchedSliceConfig(SRC_PIPE, g.outputPipeIndex), size0(), NnCastOpCodeConfig{});
+        end.addSync(g.outputPipeIndex, SYNC_NODE_SLICES_EXCEPT_ROOT);
+        nodeBuilder.addSegment(end.build());
+
+        g.nodeConfigs[nodeIndex] = nodeBuilder.build();
+    }
+
+    return std::unique_ptr<LlmGraph>(gPtr.release());
+}
+
+void Dsv41LlmModel::loadGraph(const char *path, LlmGraph *baseGraph, NnRootWeightLoader *loader) const {
+    Dsv41LlmGraph *g = static_cast<Dsv41LlmGraph *>(baseGraph);
+    const Dsv41LlmHeader *h = static_cast<const Dsv41LlmHeader *>(g->header);
+    const NnUint nNodes = g->netConfig.nNodes;
+
+    // Resolve external Engram table shard path + byte offset from <path>.json (or env override)
+    std::string engramPath;
+    std::uint64_t engramOffset = 0u;
+    parseEngramFromManifest(path, engramPath, engramOffset);
+    if (const char *envPath = std::getenv("DLLAMA_ENGRAM_FILE"))
+        if (envPath[0] != 0) engramPath = envPath;
+    if (const char *envOff = std::getenv("DLLAMA_ENGRAM_OFFSET"))
+        if (envOff[0] != 0) engramOffset = std::strtoull(envOff, nullptr, 10);
+    for (NnUint e = 0u; e < h->engramNLayers; e++) {
+        if (g->engramOpConfigs[e] != nullptr) {
+            g->engramOpConfigs[e]->tableFileOffset = engramOffset;
+            std::strncpy(g->engramOpConfigs[e]->tableFilePath, engramPath.c_str(), NN_DSV4_ENGRAM_MAX_PATH - 1);
+            g->engramOpConfigs[e]->tableFilePath[NN_DSV4_ENGRAM_MAX_PATH - 1] = 0;
+        }
+    }
+
+    MmapFile file;
+    openMmapFile(&file, path, h->fileSize);
+    std::unique_ptr<MmapFile, void(*)(MmapFile *)> fdPtr(&file, closeMmapFile);
+
+    printf("💿 Loading DeepSeek-V4.1 weights...\n");
+    NnSize offset = h->headerSize;
+    const auto take = [&](NnSize nBytes) -> NnByte * {
+        if (offset > h->fileSize || nBytes > h->fileSize - offset)
+            throw std::runtime_error("Truncated DeepSeek-V4.1 weight file at byte " + std::to_string(offset));
+        NnByte *w = static_cast<NnByte *>(file.data) + offset;
+        offset += nBytes;
+        return w;
+    };
+    const auto row = [&](const char *name, NnUint layer, NnRowMatmulSlice &slice) {
+        loader->loadRowMatmulSlices(name, layer, 0u, &slice, take(slice.size.nBytes));
+    };
+    const auto col = [&](const char *name, NnUint layer, NnColMatmulSlice &slice) {
+        loader->loadColMatmulSlices(name, layer, 0u, &slice, take(slice.size.nBytes));
+    };
+    const auto all = [&](const char *name, NnUint layer, NnSize nBytes) {
+        loader->loadAll(name, layer, nBytes, take(nBytes));
+    };
+
+    // 1. Embedding + Engram metadata + compress_ratios
+    loader->loadRoot("embedding", 0u, g->tokenEmbeddingSize.nBytes, take(g->tokenEmbeddingSize.nBytes));
+    take((NnSize)h->engramHashCount * sizeof(std::int64_t)); // already read in loadHeader
+    NnByte *tokenMap = take(g->engramTokenMapSize.nBytes);
+    for (NnUint e = 0u; e < h->engramNLayers; e++)
+        loader->loadRoot("engram_embed", e, g->engramTokenMapSize.nBytes, tokenMap);
+    take((NnSize)h->nLayers * sizeof(std::int32_t)); // compress_ratios already read in loadHeader
+
+    // 2. Layers 0..nLayers-1
+    for (NnUint il = 0u; il < h->nLayers; il++) {
+        if (findEngramIndex(h, il) >= 0) {
+            row("block_engram_kv", il, g->engramKvSlice);
+            all("block_engram_gate", il, g->engramGateSize.nBytes);
+        }
+        // Attention mHC: fn, then contiguous (base[24] + scale[3]) -> hcSinkhornWeightSize
+        all("block_hc_attn_fn", il, g->hcFnSize.nBytes);
+        all("block_hc_attn_sink", il, g->hcSinkhornWeightSize.nBytes);
+
+        // Attention
+        all("block_attn_norm", il, g->rmsNormSize.nBytes);
+        all("block_wq_a", il, g->wqaSize.nBytes);
+        all("block_attn_q_a_norm", il, g->qANormSize.nBytes);
+        row("block_wq_b", il, g->wqbSlice);
+        all("block_wkv", il, g->wkvSize.nBytes);
+        all("block_attn_kv_norm", il, g->kvNormSize.nBytes);
+        row("block_attn_sinks", il, g->sinksSlice);
+
+        // wo_a: [oGroups, oLoraRank, groupIn] contiguous by group -> send localGroups per node
+        const NnSize woATotalBytes = (NnSize)h->oGroups * g->woAGroupBytes;
+        NnByte *woAData = take(woATotalBytes);
+        const NnSize nodeBytes = (NnSize)g->localGroups * g->woAGroupBytes;
+        loader->loadRoot("block_wo_a", il, nodeBytes, woAData);
+        for (NnUint nodeIndex = 1u; nodeIndex < nNodes; nodeIndex++) {
+            loader->writeWeight(nodeIndex, "block_wo_a", il, 0u, nodeBytes,
+                woAData + (NnSize)nodeIndex * nodeBytes);
+        }
+        col("block_wo_b", il, g->wobSlice);
+
+        // FFN mHC
+        all("block_hc_ffn_fn", il, g->hcFnSize.nBytes);
+        all("block_hc_ffn_sink", il, g->hcSinkhornWeightSize.nBytes);
+
+        // FFN / MoE
+        all("block_ffn_norm", il, g->rmsNormSize.nBytes);
+        all("block_moe_gate", il, g->moeGateSize.nBytes);
+        all("block_moe_bias", il, g->moeBiasSize.nBytes);
+        for (NnUint e = 0u; e < h->nExperts; e++)
+            loader->loadRowMatmulSlices("block_moe_w1", il, e, &g->moeW1Slice, take(g->moeW1Slice.size.nBytes));
+        for (NnUint e = 0u; e < h->nExperts; e++)
+            loader->loadRowMatmulSlices("block_moe_w3", il, e, &g->moeW3Slice, take(g->moeW3Slice.size.nBytes));
+        for (NnUint e = 0u; e < h->nExperts; e++)
+            loader->loadColMatmulSlices("block_moe_w2", il, e, &g->moeW2Slice, take(g->moeW2Slice.size.nBytes));
+        row("block_sh_w1", il, g->shW1Slice);
+        row("block_sh_w3", il, g->shW3Slice);
+        col("block_sh_w2", il, g->shW2Slice);
+    }
+
+    // 3. Final output
+    all("final_norm", 0u, g->rmsNormSize.nBytes);
+    row("final_logits", 0u, g->wclsSlice);
+
+    printf("💿 DeepSeek-V4.1 weights loaded (%zu of %zu bytes used)\n", (size_t)offset, (size_t)h->fileSize);
+    loader->finish();
+}
+
+const LlmModel &getDsv41LlmModel() {
+    static Dsv41LlmModel model;
+    return model;
+}
