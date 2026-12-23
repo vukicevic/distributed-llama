@@ -1,11 +1,11 @@
 #pragma once
 
-static const char *RADIANCE_DASHBOARD_HTML = R"RADIANCE_HTML(<!doctype html>
+static const char *DASHBOARD_HTML = R"DASH_HTML(<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Radiance // distributed-llama Telemetry</title>
+<title>distributed-llama // Telemetry</title>
 <style>
 :root {
   --bg: #07090f;
@@ -195,7 +195,7 @@ tr:hover td { background: rgba(255,255,255,0.025); }
     <div class="brand">
       <div class="orb"></div>
       <div>
-        <div class="brand-title"><span>RADIANCE</span> // distributed-llama</div>
+        <div class="brand-title"><span>DISTRIBUTED-LLAMA</span> // TELEMETRY</div>
         <div class="brand-sub" id="modelSub">Connecting to inference cluster...</div>
       </div>
     </div>
@@ -676,4 +676,4 @@ pollCluster();
 </script>
 </body>
 </html>
-)RADIANCE_HTML";
+)DASH_HTML";

@@ -456,12 +456,12 @@ static void server(AppInferenceContext *context) {
         {
             "/",
             HttpMethod::METHOD_GET,
-            [](HttpRequest &req) { req.writeHtml(RADIANCE_DASHBOARD_HTML); }
+            [](HttpRequest &req) { req.writeHtml(DASHBOARD_HTML); }
         },
         {
             "/dashboard",
             HttpMethod::METHOD_GET,
-            [](HttpRequest &req) { req.writeHtml(RADIANCE_DASHBOARD_HTML); }
+            [](HttpRequest &req) { req.writeHtml(DASHBOARD_HTML); }
         },
         {
             "/api/metrics",

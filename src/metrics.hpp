@@ -299,6 +299,7 @@ public:
         state = "idle";
         liveDecodeTps = 0.0;
         liveNetMBs = 0.0;
+        livePrefillTps = 0.0;
         if (decodeTps > 0.01) lastDecodeTps = decodeTps;
         ctxPos = finalPos;
         totalRequests++;
