@@ -218,7 +218,7 @@ tr:hover td { background: rgba(255,255,255,0.025); }
     <div class="card c-cyan">
       <div class="kpi-label"><span>Decode Speed</span><span id="peakBadge">PEAK --</span></div>
       <div class="kpi-val" id="decodeTps">0.0<span class="unit">tok/s</span></div>
-      <div class="kpi-sub"><span>TPOT <b id="tpotMs">-- ms</b></span><span>EMA <b id="decodeEma">--</b></span></div>
+      <div class="kpi-sub"><span>TPOT <b id="tpotMs">-- ms</b></span><span>Last <b id="decodeEma">--</b></span></div>
       <div class="bar-track"><div class="bar-fill" id="decodeBar" style="width:0%;background:linear-gradient(90deg,#0891b2,#22d3ee)"></div></div>
     </div>
 
@@ -266,10 +266,10 @@ tr:hover td { background: rgba(255,255,255,0.025); }
   <div class="grid-2">
     <div class="card c-cyan">
       <div class="panel-hdr">
-        <div class="panel-title">Throughput &amp; MTP Acceptance (Last 120 Forwards)</div>
+        <div class="panel-title">Live Throughput &amp; Cluster CPU (60s Rolling)</div>
         <div class="legend">
           <span class="leg-item"><span class="leg-sw" style="background:var(--cyan)"></span>Decode tok/s</span>
-          <span class="leg-item"><span class="leg-sw" style="background:var(--violet)"></span>Accept %</span>
+          <span class="leg-item"><span class="leg-sw" style="background:var(--emerald)"></span>Cluster CPU %</span>
         </div>
       </div>
       <div class="chart-box"><canvas id="tpsChart"></canvas></div>
@@ -354,6 +354,7 @@ tr:hover td { background: rgba(255,255,255,0.025); }
 <script>
 const $ = id => document.getElementById(id);
 let live = true, lastData = null, clusterData = null;
+const liveWave = Array.from({length: 120}, () => ({tps: 0, cpu: 0}));
 
 if (location.pathname === '/dashboard') $('chatLink').style.display = 'inline-flex';
 $('pauseBtn').onclick = () => {
@@ -493,10 +494,12 @@ function render(d) {
   $('uptimePill').textContent = fmtUptime(d.uptimeSec);
 
   const tps = l.decodeTps || 0;
+  const lastTps = l.lastDecodeTps || l.decodeEmaTps || 0;
   $('decodeTps').innerHTML = tps.toFixed(1) + '<span class="unit">tok/s</span>';
+  $('decodeTps').style.color = st === 'idle' ? '#64748b' : '#fff';
   $('peakBadge').textContent = 'PEAK ' + (t.peakDecodeTps || 0).toFixed(1);
-  $('tpotMs').textContent = tps > 0.1 ? (1000 / tps).toFixed(1) + ' ms' : '-- ms';
-  $('decodeEma').textContent = (l.decodeEmaTps || 0).toFixed(1) + ' t/s';
+  $('tpotMs').textContent = tps > 0.1 ? (1000 / tps).toFixed(1) + ' ms' : (lastTps > 0.1 ? (1000 / lastTps).toFixed(1) + ' ms' : '-- ms');
+  $('decodeEma').textContent = lastTps > 0.1 ? lastTps.toFixed(1) + ' t/s' : '--';
   $('decodeBar').style.width = Math.min(100, (tps / Math.max(120, t.peakDecodeTps || 120)) * 100) + '%';
 
   const ptps = l.prefillTps || 0;
@@ -520,17 +523,25 @@ function render(d) {
   $('kvPct').textContent = pct < 1 && pct > 0 ? pct.toFixed(1) + '%' : Math.round(pct) + '%';
   $('kvRing').setAttribute('stroke-dashoffset', (150.8 * (1 - pct / 100)).toFixed(1));
 
-  const netMBs = l.netMBs || 0;
+  let avgCpu = (d.host && d.host.cpuPct) ? d.host.cpuPct : 0;
+  let hostNetMBs = (d.host ? ((d.host.netTxMBs || 0) + (d.host.netRxMBs || 0)) : 0);
+  if (clusterData && clusterData.hosts && clusterData.hosts.length) {
+    avgCpu = clusterData.hosts.reduce((a, h) => a + (h.cpuPct || 0), 0) / clusterData.hosts.length;
+    hostNetMBs = clusterData.hosts.reduce((a, h) => a + (h.netTxMBs || 0) + (h.netRxMBs || 0), 0);
+  }
+  const netMBs = st === 'idle' ? hostNetMBs : Math.max(l.netMBs || 0, hostNetMBs);
   $('netMbs').innerHTML = netMBs.toFixed(1) + '<span class="unit">MB/s</span>';
   $('kbPerFwd').textContent = (l.netKbPerFwd || 0).toFixed(0) + ' KB';
   $('syncAvgBadge').textContent = 'SYNC ' + (l.avgSyncMs || 0).toFixed(1) + ' ms';
   $('compAvgMs').textContent = (l.avgComputeMs || 0).toFixed(1) + ' ms';
   $('netBar').style.width = Math.min(100, (netMBs / 1200) * 100) + '%';
 
+  liveWave.push({ tps: tps, cpu: avgCpu });
+  if (liveWave.length > 120) liveWave.shift();
   const hist = d.series || [];
   drawChart('tpsChart', [
-    { vals: hist.map(p => p.tps), color: '#22d3ee', fill: 'rgba(34,211,238,0.22)', glow: true },
-    { vals: hist.map(p => p.acc), color: '#a78bfa', fixedMax: 100 }
+    { vals: liveWave.map(p => p.tps), color: '#22d3ee', fill: 'rgba(34,211,238,0.22)', glow: true },
+    { vals: liveWave.map(p => p.cpu), color: '#10b981', fixedMax: 100 }
   ], { minMaxY: 80, unit: '' });
 
   drawChart('latChart', [

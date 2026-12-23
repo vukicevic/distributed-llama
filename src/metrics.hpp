@@ -166,6 +166,7 @@ private:
 
     std::string state;
     double liveDecodeTps;
+    double lastDecodeTps;
     double emaDecodeTps;
     double livePrefillTps;
     double lastTtftMs;
@@ -210,7 +211,7 @@ private:
 public:
     MetricsCollector(AppCliArgs *args, LlmHeader *header, NnNetwork *network, SpecDrafter *drafter)
         : startTime(std::chrono::steady_clock::now()),
-          state("idle"), liveDecodeTps(0.0), emaDecodeTps(0.0), livePrefillTps(0.0),
+          state("idle"), liveDecodeTps(0.0), lastDecodeTps(0.0), emaDecodeTps(0.0), livePrefillTps(0.0),
           lastTtftMs(0.0), avgComputeMs(0.0), avgSyncMs(0.0), liveNetMBs(0.0), liveNetKbPerFwd(0.0),
           totalRequests(0), totalPromptTokens(0), totalCachedTokens(0), totalGenTokens(0),
           totalForwards(0), totalDrafted(0), totalAccepted(0), totalDraftSteps(0),
@@ -296,6 +297,9 @@ public:
         double decodeTps, NnUint reqForwards, NnUint reqDrafted, NnUint reqAccepted, NnUint finalPos) {
         std::lock_guard<std::mutex> g(mtx);
         state = "idle";
+        liveDecodeTps = 0.0;
+        liveNetMBs = 0.0;
+        if (decodeTps > 0.01) lastDecodeTps = decodeTps;
         ctxPos = finalPos;
         totalRequests++;
         if (decodeTps > peakDecodeTps && outTok >= 8u) peakDecodeTps = decodeTps;
@@ -339,6 +343,7 @@ public:
         j["live"] = {
             {"state", state},
             {"decodeTps", liveDecodeTps},
+            {"lastDecodeTps", lastDecodeTps},
             {"decodeEmaTps", emaDecodeTps},
             {"prefillTps", livePrefillTps},
             {"ttftMs", lastTtftMs},
