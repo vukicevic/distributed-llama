@@ -18,3 +18,4 @@ systemone-api
 /dllama-*
 *.exe
 *.spv
+build-models/

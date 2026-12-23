@@ -5,7 +5,6 @@
 #include <cstdlib>
 #include <vector>
 #include "app.hpp"
-#include "graphs/qwen4-graph.hpp"
 #include "nn/nn-network.hpp"
 
 // Speculative decoding for a server loop: drafts tokens (prompt lookup, and the model's own draft block when the
@@ -28,13 +27,10 @@ public:
         this->topKLogits = (!this->compactLogits && network != nullptr) ? logitsTopKCount() : 0u;
         if (logitsArgmaxEnabled() && !greedy)
             throw std::runtime_error("DLLAMA_ARGMAX_LOGITS=1 requires --temperature 0");
-        maxDraft = args->specDraft;
-        if (header->magic == LLM_MAGIC_QWEN35)
-            maxDraft = 0u; // its recurrent state cannot be rolled back
-        if (header->magic == LLM_MAGIC_QWEN4)
-            maxDraft = std::min(maxDraft, QWEN4_REPLAY_DEPTH - 1u);
+        const LlmModel &model = resolveLlmModel(header->magic);
+        maxDraft = std::min(args->specDraft, model.maxSpecDraft());
         mtpDraft = 0u;
-        if (maxDraft > 0u && header->magic == LLM_MAGIC_QWEN4 && qwen4HasMtp(header)) {
+        if (maxDraft > 0u && model.hasDraftBlock(header)) {
             const char *env = std::getenv("DLLAMA_MTP_DRAFT");
             mtpDraft = std::min(env != nullptr ? (NnUint)std::atoi(env) : maxDraft, maxDraft);
         }

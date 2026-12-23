@@ -1,7 +1,7 @@
 #include <cstdlib>
-#include "../nn/nn-core.hpp"
-#include "../nn/nn-config-builder.hpp"
-#include "../mmap.hpp"
+#include "../../nn/nn-core.hpp"
+#include "../../nn/nn-config-builder.hpp"
+#include "../../mmap.hpp"
 #include "llama-graph.hpp"
 #include <cassert>
 #include <memory>
@@ -670,7 +670,8 @@ void LlamaLlmModel::loadGraph(
     loader->finish();
 }
 
-const LlmModel &getLlamaLlmModel() {
+static const LlmModel &getLlamaLlmModel() {
     static LlamaLlmModel model;
     return model;
 }
+static LlmModelRegistrar sLlamaModelRegistrar(&getLlamaLlmModel());

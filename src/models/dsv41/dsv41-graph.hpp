@@ -1,7 +1,7 @@
 #ifndef DSV41_GRAPH_HPP
 #define DSV41_GRAPH_HPP
 
-#include "graph.hpp"
+#include "../../graphs/graph.hpp"
 #include <cstdint>
 
 // Header keys of a DeepSeek-V4.1-Flash model file written by converter/convert-model-dsv41-gguf.py

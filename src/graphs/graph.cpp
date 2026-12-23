@@ -4,17 +4,26 @@
 #include <cstring>
 #include <memory>
 #include <stdexcept>
+#include <vector>
+
+static std::vector<const LlmModel *> &modelRegistry() {
+    static std::vector<const LlmModel *> models;
+    return models;
+}
+
+void registerLlmModel(const LlmModel *model) {
+    if (model == nullptr) return;
+    auto &models = modelRegistry();
+    for (const LlmModel *m : models) {
+        if (m == model) return;
+    }
+    models.push_back(model);
+}
 
 const LlmModel &resolveLlmModel(int magic) {
     if (magic == 0xABCD00 || magic == 0xABCD01)
         throw std::runtime_error("Old model format is not supported");
-    const LlmModel *models[] = {
-        &getLlamaLlmModel(),
-        &getQwen35LlmModel(),
-        &getQwen4LlmModel(),
-        &getDsv41LlmModel(),
-    };
-    for (const LlmModel *model : models) {
+    for (const LlmModel *model : modelRegistry()) {
         if (model->isMagicSupported(magic))
             return *model;
     }
@@ -56,4 +65,3 @@ LlmGraph::~LlmGraph() {
     }
     releaseNetConfig(&netConfig);
 }
-

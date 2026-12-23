@@ -8,7 +8,6 @@
 #include "graphs/graph.hpp"
 #include "tokenizer.hpp"
 #include "app.hpp"
-#include "graphs/qwen4-graph.hpp"
 #include <stdexcept>
 #include <cmath>
 #include <string>
@@ -90,14 +89,13 @@ static void inference(AppInferenceContext *context) {
         throw std::runtime_error("DLLAMA_ARGMAX_LOGITS=1 requires --temperature 0");
     if (logitsArgmaxEnabled() && context->args->specDraft == 0u)
         context->args->specDraft = 0u; // plain greedy path below also uses the compact argmax
-    if (context->args->specDraft > 0u && context->header->magic == LLM_MAGIC_QWEN35) {
-        // a rejected draft would leave the linear attention state (and conv histories) advanced
+    const LlmModel &model = resolveLlmModel(context->header->magic);
+    const NnUint modelMaxDraft = model.maxSpecDraft();
+    if (context->args->specDraft > 0u && modelMaxDraft == 0u) {
         printf("⚠️ Speculative drafting is off: the recurrent state of this model cannot be rolled back\n");
         context->args->specDraft = 0u;
-    }
-    if (context->header->magic == LLM_MAGIC_QWEN4 && context->args->specDraft > QWEN4_REPLAY_DEPTH - 1u) {
-        // the Qwen4 graph keeps its recurrent state for QWEN4_REPLAY_DEPTH positions back
-        context->args->specDraft = QWEN4_REPLAY_DEPTH - 1u;
+    } else if (context->args->specDraft > modelMaxDraft) {
+        context->args->specDraft = modelMaxDraft;
         printf("⚠️ Speculative drafting limited to %u tokens for this model\n", context->args->specDraft);
     }
     if (context->args->specDraft > 0u || (logitsArgmaxEnabled() && context->args->temperature == 0.0f) ||
@@ -109,7 +107,7 @@ static void inference(AppInferenceContext *context) {
         NnUint nForwards = 0u, nDrafted = 0u, nAccepted = 0u;
         // the model's own draft block (Qwen4 MTP), used when the prompt lookup finds nothing
         NnUint mtpDraft = 0u, nMtpDrafted = 0u, nMtpAccepted = 0u;
-        if (context->header->magic == LLM_MAGIC_QWEN4 && qwen4HasMtp(context->header)) {
+        if (model.hasDraftBlock(context->header)) {
             const char *env = std::getenv("DLLAMA_MTP_DRAFT");
             mtpDraft = env != nullptr ? (NnUint)std::atoi(env) : context->args->specDraft;
             mtpDraft = std::min(mtpDraft, context->args->specDraft);

@@ -19,7 +19,7 @@
 #include <vector>
 
 #include "app.hpp"
-#include "graphs/qwen35-graph.hpp"
+#include "models/qwen35/qwen35-graph.hpp"
 #include "http.hpp"
 #include "nn/nn-network.hpp"
 #include "systemone-api.hpp"

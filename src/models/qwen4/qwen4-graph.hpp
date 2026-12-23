@@ -1,7 +1,7 @@
 #ifndef QWEN4_GRAPH_HPP
 #define QWEN4_GRAPH_HPP
 
-#include "graph.hpp"
+#include "../../graphs/graph.hpp"
 #include <cstdint>
 
 // Header keys of a Qwen4 model file, written by converter/convert-model-qwen4-gguf.py

@@ -1,6 +1,6 @@
 #include "qwen35-graph.hpp"
-#include "../nn/nn-config-builder.hpp"
-#include "../mmap.hpp"
+#include "../../nn/nn-config-builder.hpp"
+#include "../../mmap.hpp"
 #include <algorithm>
 #include <cassert>
 #include <memory>
@@ -21,6 +21,8 @@ public:
     std::unique_ptr<LlmGraph> buildGraph(
         LlmHeader *header, NnUint nNodes, NnUint nBatches) const override;
     void loadGraph(const char *path, LlmGraph *graph, NnRootWeightLoader *loader) const override;
+    bool hasRecurrentState() const override { return true; }
+    NnUint maxSpecDraft() const override { return 0u; }
 };
 
 std::unique_ptr<LlmHeader> Qwen35LlmModel::loadHeader(
@@ -584,7 +586,8 @@ void Qwen35LlmModel::loadGraph(
     printf("💿 Qwen3.5 weights loaded\n");
 }
 
-const LlmModel &getQwen35LlmModel() {
+static const LlmModel &getQwen35LlmModel() {
     static Qwen35LlmModel model;
     return model;
 }
+static LlmModelRegistrar sQwen35ModelRegistrar(&getQwen35LlmModel());

@@ -40,7 +40,7 @@ endif
 .PHONY: clean dllama
 
 clean:
-	$(DELETE_CMD) *.o dllama dllama-* socket-benchmark mmap-buffer-* *-test *.exe
+	$(DELETE_CMD) -r build-models *.o dllama dllama-* socket-benchmark mmap-buffer-* *-test *.exe
 
 # nn
 nn-quants.o: src/nn/nn-quants.cpp
@@ -75,18 +75,18 @@ nn-vulkan-test: src/nn/nn-vulkan-test.cpp nn-quants.o nn-core.o nn-executor.o nn
 	$(CXX) $(CXXFLAGS) $(filter-out %.spv, $^) -o $@ $(LIBS)
 endif
 
+# models (each model lives in src/models/<name>/ and self-registers its LlmModel + custom CPU ops)
+MODEL_SRCS := $(sort $(wildcard src/models/*/*.cpp))
+MODEL_OBJS := $(patsubst src/models/%.cpp,build-models/%.o,$(MODEL_SRCS))
+
+build-models/%.o: src/models/%.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
 # llm
 tokenizer.o: src/tokenizer.cpp
 	$(CXX) $(CXXFLAGS) -c $^ -o $@
 graph.o: src/graphs/graph.cpp
-	$(CXX) $(CXXFLAGS) -c $^ -o $@
-llama-graph.o: src/graphs/llama-graph.cpp
-	$(CXX) $(CXXFLAGS) -c $^ -o $@
-qwen35-graph.o: src/graphs/qwen35-graph.cpp
-	$(CXX) $(CXXFLAGS) -c $^ -o $@
-qwen4-graph.o: src/graphs/qwen4-graph.cpp
-	$(CXX) $(CXXFLAGS) -c $^ -o $@
-dsv41-graph.o: src/graphs/dsv41-graph.cpp
 	$(CXX) $(CXXFLAGS) -c $^ -o $@
 app.o: src/app.cpp
 	$(CXX) $(CXXFLAGS) -c $^ -o $@
@@ -94,9 +94,13 @@ http.o: src/http.cpp
 	$(CXX) $(CXXFLAGS) -c $^ -o $@
 tokenizer-test: src/tokenizer-test.cpp nn-quants.o nn-core.o llamafile-sgemm.o nn-cpu-ops.o tokenizer.o
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(LIBS)
-dllama: src/dllama.cpp nn-quants.o nn-core.o nn-executor.o nn-network.o llamafile-sgemm.o nn-cpu-ops.o nn-cpu.o tokenizer.o graph.o llama-graph.o qwen35-graph.o qwen4-graph.o dsv41-graph.o app.o ${DEPS}
+dsv41-kernel-test: src/nn/dsv41-kernel-test.cpp nn-quants.o nn-core.o nn-executor.o llamafile-sgemm.o nn-cpu-ops.o nn-cpu.o
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(LIBS)
+dsv41-ops-test: src/nn/dsv41-ops-test.cpp nn-quants.o nn-core.o nn-executor.o nn-network.o llamafile-sgemm.o nn-cpu-ops.o nn-cpu.o graph.o $(MODEL_OBJS)
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(LIBS)
+dllama: src/dllama.cpp nn-quants.o nn-core.o nn-executor.o nn-network.o llamafile-sgemm.o nn-cpu-ops.o nn-cpu.o tokenizer.o graph.o $(MODEL_OBJS) app.o ${DEPS}
 	$(CXX) $(CXXFLAGS) $(filter-out %.spv, $^) -o $@ $(LIBS)
-dllama-api: src/dllama-api.cpp nn-quants.o nn-core.o nn-executor.o nn-network.o llamafile-sgemm.o nn-cpu-ops.o nn-cpu.o tokenizer.o graph.o llama-graph.o qwen35-graph.o qwen4-graph.o dsv41-graph.o app.o http.o ${DEPS}
+dllama-api: src/dllama-api.cpp nn-quants.o nn-core.o nn-executor.o nn-network.o llamafile-sgemm.o nn-cpu-ops.o nn-cpu.o tokenizer.o graph.o $(MODEL_OBJS) app.o http.o ${DEPS}
 	$(CXX) $(CXXFLAGS) $(filter-out %.spv, $^) -o $@ $(LIBS)
-systemone-api: src/systemone-api.cpp nn-quants.o nn-core.o nn-executor.o nn-network.o llamafile-sgemm.o nn-cpu-ops.o nn-cpu.o tokenizer.o graph.o llama-graph.o qwen35-graph.o qwen4-graph.o dsv41-graph.o app.o http.o ${DEPS}
+systemone-api: src/systemone-api.cpp nn-quants.o nn-core.o nn-executor.o nn-network.o llamafile-sgemm.o nn-cpu-ops.o nn-cpu.o tokenizer.o graph.o $(MODEL_OBJS) app.o http.o ${DEPS}
 	$(CXX) $(CXXFLAGS) $(filter-out %.spv, $^) -o $@ $(LIBS)

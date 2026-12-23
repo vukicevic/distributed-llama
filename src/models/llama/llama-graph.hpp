@@ -1,7 +1,7 @@
 #ifndef LLAMA_GRAPH_HPP
 #define LLAMA_GRAPH_HPP
 
-#include "graph.hpp"
+#include "../../graphs/graph.hpp"
 
 enum LlamaLlmHeaderKey {
     VERSION = 0,

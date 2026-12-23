@@ -80,12 +80,20 @@ public:
     virtual std::unique_ptr<LlmGraph> buildGraph(
         LlmHeader *header, NnUint nNodes, NnUint nBatches) const = 0;
     virtual void loadGraph(const char *path, LlmGraph *graph, NnRootWeightLoader *loader) const = 0;
+
+    // Model capabilities queried by dllama / dllama-api / SpecDrafter (no header->magic switches in app code)
+    virtual bool hasRecurrentState() const { return false; }
+    virtual NnUint maxSpecDraft() const { return UINT_MAX; }
+    virtual bool hasDraftBlock(const LlmHeader *header) const { (void)header; return false; }
 };
 
-const LlmModel &getLlamaLlmModel();
-const LlmModel &getQwen35LlmModel();
-const LlmModel &getQwen4LlmModel();
-const LlmModel &getDsv41LlmModel();
+void registerLlmModel(const LlmModel *model);
+
+struct LlmModelRegistrar {
+    explicit LlmModelRegistrar(const LlmModel *model) {
+        registerLlmModel(model);
+    }
+};
 
 int loadLlmMagic(const char *path);
 const LlmModel &resolveLlmModel(int magic);

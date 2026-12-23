@@ -4,7 +4,7 @@
 #include "nn-cpu-ops.hpp"
 #include "nn-executor.hpp"
 #include "nn-network.hpp"
-#include "../graphs/dsv41-graph.hpp"
+#include "../models/dsv41/dsv41-graph.hpp"
 #include <cassert>
 #include <cmath>
 #include <cstdio>
@@ -514,8 +514,25 @@ static void testEndToEndSyntheticModel() {
     std::remove(mPath); std::remove(ePath); std::remove(jPath);
 }
 
+static void testModelAndOpRegistry() {
+    assert(!resolveLlmModel(LLM_MAGIC_LLAMA).hasRecurrentState());
+    assert(resolveLlmModel(LLM_MAGIC_LLAMA).maxSpecDraft() == UINT_MAX);
+    assert(resolveLlmModel(LLM_MAGIC_QWEN35).hasRecurrentState());
+    assert(resolveLlmModel(LLM_MAGIC_QWEN35).maxSpecDraft() == 0u);
+    assert(resolveLlmModel(LLM_MAGIC_QWEN4).hasRecurrentState());
+    assert(resolveLlmModel(LLM_MAGIC_QWEN4).maxSpecDraft() == 8u);
+    assert(!resolveLlmModel(LLM_MAGIC_DSV41).hasRecurrentState());
+    assert(resolveLlmModel(LLM_MAGIC_DSV41).maxSpecDraft() == UINT_MAX);
+    assert(getCpuOpForward(OP_QWEN4_INDEXER, F32_F32_F32) != nullptr);
+    assert(getCpuOpForward(OP_HC_COMBINE, Q80_Q80_F32) != nullptr);
+    assert(getCpuOpForward(OP_DSV4_SWA_ATT, F32_F32_F32) != nullptr);
+    assert(getCpuOpForward(OP_DSV4_ENGRAM_EMBED, F32_F32_Q80) != nullptr);
+    printf("[PASS] Self-registered models (Llama, Qwen3.5, Qwen4, DSV4.1) & modular CPU op tables\n");
+}
+
 int main() {
     initQuants();
+    testModelAndOpRegistry();
     testHcOps();
     testRopeAndSwa();
     testMoeSwigluEngram();

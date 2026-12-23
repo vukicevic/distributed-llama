@@ -47,6 +47,19 @@ bool fusedMoeMergeAddCast_F32_Q80(NnCpuOpContext *contexts, NnUint nThreads, NnU
 
 typedef void (*NnCpuOpForwardInit)(NnCpuOpContext *context);
 typedef void (*NnCpuOpForward)(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context);
+typedef bool (*NnCpuFusionForward)(NnCpuOpContext *contexts, NnUint nThreads, NnUint threadIndex, NnUint batchSize);
+
+void registerCpuOp(NnOpCode code, NnOpQuantType quantType, NnCpuOpForwardInit initFn, NnCpuOpForward fwdFn);
+void registerCpuOpInit(NnOpCode code, NnCpuOpForwardInit initFn);
+void registerCpuFusionHcNormCast(NnCpuFusionForward fn);
+void registerCpuFusionHcMixCast(NnCpuFusionForward fn);
+void registerCpuFusionMoeMergeAddCast(NnCpuFusionForward fn);
+
+struct NnCpuOpRegistrar {
+    NnCpuOpRegistrar(NnOpCode code, NnOpQuantType quantType, NnCpuOpForwardInit initFn, NnCpuOpForward fwdFn) {
+        registerCpuOp(code, quantType, initFn, fwdFn);
+    }
+};
 
 void printCpuInstructionSet();
 NnCpuOpForwardInit getCpuOpForwardInit(NnOpCode code, NnOpQuantType quantType);

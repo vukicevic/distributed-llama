@@ -1,6 +1,6 @@
 #include "qwen4-graph.hpp"
-#include "../nn/nn-config-builder.hpp"
-#include "../mmap.hpp"
+#include "../../nn/nn-config-builder.hpp"
+#include "../../mmap.hpp"
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -38,6 +38,9 @@ public:
     std::unique_ptr<LlmGraph> buildGraph(
         LlmHeader *header, NnUint nNodes, NnUint nBatches) const override;
     void loadGraph(const char *path, LlmGraph *graph, NnRootWeightLoader *loader) const override;
+    bool hasRecurrentState() const override { return true; }
+    NnUint maxSpecDraft() const override { return QWEN4_REPLAY_DEPTH - 1u; }
+    bool hasDraftBlock(const LlmHeader *header) const override { return qwen4HasMtp(header); }
 };
 
 static NnSize3D sizeRows(NnFloatType type, NnSize nRows, NnUint rowSize) {
@@ -868,7 +871,8 @@ void Qwen4LlmModel::loadGraph(
     loader->finish();
 }
 
-const LlmModel &getQwen4LlmModel() {
+static const LlmModel &getQwen4LlmModel() {
     static Qwen4LlmModel model;
     return model;
 }
+static LlmModelRegistrar sQwen4ModelRegistrar(&getQwen4LlmModel());

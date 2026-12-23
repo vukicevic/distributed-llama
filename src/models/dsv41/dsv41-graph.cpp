@@ -1,6 +1,6 @@
 #include "dsv41-graph.hpp"
-#include "../nn/nn-config-builder.hpp"
-#include "../mmap.hpp"
+#include "../../nn/nn-config-builder.hpp"
+#include "../../mmap.hpp"
 #include <cassert>
 #include <cmath>
 #include <cstdio>
@@ -647,7 +647,8 @@ void Dsv41LlmModel::loadGraph(const char *path, LlmGraph *baseGraph, NnRootWeigh
     loader->finish();
 }
 
-const LlmModel &getDsv41LlmModel() {
+static const LlmModel &getDsv41LlmModel() {
     static Dsv41LlmModel model;
     return model;
 }
+static LlmModelRegistrar sDsv41ModelRegistrar(&getDsv41LlmModel());

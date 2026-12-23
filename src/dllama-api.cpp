@@ -184,7 +184,7 @@ public:
         pos_t startPos = 0;
         std::vector<ChatMessage> deltaPrompt = params.messages;
         naiveCache.resolveDeltaPrompt(deltaPrompt, startPos);
-        if ((header->magic == LLM_MAGIC_QWEN35 || header->magic == LLM_MAGIC_QWEN4) && startPos != 0 && startPos != statePos) {
+        if (resolveLlmModel(header->magic).hasRecurrentState() && startPos != 0 && startPos != statePos) {
             // the recurrent state of these models cannot go back to an earlier position: evaluate from the start
             naiveCache.clear();
             deltaPrompt = params.messages;

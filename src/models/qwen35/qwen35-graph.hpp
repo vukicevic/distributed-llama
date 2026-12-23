@@ -1,7 +1,7 @@
 #ifndef QWEN35_GRAPH_HPP
 #define QWEN35_GRAPH_HPP
 
-#include "graph.hpp"
+#include "../../graphs/graph.hpp"
 
 enum Qwen35LlmHeaderKey {
     QWEN35_VERSION = 0,
