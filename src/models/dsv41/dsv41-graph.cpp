@@ -426,7 +426,7 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
                 size2D(wt, g.wobSlice.n0, g.wobSlice.d), plainMatmul);
             att.addOp(OP_CAST, "block_att_sync_cast", il, BUF(outSliceBuf),
                 pointerBatchedSliceConfig(SRC_PIPE, zSyncPipeIndex), size0(), NnCastOpCodeConfig{});
-            att.addSync(zSyncPipeIndex, SYNC_NODE_SLICES);
+            att.addSync(zSyncPipeIndex, SYNC_NODE_SLICES_REDUCE);
             nodeBuilder.addSegment(att.build());
 
             // FFN / MoE segment
@@ -476,7 +476,7 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
                 size0(), NnMergeAddOpCodeConfig{});
             ff.addOp(OP_CAST, "block_ffn_sync_cast", il, BUF(outSliceBuf),
                 pointerBatchedSliceConfig(SRC_PIPE, zSyncPipeIndex), size0(), NnCastOpCodeConfig{});
-            ff.addSync(zSyncPipeIndex, SYNC_NODE_SLICES);
+            ff.addSync(zSyncPipeIndex, SYNC_NODE_SLICES_REDUCE);
             nodeBuilder.addSegment(ff.build());
         }
 

@@ -630,7 +630,7 @@ std::unique_ptr<LlmGraph> Qwen4LlmModel::buildGraph(
             }
             mixer.addOp(OP_CAST, "block_cast_mixer_output", layerIndex, BUF(outputSliceBufferIndex),
                 pointerBatchedSliceConfig(SRC_PIPE, zqPipeIndex), size0(), NnCastOpCodeConfig{});
-            mixer.addSync(zqPipeIndex, SYNC_NODE_SLICES);
+            mixer.addSync(zqPipeIndex, SYNC_NODE_SLICES_REDUCE);
             nodeBuilder.addSegment(mixer.build());
 
             NnSegmentConfigBuilder ff;
@@ -639,7 +639,7 @@ std::unique_ptr<LlmGraph> Qwen4LlmModel::buildGraph(
             addHcMix(ff, h, n, mb, "block_hc_ff", layerIndex, true, ffInjectBufferIndex);
 
             addFfOps(ff, layerIndex);
-            ff.addSync(zqPipeIndex, SYNC_NODE_SLICES);
+            ff.addSync(zqPipeIndex, SYNC_NODE_SLICES_REDUCE);
             nodeBuilder.addSegment(ff.build());
         }
 
@@ -697,7 +697,7 @@ std::unique_ptr<LlmGraph> Qwen4LlmModel::buildGraph(
             addFullAtt(att, mtpLayer, mtpKeyCache, mtpValueCache, mtpIdxKRaw, mtpIdxPooledK, false);
             att.addOp(OP_CAST, "block_cast_mixer_output", mtpLayer, BUF(outputSliceBufferIndex),
                 pointerBatchedSliceConfig(SRC_PIPE, zqPipeIndex), size0(), NnCastOpCodeConfig{});
-            att.addSync(zqPipeIndex, SYNC_NODE_SLICES);
+            att.addSync(zqPipeIndex, SYNC_NODE_SLICES_REDUCE);
             nodeBuilder.addSegment(att.build());
 
             NnSegmentConfigBuilder ff;
@@ -705,7 +705,7 @@ std::unique_ptr<LlmGraph> Qwen4LlmModel::buildGraph(
                 size0(), NnHcCombineOpConfig{attInjectBufferIndex, h->hcCount, injectScale, 0u});
             addHcMix(ff, h, n, mb, "block_hc_ff", mtpLayer, true, ffInjectBufferIndex);
             addFfOps(ff, mtpLayer);
-            ff.addSync(zqPipeIndex, SYNC_NODE_SLICES);
+            ff.addSync(zqPipeIndex, SYNC_NODE_SLICES_REDUCE);
             nodeBuilder.addSegment(ff.build());
 
             NnSegmentConfigBuilder head;

@@ -426,7 +426,7 @@ std::unique_ptr<LlmGraph> Qwen35LlmModel::buildGraph(
             mixer.addOp(OP_CAST, "block_cast_mixer_output", layerIndex,
                 pointerBatchConfig(SRC_BUFFER, outputSliceBufferIndex),
                 pointerBatchedSliceConfig(SRC_PIPE, zqPipeIndex), size0(), NnCastOpCodeConfig{});
-            mixer.addSync(zqPipeIndex, SYNC_NODE_SLICES);
+            mixer.addSync(zqPipeIndex, SYNC_NODE_SLICES_REDUCE);
             nodeBuilder.addSegment(mixer.build());
 
             NnSegmentConfigBuilder ff;
@@ -470,7 +470,7 @@ std::unique_ptr<LlmGraph> Qwen35LlmModel::buildGraph(
             ff.addOp(OP_CAST, "block_cast_d3", layerIndex,
                 pointerBatchConfig(SRC_BUFFER, yBufferIndex), pointerBatchedSliceConfig(SRC_PIPE, zqPipeIndex),
                 size0(), NnCastOpCodeConfig{});
-            ff.addSync(zqPipeIndex, SYNC_NODE_SLICES);
+            ff.addSync(zqPipeIndex, SYNC_NODE_SLICES_REDUCE);
             nodeBuilder.addSegment(ff.build());
         }
 

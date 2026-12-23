@@ -21,6 +21,7 @@ typedef SSIZE_T ssize_t;
 #include <netdb.h>  // for getaddrinfo
 #endif
 #include "nn-network.hpp"
+#include "nn-quants.hpp"
 #include <cassert>
 #include <cerrno>
 #include <cstring>
@@ -224,7 +225,7 @@ static NnShmLink *shmLink(void *map, bool isCreator, int fd) {
     l->idleReads = 0;
     return l;
 }
-#define MAX_CHUNK_SIZE 4096
+#define MAX_CHUNK_SIZE 65536
 #define MAX_WIRE_STRING 4096
 
 static inline bool isEagainError() {
@@ -687,7 +688,7 @@ std::unique_ptr<NnNetwork> NnNetwork::serve(const char *host, const int port) {
 
     printf("⭕ Network is initialized\n");
     std::unique_ptr<NnNetwork> network(new NnNetwork(&sockets));
-    network->upgradeToShm(shmCreator, false);
+    network->upgradeToShm(shmCreator, false, nodeIndex + 1u);
     return network;
 }
 
@@ -718,13 +719,13 @@ std::unique_ptr<NnNetwork> NnNetwork::connect(NnUint nSockets, char **hosts, NnU
     }
     printf("⭕ Network is initialized\n");
     std::unique_ptr<NnNetwork> network(new NnNetwork(&sockets));
-    network->upgradeToShm(std::vector<bool>(nSockets, true), true);
+    network->upgradeToShm(std::vector<bool>(nSockets, true), true, 0u);
     return network;
 }
 
 // One side of every connection (the one that opened it) creates the segment and names it; the other maps it if it is
 // on the same machine. All sides first send on the sockets they created, then answer the others, then read answers.
-void NnNetwork::upgradeToShm(const std::vector<bool> &isCreator, bool isRoot) {
+void NnNetwork::upgradeToShm(const std::vector<bool> &isCreator, bool isRoot, NnUint myNodeIndex) {
     char hostId[96];
     shmHostId(hostId, sizeof(hostId));
     const bool enabled = shmEnabled() && hostId[0] != '\0';
@@ -799,6 +800,80 @@ void NnNetwork::upgradeToShm(const std::vector<bool> &isCreator, bool isRoot) {
 #endif
     if (nLinks > 0)
         printf("⭕ Shared memory: %u of %u connections%s\n", nLinks, nSockets, board != nullptr ? ", sync board" : "");
+    initPairedReduce(myNodeIndex);
+}
+
+void NnNetwork::initPairedReduce(NnUint myNodeIndex) {
+    pairedReduce = false;
+    pairLocalSock = 0u;
+    pairLocalNode = 0u;
+    pairIsHigh = false;
+    pairMyHostIdx = 0u;
+    pairHostLow.clear();
+    pairHostHigh.clear();
+    pairRemoteSocks.clear();
+    pairRemoteHostIdx.clear();
+
+    const NnUint nNodes = nSockets + 1u;
+    if (nNodes < 4u || (nNodes % 2u) != 0u || boardReady())
+        return;
+
+    const char *env = std::getenv("DLLAMA_PAIR_REDUCE");
+    const bool disabled = (env != nullptr && env[0] == '0');
+
+    NnUint nLocal = 0u, localSock = 0u;
+    for (NnUint s = 0u; s < nSockets; s++) {
+        if (shmLinks[s] != nullptr) {
+            nLocal++;
+            localSock = s;
+        }
+    }
+    const int32_t myLocalPeer = (!disabled && nLocal == 1u)
+        ? (int32_t)(localSock >= myNodeIndex ? localSock + 1u : localSock)
+        : -1;
+
+    // Exchange 4-byte local partner id across all peers (sockets are still blocking during init).
+    std::vector<int32_t> partner(nNodes, -1);
+    partner[myNodeIndex] = myLocalPeer;
+    for (NnUint s = 0u; s < nSockets; s++)
+        writeSocket(sockets[s], &myLocalPeer, sizeof(myLocalPeer));
+    for (NnUint s = 0u; s < nSockets; s++) {
+        int32_t p = -1;
+        readSocket(sockets[s], &p, sizeof(p));
+        const NnUint peerNode = (s >= myNodeIndex) ? (s + 1u) : s;
+        partner[peerNode] = p;
+    }
+
+    for (NnUint u = 0u; u < nNodes; u++) {
+        const int32_t p = partner[u];
+        if (p < 0 || (NnUint)p >= nNodes || (NnUint)p == u || partner[p] != (int32_t)u)
+            return;
+    }
+
+    // Valid symmetric 2-sockets/host pairing across all hosts!
+    pairedReduce = true;
+    pairLocalSock = localSock;
+    pairLocalNode = (NnUint)myLocalPeer;
+    pairIsHigh = (myNodeIndex > pairLocalNode);
+    for (NnUint u = 0u; u < nNodes; u++) {
+        if (u < (NnUint)partner[u]) {
+            pairHostLow.push_back(u);
+            pairHostHigh.push_back((NnUint)partner[u]);
+        }
+    }
+    const NnUint nHosts = (NnUint)pairHostLow.size();
+    for (NnUint h = 0u; h < nHosts; h++) {
+        const NnUint roleNode = pairIsHigh ? pairHostHigh[h] : pairHostLow[h];
+        if (roleNode == myNodeIndex) {
+            pairMyHostIdx = h;
+        } else {
+            const NnUint sock = (roleNode > myNodeIndex) ? (roleNode - 1u) : roleNode;
+            pairRemoteSocks.push_back(sock);
+            pairRemoteHostIdx.push_back(h);
+        }
+    }
+    if (myNodeIndex == 0u)
+        printf("⭕ Paired host-reduce v2: %u hosts x 2 sockets (NUMA-0 NIC leader, 4x less NIC traffic)\n", nHosts);
 }
 
 // workers learn the root's decision the first time they sync
@@ -827,6 +902,13 @@ NnNetwork::NnNetwork(std::vector<NnSocket> *sockets) {
     this->shmLinks = new NnShmLink*[nSockets]();
     this->board = nullptr;
     this->boardRound = 0u;
+    this->pairedReduce = false;
+    this->pairLocalSock = 0u;
+    this->pairLocalNode = 0u;
+    this->pairIsHigh = false;
+    this->pairMyHostIdx = 0u;
+    this->pairPhase1Ready.store(0u);
+    this->pairPhase2Done.store(0u);
 }
 
 NnNetwork::~NnNetwork() {
@@ -1248,6 +1330,185 @@ static void syncNodeSlices(bool onlyFromWorkerToRoot, NnNetwork *network, NnUint
 
 // All batch rows in one message per peer: pack this node's slice of every row, send once, unpack what arrives.
 // One round trip per sync instead of one per row (matters for speculative verification batches).
+static inline void q80AddBlocks(NnBlockQ80 *dst, const NnBlockQ80 *a, const NnBlockQ80 *b, NnUint nBlocks) {
+#if defined(__AVX2__) && defined(__F16C__)
+    const __m256 absMask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+    const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    for (NnUint i = 0u; i < nBlocks; i++) {
+        const __m256 da = _mm256_set1_ps(CONVERT_F16_TO_F32(a[i].d));
+        const __m256 db = _mm256_set1_ps(CONVERT_F16_TO_F32(b[i].d));
+        const __m128i aLo = _mm_loadu_si128((const __m128i *)a[i].qs);
+        const __m128i aHi = _mm_loadu_si128((const __m128i *)(a[i].qs + 16));
+        const __m128i bLo = _mm_loadu_si128((const __m128i *)b[i].qs);
+        const __m128i bHi = _mm_loadu_si128((const __m128i *)(b[i].qs + 16));
+        const __m256 v0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(bLo)), db,
+            _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(aLo)), da));
+        const __m256 v1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(bLo, 8))), db,
+            _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(aLo, 8))), da));
+        const __m256 v2 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(bHi)), db,
+            _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(aHi)), da));
+        const __m256 v3 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(bHi, 8))), db,
+            _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(aHi, 8))), da));
+        const __m256 m01 = _mm256_max_ps(_mm256_and_ps(v0, absMask), _mm256_and_ps(v1, absMask));
+        const __m256 m23 = _mm256_max_ps(_mm256_and_ps(v2, absMask), _mm256_and_ps(v3, absMask));
+        const __m256 maxAbs = _mm256_max_ps(m01, m23);
+        __m128 m128 = _mm_max_ps(_mm256_extractf128_ps(maxAbs, 1), _mm256_castps256_ps128(maxAbs));
+        m128 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
+        m128 = _mm_max_ss(m128, _mm_shuffle_ps(m128, m128, _MM_SHUFFLE(1, 1, 1, 1)));
+        const float amax = _mm_cvtss_f32(m128);
+        const float d = amax / 127.0f;
+        const float id = (d != 0.0f) ? 1.0f / d : 0.0f;
+        dst[i].d = CONVERT_F32_TO_F16(d);
+        const __m256 idVec = _mm256_set1_ps(id);
+        const __m256i i0 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v0, idVec), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        const __m256i i1 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v1, idVec), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        const __m256i i2 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v2, idVec), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        const __m256i i3 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v3, idVec), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        const __m256i p01 = _mm256_packs_epi32(i0, i1);
+        const __m256i p23 = _mm256_packs_epi32(i2, i3);
+        _mm256_storeu_si256((__m256i *)dst[i].qs, _mm256_permutevar8x32_epi32(_mm256_packs_epi16(p01, p23), perm));
+    }
+#else
+    for (NnUint i = 0u; i < nBlocks; i++) {
+        const float da = CONVERT_F16_TO_F32(a[i].d);
+        const float db = CONVERT_F16_TO_F32(b[i].d);
+        float v[Q80_BLOCK_SIZE];
+        float amax = 0.0f;
+        for (NnUint k = 0u; k < Q80_BLOCK_SIZE; k++) {
+            v[k] = (float)a[i].qs[k] * da + (float)b[i].qs[k] * db;
+            const float av = v[k] < 0.0f ? -v[k] : v[k];
+            if (av > amax) amax = av;
+        }
+        const float d = amax / 127.0f;
+        const float id = (d != 0.0f) ? 1.0f / d : 0.0f;
+        dst[i].d = CONVERT_F32_TO_F16(d);
+        for (NnUint k = 0u; k < Q80_BLOCK_SIZE; k++) {
+            int q = (int)std::round(v[k] * id);
+            if (q > 127) q = 127;
+            else if (q < -127) q = -127;
+            dst[i].qs[k] = (int8_t)q;
+        }
+    }
+#endif
+}
+
+bool NnNetwork::canPairedReduce(const NnPipeConfig *pipeConfig, NnUint nNodes, NnUint batchSize) const {
+    if (!pairedReduce || pipeConfig->size.floatType != F_Q80) return false;
+    static const NnUint minBatch = [] {
+        const char *v = std::getenv("DLLAMA_PAIR_REDUCE_MIN_BATCH");
+        return v != nullptr ? (NnUint)std::atoi(v) : 1u;
+    }();
+    if (batchSize < minBatch) return false;
+    const NnUint sliceElems = pipeConfig->size.x / nNodes;
+    if (sliceElems % Q80_BLOCK_SIZE != 0u) return false;
+    const NnSize sliceBytes = (NnSize)(sliceElems / Q80_BLOCK_SIZE) * sizeof(NnBlockQ80);
+    const NnSize totalHostBytes = (NnSize)pairHostLow.size() * (NnSize)batchSize * sliceBytes;
+    return totalHostBytes < (NN_SHM_RING_BYTES / 2u);
+}
+
+// 2-level NUMA-0 leader reduce:
+// - High socket (NUMA 1): zero TCP! Pushes slice to low socket over SHM, waits for all host sums back over SHM.
+// - Low socket (NUMA 0, NIC-local): sums both local sockets, exchanges host sum in parallel across nRemote threads
+//   with only the nHosts-1 other NUMA-0 leaders (4x less NIC traffic, zero cross-QPI NIC contention), pushes back to high.
+void NnNetwork::syncNodeSlicesPairedReduce(NnUint nodeIndex, NnUint nNodes, NnByte *pipe, NnSize batchBytes, NnUint batchSize,
+    NnUint nThreads, NnUint threadIndex) {
+    const NnSize sliceBytes = batchBytes / nNodes;
+    const NnUint nb = (NnUint)(sliceBytes / sizeof(NnBlockQ80));
+    const NnSize msgBytes = (NnSize)batchSize * sliceBytes;
+    const NnUint nHosts = (NnUint)pairHostLow.size();
+    const NnUint nRemote = (NnUint)pairRemoteSocks.size();
+    NnShmLink *localShm = shmLinks[pairLocalSock];
+
+    if (pairIsHigh) {
+        if (threadIndex != 0u) return;
+        static thread_local std::vector<NnByte> highSendBuf, highRecvBuf;
+        highSendBuf.resize(msgBytes);
+        highRecvBuf.resize((NnSize)nHosts * msgBytes);
+        for (NnUint b = 0u; b < batchSize; b++)
+            std::memcpy(&highSendBuf[(NnSize)b * sliceBytes],
+                &pipe[(NnSize)b * batchBytes + (NnSize)nodeIndex * sliceBytes], sliceBytes);
+        shmWrite(localShm, highSendBuf.data(), msgBytes);
+        shmRead(localShm, highRecvBuf.data(), (NnSize)nHosts * msgBytes);
+        for (NnUint h = 0u; h < nHosts; h++) {
+            const NnUint lowSlice = pairHostLow[h];
+            const NnUint highSlice = pairHostHigh[h];
+            const NnByte *srcH = &highRecvBuf[(NnSize)h * msgBytes];
+            for (NnUint b = 0u; b < batchSize; b++) {
+                std::memcpy(&pipe[(NnSize)b * batchBytes + (NnSize)lowSlice * sliceBytes],
+                    srcH + (NnSize)b * sliceBytes, sliceBytes);
+                NnBlockQ80 *dstHigh = (NnBlockQ80 *)&pipe[(NnSize)b * batchBytes + (NnSize)highSlice * sliceBytes];
+                for (NnUint j = 0u; j < nb; j++) dstHigh[j].d = 0;
+            }
+        }
+        return;
+    }
+
+    // Low socket (NUMA-0 NIC leader): nActive threads (up to nRemote) run Phase 2 TCP in parallel
+    const NnUint nActive = std::min(nThreads, std::max(nRemote, 1u));
+    if (threadIndex >= nActive) return;
+
+    if (threadIndex == 0u) {
+        static thread_local std::vector<NnByte> lowRecvBuf;
+        lowRecvBuf.resize(msgBytes);
+        if (pairHostBuf.size() < (NnSize)nHosts * msgBytes)
+            pairHostBuf.resize((NnSize)nHosts * msgBytes);
+        shmRead(localShm, lowRecvBuf.data(), msgBytes);
+        NnByte *myHostDst = &pairHostBuf[(NnSize)pairMyHostIdx * msgBytes];
+        for (NnUint b = 0u; b < batchSize; b++) {
+            const NnBlockQ80 *srcA = (const NnBlockQ80 *)&pipe[(NnSize)b * batchBytes + (NnSize)nodeIndex * sliceBytes];
+            const NnBlockQ80 *srcB = (const NnBlockQ80 *)&lowRecvBuf[(NnSize)b * sliceBytes];
+            NnBlockQ80 *dst = (NnBlockQ80 *)&myHostDst[(NnSize)b * sliceBytes];
+            q80AddBlocks(dst, srcA, srcB, nb);
+        }
+        pairPhase1Ready.store(1u, std::memory_order_release);
+    } else {
+        while (pairPhase1Ready.load(std::memory_order_acquire) == 0u)
+            shmRelax();
+    }
+
+    // Phase 2: parallel TCP exchange across nActive NUMA-0 threads (1 socket per thread on 4 hosts!)
+    const NnByte *myHostSrc = &pairHostBuf[(NnSize)pairMyHostIdx * msgBytes];
+    const bool stats = syncStatsEnabled();
+    for (NnUint r = threadIndex; r < nRemote; r += nActive) {
+        const NnUint sock = pairRemoteSocks[r];
+        const unsigned long long t0 = stats ? syncNowNs() : 0u;
+        NnSocketIo sio{sock, myHostSrc, msgBytes};
+        writeMany(1u, &sio);
+        const unsigned long long t1 = stats ? syncNowNs() : 0u;
+        NnSocketIo rio{sock, &pairHostBuf[(NnSize)pairRemoteHostIdx[r] * msgBytes], msgBytes};
+        readMany(1u, &rio);
+        if (stats) {
+            gSyncWaitNs[sock] += syncNowNs() - t0;
+            gSyncSendNs[sock] += t1 - t0;
+            gSyncCount[sock] += 1u;
+        }
+    }
+
+    if (threadIndex != 0u) {
+        pairPhase2Done.fetch_add(1u, std::memory_order_release);
+        return;
+    }
+
+    while (pairPhase2Done.load(std::memory_order_acquire) < nActive - 1u)
+        shmRelax();
+    pairPhase1Ready.store(0u, std::memory_order_relaxed);
+    pairPhase2Done.store(0u, std::memory_order_relaxed);
+
+    // Phase 3: one-way SHM push to high socket (zero wait!) + unpack into pipe
+    shmWrite(localShm, pairHostBuf.data(), (NnSize)nHosts * msgBytes);
+    for (NnUint h = 0u; h < nHosts; h++) {
+        const NnUint lowSlice = pairHostLow[h];
+        const NnUint highSlice = pairHostHigh[h];
+        const NnByte *srcH = &pairHostBuf[(NnSize)h * msgBytes];
+        for (NnUint b = 0u; b < batchSize; b++) {
+            std::memcpy(&pipe[(NnSize)b * batchBytes + (NnSize)lowSlice * sliceBytes],
+                srcH + (NnSize)b * sliceBytes, sliceBytes);
+            NnBlockQ80 *dstHigh = (NnBlockQ80 *)&pipe[(NnSize)b * batchBytes + (NnSize)highSlice * sliceBytes];
+            for (NnUint j = 0u; j < nb; j++) dstHigh[j].d = 0;
+        }
+    }
+}
+
 static void syncNodeSlicesBatched(NnNetwork *network, NnUint nodeIndex, NnUint nNodes, NnByte *pipe, NnSize batchBytes,
     NnUint batchSize, NnUint nThreads, NnUint threadIndex) {
     const NnUint nSockets = network->nSockets;
@@ -1328,7 +1589,7 @@ static bool syncOnBoard(NnNetwork *network, NnNetExecution *execution, NnNetConf
         offset += rowBytes * batchSize;
         if (syncConfig->syncType == SYNC_WITH_ROOT) {
             if (me == 0u) std::memcpy(shared, pipe, rowBytes * batchSize);
-        } else if (syncConfig->syncType == SYNC_NODE_SLICES) {
+        } else if (syncConfig->syncType == SYNC_NODE_SLICES || syncConfig->syncType == SYNC_NODE_SLICES_REDUCE) {
             for (NnUint b = 0; b < batchSize; b++)
                 std::memcpy(&shared[b * rowBytes + me * sliceBytes], &pipe[b * rowBytes + me * sliceBytes], sliceBytes);
         } else if (syncConfig->syncType == SYNC_NODE_SLICES_EXCEPT_ROOT) {
@@ -1363,7 +1624,7 @@ static bool syncOnBoard(NnNetwork *network, NnNetExecution *execution, NnNetConf
         offset += rowBytes * batchSize;
         if (syncConfig->syncType == SYNC_WITH_ROOT) {
             if (me != 0u) std::memcpy(pipe, shared, rowBytes * batchSize);
-        } else if (syncConfig->syncType == SYNC_NODE_SLICES) {
+        } else if (syncConfig->syncType == SYNC_NODE_SLICES || syncConfig->syncType == SYNC_NODE_SLICES_REDUCE) {
             const NnSize before = me * sliceBytes, after = (me + 1u) * sliceBytes;
             for (NnUint b = 0; b < batchSize; b++) {
                 std::memcpy(&pipe[b * rowBytes], &shared[b * rowBytes], before);
@@ -1436,7 +1697,13 @@ void NnNetworkNodeSynchronizer::sync(NnUint segmentIndex, NnUint nThreads, NnUin
         NnPipeConfig *pipeConfig = &netConfig->pipes[syncConfig->pipeIndex];
         NnSize batchBytes = getBytes(pipeConfig->size.floatType, pipeConfig->size.x);
         static const bool perRow = [] { const char *v = std::getenv("DLLAMA_SYNC_PER_ROW"); return v != nullptr && v[0] == '1'; }();
-        if (syncConfig->syncType == SYNC_NODE_SLICES && execution->batchSize > 1u && !perRow) {
+        if (segmentConfig->nSyncs == 1u && syncConfig->syncType == SYNC_NODE_SLICES_REDUCE &&
+            network->canPairedReduce(pipeConfig, netConfig->nNodes, execution->batchSize)) {
+            network->syncNodeSlicesPairedReduce(nodeConfig->nodeIndex, netConfig->nNodes, pipe, batchBytes, execution->batchSize, nThreads, threadIndex);
+            continue;
+        }
+        if ((syncConfig->syncType == SYNC_NODE_SLICES || syncConfig->syncType == SYNC_NODE_SLICES_REDUCE) &&
+            execution->batchSize > 1u && !perRow) {
             syncNodeSlicesBatched(network, nodeConfig->nodeIndex, netConfig->nNodes, pipe, batchBytes,
                 execution->batchSize, nThreads, threadIndex);
             continue;
@@ -1496,7 +1763,7 @@ void NnNetworkNodeSynchronizer::sync(NnUint segmentIndex, NnUint nThreads, NnUin
 
             if (syncConfig->syncType == SYNC_WITH_ROOT) {
                 syncWithRoot(network, nodeConfig->nodeIndex, pipeBatch, batchBytes, nThreads, threadIndex);
-            } else if (syncConfig->syncType == SYNC_NODE_SLICES) {
+            } else if (syncConfig->syncType == SYNC_NODE_SLICES || syncConfig->syncType == SYNC_NODE_SLICES_REDUCE) {
                 syncNodeSlices(false, network, nodeConfig->nodeIndex, netConfig->nNodes, pipeBatch, batchBytes, nThreads, threadIndex);
             } else if (syncConfig->syncType == SYNC_NODE_SLICES_EXCEPT_ROOT) {
                 syncNodeSlices(true, network, nodeConfig->nodeIndex, netConfig->nNodes, pipeBatch, batchBytes, nThreads, threadIndex);

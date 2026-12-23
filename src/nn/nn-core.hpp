@@ -154,6 +154,7 @@ enum NnSyncType {
     SYNC_WITH_ROOT, // whole pipe to all nodes
     SYNC_NODE_SLICES, // my slice of pipe to all nodes
     SYNC_NODE_SLICES_EXCEPT_ROOT, // only workers send slices to root, root does not send
+    SYNC_NODE_SLICES_REDUCE, // my slice is summed across all nodes (enables 2-level intra-host pre-reduce)
 };
 
 enum NnHiddenAct {

@@ -70,7 +70,8 @@ class NnNetwork {
 private:
     int *sockets;
     NnShmLink **shmLinks; // per socket: shared-memory channel to a peer on the same machine, or nullptr
-    void upgradeToShm(const std::vector<bool> &isCreator, bool isRoot);
+    void upgradeToShm(const std::vector<bool> &isCreator, bool isRoot, NnUint myNodeIndex);
+    void initPairedReduce(NnUint myNodeIndex);
     NnSize *sentBytes;
     NnSize *recvBytes;
 
@@ -83,6 +84,22 @@ public:
     unsigned long long boardRound; // sync rounds done on the board (thread 0 only)
     bool boardReady();
     void checkShmPeers();
+
+    // 2-level intra-host SHM pre-reduce + 50/50 split inter-host exchange (4x less NIC traffic on dual-socket hosts)
+    bool pairedReduce;
+    NnUint pairLocalSock;
+    NnUint pairLocalNode;
+    bool pairIsHigh;
+    NnUint pairMyHostIdx;
+    std::vector<NnUint> pairHostLow;
+    std::vector<NnUint> pairHostHigh;
+    std::vector<NnUint> pairRemoteSocks;
+    std::vector<NnUint> pairRemoteHostIdx;
+    std::atomic<NnUint> pairPhase1Ready;
+    std::atomic<NnUint> pairPhase2Done;
+    std::vector<NnByte> pairHostBuf;
+    bool canPairedReduce(const NnPipeConfig *pipeConfig, NnUint nNodes, NnUint batchSize) const;
+    void syncNodeSlicesPairedReduce(NnUint nodeIndex, NnUint nNodes, NnByte *pipe, NnSize batchBytes, NnUint batchSize, NnUint nThreads, NnUint threadIndex);
 
     NnNetwork(std::vector<NnSocket> *sockets);
     ~NnNetwork();

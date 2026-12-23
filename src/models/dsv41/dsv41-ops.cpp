@@ -305,6 +305,7 @@ static void dsv4HcPostForward_Q80_F32(NnUint nThreads, NnUint threadIndex, NnUin
         for (NnUint s = 0u; s < nSlices; s++) {
             const NnBlockQ80 *sl = in + (NnSize)s * nb;
             for (NnUint bi = bStart; bi < bEnd; bi++) {
+                if (sl[bi].d == 0) continue;
                 const float d = CONVERT_F16_TO_F32(sl[bi].d);
                 float *dst = tmp.data() + (NnSize)(bi - bStart) * Q80_BLOCK_SIZE;
                 for (NnUint k = 0u; k < Q80_BLOCK_SIZE; k++)

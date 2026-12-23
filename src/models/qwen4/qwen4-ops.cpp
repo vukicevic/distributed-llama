@@ -854,6 +854,7 @@ static void hcCombineForward_Q80_F32(NnUint nThreads, NnUint threadIndex, NnUint
             __m256 v2 = _mm256_setzero_ps(), v3 = _mm256_setzero_ps();
             for (NnUint s = 0u; s < nSlices; s++) {
                 const NnBlockQ80 *block = &input[s * nBlocks + b];
+                if (block->d == 0) continue;
                 const __m256 vd = _mm256_set1_ps(CONVERT_F16_TO_F32(block->d));
                 const __m128i lo16 = _mm_loadu_si128((const __m128i *)block->qs);
                 const __m128i hi16 = _mm_loadu_si128((const __m128i *)(block->qs + 16));

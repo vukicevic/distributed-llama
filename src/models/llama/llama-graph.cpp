@@ -410,7 +410,7 @@ std::unique_ptr<LlmGraph> LlamaLlmModel::buildGraph(
                     size0(),
                     NnCastOpCodeConfig{});
             }
-            att.addSync(zqPipeIndex, SYNC_NODE_SLICES);
+            att.addSync(zqPipeIndex, SYNC_NODE_SLICES_REDUCE);
 
             // ff
             ff.addOp(
@@ -563,7 +563,7 @@ std::unique_ptr<LlmGraph> LlamaLlmModel::buildGraph(
                     size0(),
                     NnCastOpCodeConfig{});
             }
-            ff.addSync(zqPipeIndex, SYNC_NODE_SLICES);
+            ff.addSync(zqPipeIndex, SYNC_NODE_SLICES_REDUCE);
 
             nodeBuilder.addSegment(att.build());
             nodeBuilder.addSegment(ff.build());
