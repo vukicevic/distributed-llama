@@ -658,19 +658,30 @@ std::unique_ptr<NnNetwork> NnNetwork::serve(const char *host, const int port) {
     // We need to wait here until the root node will send a "root is ready" packet
     readAckPacket(rootSocketFd);
 
+    // Workers 0..nodeIndex-1 may connect in any arrival order across multiple hosts;
+    // identify each accepted peer with its worker index so every socket lands in its exact slot.
+    std::vector<bool> acceptedPeer(nodeIndex, false);
     for (NnUint i = 0; i < nNodes; i++) {
         char *host = hosts[i].get();
         int port = ports[i];
         NnUint socketIndex = i + 1;
         if (i >= nodeIndex) {
             printf("⭕ Socket[%d]: connecting to %s:%d worker\n", socketIndex, host, port);
-            sockets[socketIndex].assign(connectSocket(host, port));
+            NnSocket peerSocket(connectSocket(host, port));
+            writeSocket(peerSocket.fd, &nodeIndex, sizeof(nodeIndex));
+            sockets[socketIndex].assign(peerSocket.release());
             shmCreator[socketIndex] = true;
             printf("⭕ Socket[%d]: connected\n", socketIndex);
         } else {
-            printf("⭕ Socket[%d]: wait for %s:%d worker\n", socketIndex, host, port);
-            sockets[socketIndex].assign(acceptSocket(socketSocket.fd, false));
-            printf("⭕ Socket[%d]: accepted\n", socketIndex);
+            printf("⭕ Socket[%d]: waiting for incoming worker\n", socketIndex);
+            NnSocket peerSocket(acceptSocket(socketSocket.fd, false));
+            NnUint peerWorkerIndex = ~0u;
+            readSocket(peerSocket.fd, &peerWorkerIndex, sizeof(peerWorkerIndex));
+            if (peerWorkerIndex >= nodeIndex || acceptedPeer[peerWorkerIndex])
+                throw NnTransferSocketException(0, "Invalid peer worker handshake");
+            acceptedPeer[peerWorkerIndex] = true;
+            sockets[peerWorkerIndex + 1].assign(peerSocket.release());
+            printf("⭕ Socket[%d]: accepted worker %u\n", peerWorkerIndex + 1, peerWorkerIndex);
         }
     }
 
@@ -1182,7 +1193,10 @@ static void syncNodeSlices(bool onlyFromWorkerToRoot, NnNetwork *network, NnUint
     if (nSocketsPerThread == 0) return;
     NnSize sliceBytes = nBytes / nNodes;
 
-    std::vector<NnSocketIo> ios(nSocketsPerThread);
+    NnSocketIo iosStack[16];
+    std::vector<NnSocketIo> iosHeap;
+    NnSocketIo *ios = iosStack;
+    if (nSocketsPerThread > 16u) { iosHeap.resize(nSocketsPerThread); ios = iosHeap.data(); }
     const bool stats = syncStatsEnabled() && !onlyFromWorkerToRoot && nSocketsPerThread == 1u;
     const unsigned long long t0 = stats ? syncNowNs() : 0u;
     unsigned long long t1 = t0;
@@ -1246,7 +1260,10 @@ static void syncNodeSlicesBatched(NnNetwork *network, NnUint nodeIndex, NnUint n
     recvBuf.resize(msgBytes * nSocketsPerThread);
     for (NnUint b = 0; b < batchSize; b++)
         std::memcpy(&sendBuf[b * sliceBytes], &pipe[b * batchBytes + sliceBytes * nodeIndex], sliceBytes);
-    std::vector<NnSocketIo> ios(nSocketsPerThread);
+    NnSocketIo iosStack[16];
+    std::vector<NnSocketIo> iosHeap;
+    NnSocketIo *ios = iosStack;
+    if (nSocketsPerThread > 16u) { iosHeap.resize(nSocketsPerThread); ios = iosHeap.data(); }
     for (NnUint i = 0; i < nSocketsPerThread; i++) {
         ios[i].socketIndex = threadIndex + i * nThreads;
         ios[i].data = sendBuf.data();
