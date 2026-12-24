@@ -631,21 +631,64 @@ static void dsv4GroupMatmulForward_Q80_Q40_F32(NnUint nThreads, NnUint threadInd
         const NnUint nRowGroups = cfg->groupOut / 8u;
         const NnUint totalUnits = cfg->nGroups * nRowGroups;
         SPLIT_THREADS(uStart, uEnd, totalUnits, nThreads, threadIndex);
-        for (NnUint b = 0u; b < batchSize; b++) {
-            const NnBlockQ80 *inRow = (const NnBlockQ80 *)context->input[b];
-            float *outRow = (float *)context->output[b];
-            NnUint u = uStart;
-            while (u < uEnd) {
-                const NnUint grp = u / nRowGroups;
-                const NnUint gStart = u % nRowGroups;
-                const NnUint gEnd = std::min(nRowGroups, gStart + (uEnd - u));
-                matmulRepacked_Q80_Q40x8_F32(
-                    outRow + (NnSize)grp * cfg->groupOut,
-                    inRow + (NnSize)grp * nbIn,
-                    (const NnBlockQ40x8 *)&context->weight[(NnSize)grp * context->weightSize.nBytesXY],
-                    cfg->groupIn, gStart, gEnd);
-                u += gEnd - gStart;
+        if (uStart >= uEnd) return;
+        if (batchSize > 1u) {
+            float xdBuf[16 * 256];
+            int32_t xbBuf[16 * 256];
+            std::vector<float> xdVec;
+            std::vector<int32_t> xbVec;
+            float *xdMem = xdBuf;
+            int32_t *xbMem = xbBuf;
+            if (nbIn > 256u) {
+                xdVec.resize((NnSize)16u * nbIn); xdMem = xdVec.data();
+                xbVec.resize((NnSize)16u * nbIn); xbMem = xbVec.data();
             }
+            const NnBlockQ80 *xs[16];
+            const float *xds[16];
+            const int32_t *xbs[16];
+            float *outs[16];
+            for (NnUint b0 = 0u; b0 < batchSize; b0 += 16u) {
+                const NnUint M = std::min(16u, batchSize - b0);
+                NnUint u = uStart;
+                while (u < uEnd) {
+                    const NnUint grp = u / nRowGroups;
+                    const NnUint gStart = u % nRowGroups;
+                    const NnUint gEnd = std::min(nRowGroups, gStart + (uEnd - u));
+                    for (NnUint m = 0u; m < M; m++) {
+                        xs[m] = (const NnBlockQ80 *)context->input[b0 + m] + (NnSize)grp * nbIn;
+                        float *d = xdMem + (NnSize)m * nbIn;
+                        int32_t *xb = xbMem + (NnSize)m * nbIn;
+                        for (NnUint j = 0u; j < nbIn; j++) {
+                            d[j] = CONVERT_F16_TO_F32(xs[m][j].d);
+                            xb[j] = nnQ80BlockSum8_avx2(&xs[m][j]);
+                        }
+                        xds[m] = d;
+                        xbs[m] = xb;
+                    }
+                    const NnBlockQ40x8 *wBase = (const NnBlockQ40x8 *)&context->weight[(NnSize)grp * context->weightSize.nBytesXY];
+                    for (NnUint g = gStart; g < gEnd; g++) {
+                        for (NnUint m = 0u; m < M; m++)
+                            outs[m] = (float *)context->output[b0 + m] + (NnSize)grp * cfg->groupOut + (NnSize)g * 8u;
+                        nnMatmulRepackedMultiPre_Q80_Q40x8_F32(wBase + (NnSize)g * nbIn, nbIn, xs, xds, xbs, outs, M);
+                    }
+                    u += gEnd - gStart;
+                }
+            }
+            return;
+        }
+        const NnBlockQ80 *inRow = (const NnBlockQ80 *)context->input[0];
+        float *outRow = (float *)context->output[0];
+        NnUint u = uStart;
+        while (u < uEnd) {
+            const NnUint grp = u / nRowGroups;
+            const NnUint gStart = u % nRowGroups;
+            const NnUint gEnd = std::min(nRowGroups, gStart + (uEnd - u));
+            matmulRepacked_Q80_Q40x8_F32(
+                outRow + (NnSize)grp * cfg->groupOut,
+                inRow + (NnSize)grp * nbIn,
+                (const NnBlockQ40x8 *)&context->weight[(NnSize)grp * context->weightSize.nBytesXY],
+                cfg->groupIn, gStart, gEnd);
+            u += gEnd - gStart;
         }
         return;
     }

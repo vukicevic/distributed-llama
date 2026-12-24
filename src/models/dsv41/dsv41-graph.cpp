@@ -389,6 +389,56 @@ void Dsv41LlmModel::printHeader(const LlmHeader *baseHeader) const {
     }
 }
 
+static void parseDenseQ4Mode(NnFloatType wt, NnFloatType &denseWt, NnFloatType &wqaWt, NnFloatType &logitsWt) {
+    denseWt = wt;
+    wqaWt = wt;
+    logitsWt = wt;
+    if (wt != F_Q80) return;
+    const char *env = std::getenv("DLLAMA_DENSE_Q4");
+    if (env == nullptr || env[0] == 0 || std::strcmp(env, "0") == 0) return;
+    if (std::strcmp(env, "1") == 0 || std::strcmp(env, "q40") == 0) {
+        denseWt = F_Q40;
+    } else if (std::strcmp(env, "wqa") == 0 || std::strcmp(env, "q40_wqa") == 0) {
+        denseWt = F_Q40;
+        wqaWt = F_Q40;
+    } else if (std::strcmp(env, "all") == 0 || std::strcmp(env, "q40_all") == 0) {
+        denseWt = F_Q40;
+        wqaWt = F_Q40;
+        logitsWt = F_Q40;
+    } else {
+        throw std::runtime_error(std::string("Unknown DLLAMA_DENSE_Q4 mode: ") + env);
+    }
+}
+
+static void convertQ80ToQ40(const NnByte *srcQ80, std::vector<NnByte> &dstQ40, NnSize srcBytes) {
+    assert(srcBytes % sizeof(NnBlockQ80) == 0u);
+    const NnSize nBlocks = srcBytes / sizeof(NnBlockQ80);
+    dstQ40.resize(nBlocks * sizeof(NnBlockQ40));
+    const NnBlockQ80 *src = (const NnBlockQ80 *)srcQ80;
+    NnBlockQ40 *dst = (NnBlockQ40 *)dstQ40.data();
+    const NnUint hwT = std::max<NnUint>(1u, std::min<NnUint>(16u, (NnUint)std::thread::hardware_concurrency()));
+    const NnUint nT = (nBlocks >= 4096u) ? hwT : 1u;
+    auto work = [&](NnSize b0, NnSize b1) {
+        float tmp[Q80_BLOCK_SIZE];
+        for (NnSize b = b0; b < b1; b++) {
+            dequantizeQ80toF32(&src[b], tmp, Q80_BLOCK_SIZE, 1u, 0u);
+            quantizeF32toQ40(tmp, &dst[b], Q40_BLOCK_SIZE, 1u, 0u);
+        }
+    };
+    if (nT <= 1u) {
+        work(0u, nBlocks);
+        return;
+    }
+    std::vector<std::thread> ts;
+    ts.reserve(nT);
+    for (NnUint t = 0u; t < nT; t++) {
+        const NnSize b0 = nBlocks * t / nT;
+        const NnSize b1 = nBlocks * (t + 1u) / nT;
+        ts.emplace_back(work, b0, b1);
+    }
+    for (auto &th : ts) th.join();
+}
+
 std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
     LlmHeader *baseHeader, const NnUint nNodes, const NnUint nBatches) const {
     Dsv41LlmHeader *h = static_cast<Dsv41LlmHeader *>(baseHeader);
@@ -453,6 +503,20 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
     g.shW3Slice = sliceRowMatmul(wt, nNodes, h->dim, h->sharedHiddenDim);
     g.shW2Slice = sliceColMatmul(wt, nNodes, h->sharedHiddenDim, h->dim);
     g.wclsSlice = sliceRowMatmul(wt, nNodes, h->dim, h->vocabSize);
+
+    parseDenseQ4Mode(wt, g.mainDenseWt, g.mainWqaWt, g.mainLogitsWt);
+    g.mainWqaSize = size2D(g.mainWqaWt, h->dim, h->qLoraRank);
+    g.mainWqbSlice = sliceRowMatmul(g.mainDenseWt, nNodes, h->qLoraRank, qDim);
+    g.mainWoAGroupBytes = size2D(g.mainDenseWt, g.groupIn, h->oLoraRank).nBytes;
+    g.mainWobSlice = sliceColMatmul(g.mainDenseWt, nNodes, h->oGroups * h->oLoraRank, h->dim);
+    g.mainShW1Slice = sliceRowMatmul(g.mainDenseWt, nNodes, h->dim, h->sharedHiddenDim);
+    g.mainShW3Slice = sliceRowMatmul(g.mainDenseWt, nNodes, h->dim, h->sharedHiddenDim);
+    g.mainShW2Slice = sliceColMatmul(g.mainDenseWt, nNodes, h->sharedHiddenDim, h->dim);
+    g.mainWclsSlice = sliceRowMatmul(g.mainLogitsWt, nNodes, h->dim, h->vocabSize);
+    if (g.mainDenseWt != wt || g.mainWqaWt != wt || g.mainLogitsWt != wt) {
+        printf("💡 On-the-fly dense quant: wq_b/wo_a/wo_b/sh=%s, wq_a=%s, final_logits=%s\n",
+            floatTypeToString(g.mainDenseWt), floatTypeToString(g.mainWqaWt), floatTypeToString(g.mainLogitsWt));
+    }
     if (useDsa) {
         const NnFloatType awt = h->dsaWeightType;
         g.dsaCompKvSize = size2D(awt, h->dim, h->headDim);
@@ -742,14 +806,14 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
                 g.rmsNormSize, NnDsv4HcPreNormCastOpConfig{ ffnMixBuf, ~0u, hc, (il == 0u) ? 1u : 0u, h->normEpsilon });
 
             // Q LoRA: wq_a -> norm -> wq_b -> RoPE
-            att.addOp(OP_MATMUL, "block_wq_a", il, BUF(curQBuf), BUF(qrBuf), g.wqaSize, plainMatmul);
+            att.addOp(OP_MATMUL, "block_wq_a", il, BUF(curQBuf), BUF(qrBuf), g.mainWqaSize, plainMatmul);
             att.addOp(OP_INV_RMS, "block_qa_inv_rms", il, BUF(qrBuf), BUF(invRmsBuf),
                 size0(), NnInvRmsOpConfig{ h->normEpsilon, 1u });
             att.addOp(OP_RMS_NORM, "block_attn_q_a_norm", il, BUF(qrBuf), BUF(qrBuf),
                 g.qANormSize, NnRmsNormOpConfig{ invRmsBuf, 1u });
             att.addOp(OP_CAST, "block_qa_cast", il, BUF(qrBuf), BUF(qrQBuf), size0(), NnCastOpCodeConfig{});
             att.addOp(OP_MATMUL, "block_wq_b", il, BUF(qrQBuf), BUF(qBuf),
-                size2D(wt, g.wqbSlice.n, g.wqbSlice.d0), plainMatmul);
+                size2D(g.mainDenseWt, g.mainWqbSlice.n, g.mainWqbSlice.d0), plainMatmul);
 
             const bool useYarn = (h->compressRatios[il] != 0);
             const NnUint ropeCache = useYarn ? yarnRopeCacheBuf : plainRopeCacheBuf;
@@ -825,11 +889,11 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
                     ropeCache, h->rotaryDim, rotaryOff, h->seqLen, mainRingCap,
                     compKvBufForAtt, compTopkBufForAtt, compTopKForAtt });
             att.addOp(OP_DSV4_GROUP_MATMUL, "block_wo_a", il, BUF(attOutQBuf), BUF(oaBuf),
-                size3D(wt, g.localGroups, g.groupIn, h->oLoraRank),
+                size3D(g.mainDenseWt, g.localGroups, g.groupIn, h->oLoraRank),
                 NnDsv4GroupMatmulOpConfig{ g.localGroups, g.groupIn, h->oLoraRank });
             att.addOp(OP_CAST, "block_oa_cast", il, BUF(oaBuf), BUF(oaQBuf), size0(), NnCastOpCodeConfig{});
             att.addOp(OP_MATMUL, "block_wo_b", il, BUF(oaQBuf), BUF(outSliceBuf),
-                size2D(wt, g.wobSlice.n0, g.wobSlice.d), plainMatmul);
+                size2D(g.mainDenseWt, g.mainWobSlice.n0, g.mainWobSlice.d), plainMatmul);
             att.addOp(OP_CAST, "block_att_sync_cast", il, BUF(outSliceBuf),
                 pointerBatchedSliceConfig(SRC_PIPE, zSyncPipeIndex), size0(), NnCastOpCodeConfig{});
             att.addSync(zSyncPipeIndex, SYNC_NODE_SLICES_REDUCE);
@@ -868,13 +932,13 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
 
             // Shared expert — executor fuses [w1, w3, SWIGLU_CLAMP_Q80] into 1 L1-hot pass!
             ff.addOp(OP_MATMUL, "block_sh_w1", il, BUF(curQBuf), BUF(shDBuf),
-                size2D(wt, g.shW1Slice.n, g.shW1Slice.d0), plainMatmul);
+                size2D(g.mainDenseWt, g.mainShW1Slice.n, g.mainShW1Slice.d0), plainMatmul);
             ff.addOp(OP_MATMUL, "block_sh_w3", il, BUF(curQBuf), BUF(shLBuf),
-                size2D(wt, g.shW3Slice.n, g.shW3Slice.d0), plainMatmul);
+                size2D(g.mainDenseWt, g.mainShW3Slice.n, g.mainShW3Slice.d0), plainMatmul);
             ff.addOp(OP_DSV4_SWIGLU_CLAMP, "block_sh_act", il, BUF(shDBuf), BUF(shDQBuf),
                 size0(), NnDsv4SwigluClampOpConfig{ shLBuf, h->swigluLimit });
             ff.addOp(OP_MATMUL, "block_sh_w2", il, BUF(shDQBuf), BUF(shOutBuf),
-                size2D(wt, g.shW2Slice.n0, g.shW2Slice.d), plainMatmul);
+                size2D(g.mainDenseWt, g.mainShW2Slice.n0, g.mainShW2Slice.d), plainMatmul);
 
             // Combine routed (weighted) + shared partial sum -> sync
             ff.addOp(OP_MERGE_SUM, "block_moe_sum", il, BUF(moeOutBuf), BUF(outSliceBuf),
@@ -931,7 +995,7 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
             g.rmsNormSize, NnDsv4HcPreNormCastOpConfig{ ffnMixBuf, ~0u, hc, 0u, h->normEpsilon });
         const NnMatmulOpConfig logitsMatmul{ 0u, 0u, 0u, BATCH_MODE_SPEC_OR_LAST };
         end.addOp(OP_MATMUL, "final_logits", 0u, BUF(curQBuf), BUF(logitsSliceBuf),
-            size2D(wt, g.wclsSlice.n, g.wclsSlice.d0), logitsMatmul);
+            size2D(g.mainLogitsWt, g.mainWclsSlice.n, g.mainWclsSlice.d0), logitsMatmul);
         end.addOp(OP_CAST, "final_cast_logits", 0u, BUF(logitsSliceBuf),
             pointerBatchedSliceConfig(SRC_PIPE, g.outputPipeIndex), size0(), NnCastOpCodeConfig{});
         end.addSync(g.outputPipeIndex, SYNC_NODE_SLICES_EXCEPT_ROOT);
@@ -1060,7 +1124,7 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
                 g.rmsNormSize, NnRmsNormOpConfig{ invRmsBuf, 1u });
             dHead.addOp(OP_CAST, "dspark_final_cast", 0u, BUF(curBuf), BUF(curQBuf), size0(), NnCastOpCodeConfig{});
             dHead.addOp(OP_MATMUL, "final_logits", 0u, BUF(curQBuf), BUF(dsparkBaseLogitsBuf),
-                size2D(wt, g.wclsSlice.n, g.wclsSlice.d0), plainMatmul);
+                size2D(g.mainLogitsWt, g.mainWclsSlice.n, g.mainWclsSlice.d0), plainMatmul);
             nodeBuilder.addSegment(dHead.build());
 
             // Program 2: 1-step Markov head + Confidence head (batchSize=1, position=step_i, token0=prev_tok)
@@ -1172,8 +1236,9 @@ void Dsv41LlmModel::loadGraph(const char *path, LlmGraph *baseGraph, NnRootWeigh
         return b;
     };
 
-    const auto sendWoA = [&](const char *opName, NnUint layer, NnByte *woAData) {
-        const NnSize nodeBytes = (NnSize)g->localGroups * g->woAGroupBytes;
+    std::vector<NnByte> q4Tmp;
+    const auto sendWoABytes = [&](const char *opName, NnUint layer, NnByte *woAData, NnSize groupBytes) {
+        const NnSize nodeBytes = (NnSize)g->localGroups * groupBytes;
         if (nNodes > 1u && nodeBytes >= (512u << 10)) {
             std::vector<std::thread> ts;
             ts.reserve(nNodes);
@@ -1191,6 +1256,17 @@ void Dsv41LlmModel::loadGraph(const char *path, LlmGraph *baseGraph, NnRootWeigh
             loader->loadRoot(opName, layer, nodeBytes, woAData);
             for (NnUint nodeIndex = 1u; nodeIndex < nNodes; nodeIndex++)
                 loader->writeWeight(nodeIndex, opName, layer, 0u, nodeBytes, woAData + (NnSize)nodeIndex * nodeBytes);
+        }
+    };
+    const auto sendWoA = [&](const char *opName, NnUint layer, NnByte *woAData) {
+        sendWoABytes(opName, layer, woAData, g->woAGroupBytes);
+    };
+    const auto sendMainWoA = [&](const char *opName, NnUint layer, NnByte *woAData) {
+        if (g->mainDenseWt != h->weightType) {
+            convertQ80ToQ40(woAData, q4Tmp, woATotalBytes);
+            sendWoABytes(opName, layer, q4Tmp.data(), g->mainWoAGroupBytes);
+        } else {
+            sendWoABytes(opName, layer, woAData, g->woAGroupBytes);
         }
     };
 
@@ -1277,6 +1353,33 @@ void Dsv41LlmModel::loadGraph(const char *path, LlmGraph *baseGraph, NnRootWeigh
         const auto all = [&](const char *name, NnUint layer, NnSize nBytes) {
             loader->loadAll(name, layer, nBytes, take(nBytes));
         };
+        const auto rowConv = [&](const char *name, NnUint layer, NnRowMatmulSlice &fileSlice, NnRowMatmulSlice &dstSlice) {
+            NnByte *raw = take(fileSlice.size.nBytes);
+            if (dstSlice.size.floatType != h->weightType) {
+                convertQ80ToQ40(raw, q4Tmp, fileSlice.size.nBytes);
+                loader->loadRowMatmulSlices(name, layer, 0u, &dstSlice, q4Tmp.data());
+            } else {
+                loader->loadRowMatmulSlices(name, layer, 0u, &fileSlice, raw);
+            }
+        };
+        const auto colConv = [&](const char *name, NnUint layer, NnColMatmulSlice &fileSlice, NnColMatmulSlice &dstSlice) {
+            NnByte *raw = take(fileSlice.size.nBytes);
+            if (dstSlice.size.floatType != h->weightType) {
+                convertQ80ToQ40(raw, q4Tmp, fileSlice.size.nBytes);
+                loader->loadColMatmulSlices(name, layer, 0u, &dstSlice, q4Tmp.data());
+            } else {
+                loader->loadColMatmulSlices(name, layer, 0u, &fileSlice, raw);
+            }
+        };
+        const auto allConv = [&](const char *name, NnUint layer, NnSize fileBytes, NnSize dstBytes, bool convQ40) {
+            NnByte *raw = take(fileBytes);
+            if (convQ40) {
+                convertQ80ToQ40(raw, q4Tmp, fileBytes);
+                loader->loadAll(name, layer, dstBytes, q4Tmp.data());
+            } else {
+                loader->loadAll(name, layer, fileBytes, raw);
+            }
+        };
 
         if (findEngramIndex(h, il) >= 0) {
             row("block_engram_kv", il, g->engramKvSlice);
@@ -1284,14 +1387,14 @@ void Dsv41LlmModel::loadGraph(const char *path, LlmGraph *baseGraph, NnRootWeigh
         }
         all("block_hc_attn_mixes", il, g->hcMixesWeightSize.nBytes);
         all("block_attn_norm", il, g->rmsNormSize.nBytes);
-        all("block_wq_a", il, g->wqaSize.nBytes);
+        allConv("block_wq_a", il, g->wqaSize.nBytes, g->mainWqaSize.nBytes, g->mainWqaWt != h->weightType);
         all("block_attn_q_a_norm", il, g->qANormSize.nBytes);
-        row("block_wq_b", il, g->wqbSlice);
+        rowConv("block_wq_b", il, g->wqbSlice, g->mainWqbSlice);
         all("block_wkv", il, g->wkvSize.nBytes);
         all("block_attn_kv_norm", il, g->kvNormSize.nBytes);
         row("block_attn_sinks", il, g->sinksSlice);
-        sendWoA("block_wo_a", il, take(woATotalBytes));
-        col("block_wo_b", il, g->wobSlice);
+        sendMainWoA("block_wo_a", il, take(woATotalBytes));
+        colConv("block_wo_b", il, g->wobSlice, g->mainWobSlice);
         all("block_hc_ffn_mixes", il, g->hcMixesWeightSize.nBytes);
         all("block_ffn_norm", il, g->rmsNormSize.nBytes);
         all("block_moe_gate", il, g->moeGateSize.nBytes);
@@ -1299,9 +1402,9 @@ void Dsv41LlmModel::loadGraph(const char *path, LlmGraph *baseGraph, NnRootWeigh
         loader->loadRowMatmulExpertBatch("block_moe_w1", il, h->nExperts, &g->moeW1Slice, take((NnSize)h->nExperts * g->moeW1Slice.size.nBytes));
         loader->loadRowMatmulExpertBatch("block_moe_w3", il, h->nExperts, &g->moeW3Slice, take((NnSize)h->nExperts * g->moeW3Slice.size.nBytes));
         loader->loadColMatmulExpertBatch("block_moe_w2", il, h->nExperts, &g->moeW2Slice, take((NnSize)h->nExperts * g->moeW2Slice.size.nBytes));
-        row("block_sh_w1", il, g->shW1Slice);
-        row("block_sh_w3", il, g->shW3Slice);
-        col("block_sh_w2", il, g->shW2Slice);
+        rowConv("block_sh_w1", il, g->shW1Slice, g->mainShW1Slice);
+        rowConv("block_sh_w3", il, g->shW3Slice, g->mainShW3Slice);
+        colConv("block_sh_w2", il, g->shW2Slice, g->mainShW2Slice);
         assert(lo == layerSizes[il]);
 
         if ((il + 1u) % 5u == 0u || il + 1u == h->nLayers) {
@@ -1321,7 +1424,12 @@ void Dsv41LlmModel::loadGraph(const char *path, LlmGraph *baseGraph, NnRootWeigh
         std::vector<NnByte> tailBuf(tailBytes);
         seqPreadAll(fd, tailBuf.data(), offset, tailBytes);
         loader->loadAll("final_norm", 0u, g->rmsNormSize.nBytes, tailBuf.data());
-        loader->loadRowMatmulSlices("final_logits", 0u, 0u, &g->wclsSlice, tailBuf.data() + g->rmsNormSize.nBytes);
+        if (g->mainLogitsWt != h->weightType) {
+            convertQ80ToQ40(tailBuf.data() + g->rmsNormSize.nBytes, q4Tmp, g->wclsSlice.size.nBytes);
+            loader->loadRowMatmulSlices("final_logits", 0u, 0u, &g->mainWclsSlice, q4Tmp.data());
+        } else {
+            loader->loadRowMatmulSlices("final_logits", 0u, 0u, &g->wclsSlice, tailBuf.data() + g->rmsNormSize.nBytes);
+        }
         offset += tailBytes;
     }
 #else
@@ -1358,6 +1466,33 @@ void Dsv41LlmModel::loadGraph(const char *path, LlmGraph *baseGraph, NnRootWeigh
         std::strncpy((char *)(meta + sizeof(engramOffset)), engramPath.c_str(), 503u);
     }
     take((NnSize)h->nLayers * sizeof(std::int32_t));
+    const auto rowConvM = [&](const char *name, NnUint layer, NnRowMatmulSlice &fileSlice, NnRowMatmulSlice &dstSlice) {
+        NnByte *raw = take(fileSlice.size.nBytes);
+        if (dstSlice.size.floatType != h->weightType) {
+            convertQ80ToQ40(raw, q4Tmp, fileSlice.size.nBytes);
+            loader->loadRowMatmulSlices(name, layer, 0u, &dstSlice, q4Tmp.data());
+        } else {
+            loader->loadRowMatmulSlices(name, layer, 0u, &fileSlice, raw);
+        }
+    };
+    const auto colConvM = [&](const char *name, NnUint layer, NnColMatmulSlice &fileSlice, NnColMatmulSlice &dstSlice) {
+        NnByte *raw = take(fileSlice.size.nBytes);
+        if (dstSlice.size.floatType != h->weightType) {
+            convertQ80ToQ40(raw, q4Tmp, fileSlice.size.nBytes);
+            loader->loadColMatmulSlices(name, layer, 0u, &dstSlice, q4Tmp.data());
+        } else {
+            loader->loadColMatmulSlices(name, layer, 0u, &fileSlice, raw);
+        }
+    };
+    const auto allConvM = [&](const char *name, NnUint layer, NnSize fileBytes, NnSize dstBytes, bool convQ40) {
+        NnByte *raw = take(fileBytes);
+        if (convQ40) {
+            convertQ80ToQ40(raw, q4Tmp, fileBytes);
+            loader->loadAll(name, layer, dstBytes, q4Tmp.data());
+        } else {
+            loader->loadAll(name, layer, fileBytes, raw);
+        }
+    };
     for (NnUint il = 0u; il < h->nLayers; il++) {
         if (findEngramIndex(h, il) >= 0) {
             row("block_engram_kv", il, g->engramKvSlice);
@@ -1365,14 +1500,14 @@ void Dsv41LlmModel::loadGraph(const char *path, LlmGraph *baseGraph, NnRootWeigh
         }
         all("block_hc_attn_mixes", il, g->hcMixesWeightSize.nBytes);
         all("block_attn_norm", il, g->rmsNormSize.nBytes);
-        all("block_wq_a", il, g->wqaSize.nBytes);
+        allConvM("block_wq_a", il, g->wqaSize.nBytes, g->mainWqaSize.nBytes, g->mainWqaWt != h->weightType);
         all("block_attn_q_a_norm", il, g->qANormSize.nBytes);
-        row("block_wq_b", il, g->wqbSlice);
+        rowConvM("block_wq_b", il, g->wqbSlice, g->mainWqbSlice);
         all("block_wkv", il, g->wkvSize.nBytes);
         all("block_attn_kv_norm", il, g->kvNormSize.nBytes);
         row("block_attn_sinks", il, g->sinksSlice);
-        sendWoA("block_wo_a", il, take(woATotalBytes));
-        col("block_wo_b", il, g->wobSlice);
+        sendMainWoA("block_wo_a", il, take(woATotalBytes));
+        colConvM("block_wo_b", il, g->wobSlice, g->mainWobSlice);
         all("block_hc_ffn_mixes", il, g->hcMixesWeightSize.nBytes);
         all("block_ffn_norm", il, g->rmsNormSize.nBytes);
         all("block_moe_gate", il, g->moeGateSize.nBytes);
@@ -1380,12 +1515,12 @@ void Dsv41LlmModel::loadGraph(const char *path, LlmGraph *baseGraph, NnRootWeigh
         loader->loadRowMatmulExpertBatch("block_moe_w1", il, h->nExperts, &g->moeW1Slice, take((NnSize)h->nExperts * g->moeW1Slice.size.nBytes));
         loader->loadRowMatmulExpertBatch("block_moe_w3", il, h->nExperts, &g->moeW3Slice, take((NnSize)h->nExperts * g->moeW3Slice.size.nBytes));
         loader->loadColMatmulExpertBatch("block_moe_w2", il, h->nExperts, &g->moeW2Slice, take((NnSize)h->nExperts * g->moeW2Slice.size.nBytes));
-        row("block_sh_w1", il, g->shW1Slice);
-        row("block_sh_w3", il, g->shW3Slice);
-        col("block_sh_w2", il, g->shW2Slice);
+        rowConvM("block_sh_w1", il, g->shW1Slice, g->mainShW1Slice);
+        rowConvM("block_sh_w3", il, g->shW3Slice, g->mainShW3Slice);
+        colConvM("block_sh_w2", il, g->shW2Slice, g->mainShW2Slice);
     }
     all("final_norm", 0u, g->rmsNormSize.nBytes);
-    row("final_logits", 0u, g->wclsSlice);
+    rowConvM("final_logits", 0u, g->wclsSlice, g->mainWclsSlice);
 #endif
 
     printf("💿 DeepSeek-V4.1 weights loaded (%zu of %zu bytes used)\n", (size_t)offset, (size_t)h->fileSize);

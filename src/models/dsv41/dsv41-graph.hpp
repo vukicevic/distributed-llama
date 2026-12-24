@@ -221,6 +221,18 @@ struct Dsv41LlmGraph : public LlmGraph {
     NnUint localGroups;
     NnUint groupIn;
     NnSize woAGroupBytes;
+    // On-the-fly dense Q4_0 overrides (main model only; file layout & DSpark keep original types)
+    NnFloatType mainDenseWt;
+    NnFloatType mainWqaWt;
+    NnFloatType mainLogitsWt;
+    NnSize3D mainWqaSize;
+    NnRowMatmulSlice mainWqbSlice;
+    NnColMatmulSlice mainWobSlice;
+    NnRowMatmulSlice mainShW1Slice;
+    NnRowMatmulSlice mainShW3Slice;
+    NnColMatmulSlice mainShW2Slice;
+    NnRowMatmulSlice mainWclsSlice;
+    NnSize mainWoAGroupBytes;
     // Direct pointers into node 0 engram_embed op configs so loadGraph can populate external table path/offset from .m.json
     NnDsv4EngramEmbedOpConfig *engramOpConfigs[DSV41_MAX_ENGRAM_LAYERS];
     // DSpark graph slices & sizes
