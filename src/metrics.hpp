@@ -188,8 +188,8 @@ private:
     unsigned long long cacheHits;
     NnUint ctxPos;
 
-    unsigned long long batchCount[9];
-    double batchMsSum[9];
+    unsigned long long batchCount[17];
+    double batchMsSum[17];
 
     std::deque<MetricsSample> series;
     std::deque<CompletedReqRecord> recent;
@@ -285,7 +285,7 @@ public:
         totalDraftSteps += s.draftSteps;
         totalDraftMs += s.draftMs;
 
-        const NnUint r = s.batchRows < 9u ? s.batchRows : 8u;
+        const NnUint r = s.batchRows < 17u ? s.batchRows : 16u;
         batchCount[r]++;
         batchMsSum[r] += s.verifyMs;
 

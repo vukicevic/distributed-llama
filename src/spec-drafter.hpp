@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <cstdint>
 #include <vector>
 #include <chrono>
 #include "app.hpp"
@@ -23,14 +24,97 @@ struct SpecStepStats {
 };
 #include "nn/nn-network.hpp"
 
-// Speculative decoding for a server loop: drafts tokens (prompt lookup, and the model's own draft block when the
-// graph has one), verifies them in one batched forward and returns the tokens the model itself would have produced.
-// Greedy decoding compares the draft with the argmax; with sampling (temp > 0), DSpark drafts are sampled from the
-// draft distribution Q and verified with exact Leviathan/Chen/DSpark rejection sampling (accept w.p. min(1, P/Q),
-// residual norm(max(0, P - Q))), preserving the exact target distribution P while greatly increasing acceptance.
+// Fast fixed-memory O(1) 3-gram hash table storing the 4 most recent positions for each trigram.
+struct SuffixHashIndex {
+    static const NnUint BUCKETS = 65536u; // power of 2, ~1 MB total
+    static const NnUint SLOTS = 4u;
+    struct Bucket {
+        uint64_t key[SLOTS];
+        uint32_t pos[SLOTS];
+        uint8_t next;
+    };
+    std::vector<Bucket> table;
+    size_t indexedLen;
+    int firstTok;
+
+    SuffixHashIndex() : indexedLen(0u), firstTok(-1) {}
+
+    static inline uint64_t hash3(int a, int b, int c) {
+        uint64_t k = ((uint64_t)(uint32_t)a * 0x9E3779B97F4A7C15ULL)
+                   ^ ((uint64_t)(uint32_t)b * 0xBF58476D1CE4E5B9ULL)
+                   ^ ((uint64_t)(uint32_t)c * 0x94D049BB133111EBULL);
+        k ^= (k >> 30);
+        k *= 0xBF58476D1CE4E5B9ULL;
+        k ^= (k >> 27);
+        return k ? k : 1ULL;
+    }
+
+    void reset() {
+        if (table.empty()) table.resize(BUCKETS);
+        std::memset(table.data(), 0, table.size() * sizeof(Bucket));
+        indexedLen = 0u;
+        firstTok = -1;
+    }
+
+    void insert(uint64_t key, uint32_t endPos) {
+        Bucket &b = table[(NnUint)(key & (BUCKETS - 1u))];
+        const uint8_t s = b.next & (SLOTS - 1u);
+        b.key[s] = key;
+        b.pos[s] = endPos;
+        b.next = (uint8_t)((s + 1u) & (SLOTS - 1u));
+    }
+
+    void sync(const std::vector<int> &toks) {
+        if (toks.size() < 3u) {
+            if (indexedLen > 0u) reset();
+            return;
+        }
+        if (table.empty() || toks.size() < indexedLen || (indexedLen > 0u && toks[0] != firstTok)) {
+            reset();
+            firstTok = toks[0];
+        }
+        // Index every 3-gram ending at position i (covering toks[i-2], toks[i-1], toks[i]),
+        // stopping 1 short of toks.size()-1 so we never match the live suffix itself!
+        const size_t target = toks.size() - 1u;
+        size_t start = indexedLen < 2u ? 2u : indexedLen;
+        for (size_t i = start; i < target; i++) {
+            insert(hash3(toks[i - 2u], toks[i - 1u], toks[i]), (uint32_t)i);
+        }
+        indexedLen = target;
+    }
+
+    // Finds the longest suffix match (up to maxMatch tokens) ending at toks.back(), returning matchLen & endPos.
+    NnUint findLongest(const std::vector<int> &toks, const std::vector<int> &query, NnUint maxMatch, size_t &bestEndPos, bool isSameVec) const {
+        if (table.empty() || toks.size() < 4u || query.size() < 3u) return 0u;
+        const size_t qLen = query.size();
+        const uint64_t k = hash3(query[qLen - 3u], query[qLen - 2u], query[qLen - 1u]);
+        const Bucket &b = table[(NnUint)(k & (BUCKETS - 1u))];
+        NnUint bestLen = 0u;
+        bestEndPos = 0u;
+        for (NnUint s = 0u; s < SLOTS; s++) {
+            if (b.key[s] != k) continue;
+            const size_t p = (size_t)b.pos[s];
+            if (p < 2u || p + 1u >= toks.size()) continue;
+            if (isSameVec && p + 1u >= qLen) continue;
+            if (toks[p] != query[qLen - 1u] || toks[p - 1u] != query[qLen - 2u] || toks[p - 2u] != query[qLen - 3u])
+                continue;
+            NnUint m = 3u;
+            while (m < maxMatch && m <= p && m < qLen && toks[p - m] == query[qLen - 1u - m])
+                m++;
+            if (m > bestLen || (m == bestLen && p > bestEndPos)) {
+                bestLen = m;
+                bestEndPos = p;
+            }
+        }
+        return bestLen;
+    }
+};
+
+// Speculative decoding for a server loop: drafts tokens (extended O(1) suffix lookup + DSpark/MTP draft block),
+// verifies them in one batched forward, and uses exact Leviathan/Chen/DSpark rejection sampling at temp > 0.
 class SpecDrafter {
 public:
-    std::vector<int> hist; // tokens of the context so far, for the prompt lookup
+    std::vector<int> hist; // tokens of the context so far, for suffix lookup
     NnUint nForwards, nDrafted, nAccepted, nTokens;
 
     SpecDrafter(RootLlmInference *inference, NnNetwork *network, LlmHeader *header, AppCliArgs *args, Sampler *sampler, NnExecutor *executor = nullptr) {
@@ -48,6 +132,10 @@ public:
             throw std::runtime_error("DLLAMA_ARGMAX_LOGITS=1 requires --temperature 0");
         const LlmModel &model = resolveLlmModel(header->magic);
         maxDraft = std::min(args->specDraft, model.maxSpecDraft());
+        const char *sufEnv = std::getenv("DLLAMA_SUFFIX_MAX_DRAFT");
+        const NnUint sufReq = sufEnv != nullptr ? (NnUint)std::atoi(sufEnv) : 10u;
+        suffixMaxDraft = (maxDraft > 0u) ? std::min(std::min(sufReq, model.maxSpecDraft()), nBatches - 1u) : 0u;
+        suffixMaxFile = std::getenv("DLLAMA_SUFFIX_MAX_FILE");
         mtpDraft = 0u;
         isDspark = false;
         dsparkBlockSize = 0u;
@@ -72,11 +160,13 @@ public:
             dsparkMinConf = dconf != nullptr ? (float)std::atof(dconf) : 0.0f;
         }
         dsparkConfFile = std::getenv("DLLAMA_DSPARK_CONF_FILE");
-        // Seed live EMA latency profile from measured cluster row latencies (adapts automatically online)
-        const double initRows[9] = { 0.0, 60.0, 75.0, 92.0, 105.0, 117.0, 135.0, 152.0, 170.0 };
-        for (int i = 0; i < 9; i++) emaRowMs[i] = initRows[i];
+        const double initRows[17] = {
+            0.0, 44.0, 57.5, 71.0, 82.5, 91.5, 106.0, 118.0, 130.0,
+            142.0, 154.0, 166.0, 178.0, 190.0, 202.0, 214.0, 226.0
+        };
+        for (int i = 0; i < 17; i++) emaRowMs[i] = initRows[i];
         emaDraftBaseMs = 6.5;
-        emaDraftStepMs = 1.0;
+        emaDraftStepMs = 0.8;
         emaConfPred = 0.75;
         emaConfAct = 0.75;
         nForwards = nDrafted = nAccepted = nTokens = 0u;
@@ -84,7 +174,7 @@ public:
 
     // also used without drafts when the workers send compact logits, which only argmax() can read
     bool enabled() const { return maxDraft > 0u || compactLogits || topKLogits > 0u; }
-    NnUint getMaxDraft() const { return maxDraft; }
+    NnUint getMaxDraft() const { return std::max(maxDraft, suffixMaxDraft); }
     NnUint getMtpDraft() const { return mtpDraft; }
     float getMtpMinMargin() const { return mtpMinMargin; }
 
@@ -99,8 +189,24 @@ public:
         draftDists.clear();
         draftConfs.clear();
         const bool useSampledDraft = (!greedy && sampler != nullptr && sampler->getTemp() > 0.0f && topKLogits > 0u);
-        const NnUint limit = std::min(std::min(maxDraft, nBatches - 1u), maxNew > 0u ? maxNew - 1u : 0u);
-        lookup(limit);
+        const NnUint maxCap = std::min(nBatches - 1u, maxNew > 0u ? maxNew - 1u : 0u);
+        const NnUint limit = std::min(maxDraft, maxCap);
+
+        // Runtime-adjustable extended suffix max draft (via DLLAMA_SUFFIX_MAX_FILE or /tmp/suffix_max.txt)
+        NnUint curSuffixMax = suffixMaxDraft;
+        const char *sfPath = (suffixMaxFile != nullptr && suffixMaxFile[0] != 0) ? suffixMaxFile : "/tmp/suffix_max.txt";
+        if (FILE *sf = fopen(sfPath, "r")) {
+            int sv = 0;
+            if (fscanf(sf, "%d", &sv) == 1) {
+                curSuffixMax = (sv <= 0) ? 0u : std::min<NnUint>((NnUint)sv, nBatches - 1u);
+            }
+            fclose(sf);
+        }
+        const NnUint lookupLimit = std::min(std::max(limit, curSuffixMax), maxCap);
+        NnUint lookupMatchLen = 0u;
+        if (lookupLimit > 0u)
+            lookupMatchLen = lookupExtended(lookupLimit);
+
         if (isDspark && mtpDraft > 0u && limit > 0u) {
             const std::vector<int> found(draft);
             draft.clear();
@@ -153,16 +259,18 @@ public:
                     } else {
                         prevTok = argmax(0u);
                     }
-                    if (i == 0u && !found.empty() && found[0] == prevTok && found.size() >= nSteps) {
+                    // Extended suffix match confirmed by DSpark step 0: accept up to 10 tokens immediately!
+                    if (i == 0u && !found.empty() && found[0] == prevTok &&
+                        (found.size() >= nSteps || (lookupMatchLen >= 4u && found.size() >= 3u))) {
                         draft = found;
                         if (dd.n > 0u)
-                            draftDists.push_back(dd); // slot 0 gets exact Q0; slots 1.. use exact-match point-mass
+                            draftDists.push_back(dd); // slot 0 uses exact Q0; slots 1.. use lossless exact-match point-mass
                         break;
                     }
                     if (autoMode) {
                         const double pStep = std::max(0.0, std::min(0.99, (double)conf * calib));
-                        const NnUint rCur = std::min<NnUint>(i + 1u, 8u);
-                        const NnUint rNext = std::min<NnUint>(i + 2u, 8u);
+                        const NnUint rCur = std::min<NnUint>(i + 1u, 16u);
+                        const NnUint rNext = std::min<NnUint>(i + 2u, 16u);
                         const double tRowCur = emaRowMs[rCur];
                         const double tRowNext = std::max(tRowCur + 2.0, emaRowMs[rNext]);
                         const double tCur = emaDraftBaseMs + (double)i * emaDraftStepMs + tRowCur;
@@ -183,8 +291,6 @@ public:
                 inference->setProgram(0u);
             }
         } else if (mtpDraft > 0u && limit > 0u) {
-            // Step i runs at position pos + i: it reads the residual of the position before and token i.
-            // A lookup draft is kept only if the draft block predicts the same first token.
             const std::vector<int> found(draft);
             draft.clear();
             int input = token;
@@ -241,7 +347,6 @@ public:
                     a++;
                     continue;
                 }
-                // Rejected: sample from exact residual norm(max(0, P - Q))
                 float resProbs[256];
                 float resSum = 0.0f;
                 for (unsigned int j = 0u; j < pN; j++) {
@@ -280,6 +385,15 @@ public:
             else
                 break;
         }
+        // Record newly emitted tokens into rolling cross-request session history (up to 32K tokens)
+        for (size_t k = 0; k < out.size(); k++) {
+            sessionHist.push_back(out[k]);
+        }
+        if (sessionHist.size() > 32768u) {
+            sessionHist.erase(sessionHist.begin(), sessionHist.begin() + (sessionHist.size() - 24576u));
+            sessionIdx.reset();
+        }
+
         nForwards++;
         nDrafted += draft.size();
         nAccepted += a;
@@ -287,7 +401,7 @@ public:
 
         const double draftMs = std::chrono::duration<double, std::milli>(tVerify0 - tDraft0).count();
         const double verifyMs = std::chrono::duration<double, std::milli>(tVerify1 - tVerify0).count();
-        if (batch >= 1u && batch <= 8u && verifyMs >= 10.0 && verifyMs <= 500.0)
+        if (batch >= 1u && batch <= 16u && verifyMs >= 10.0 && verifyMs <= 600.0)
             emaRowMs[batch] = 0.90 * emaRowMs[batch] + 0.10 * verifyMs;
         if (isDspark && p2StepsRun > 0u && draftMs >= 1.0 && draftMs <= 100.0) {
             const double estBase = std::max(1.0, draftMs - (double)(p2StepsRun - 1u) * emaDraftStepMs);
@@ -342,6 +456,8 @@ private:
     NnUint nBatches;
     NnUint nNodes;
     NnUint maxDraft;
+    NnUint suffixMaxDraft;
+    const char *suffixMaxFile;
     NnUint mtpDraft;
     bool isDspark;
     NnUint dsparkBlockSize;
@@ -351,7 +467,7 @@ private:
     bool dsparkAutoConf;
     const char *dsparkConfFile;
     float margin; // best logit minus the runner-up, set by argmax()
-    double emaRowMs[9];
+    double emaRowMs[17];
     double emaDraftBaseMs;
     double emaDraftStepMs;
     double emaConfPred;
@@ -359,6 +475,9 @@ private:
     std::vector<int> draft;
     std::vector<DraftDist> draftDists;
     std::vector<float> draftConfs;
+    SuffixHashIndex histIdx;
+    std::vector<int> sessionHist;
+    SuffixHashIndex sessionIdx;
 
     int sampleFromDist(const DraftDist &d) {
         if (d.n <= 1u)
@@ -372,23 +491,50 @@ private:
         return d.tokens[d.n - 1u];
     }
 
-    // the tokens that followed the latest earlier occurrence of the last n tokens
-    void lookup(NnUint limit) {
-        static const int minMatch = std::getenv("DLLAMA_SPEC_MIN_MATCH") ? std::atoi(std::getenv("DLLAMA_SPEC_MIN_MATCH")) : 2;
-        static const int maxMatch = std::getenv("DLLAMA_SPEC_MAX_MATCH") ? std::atoi(std::getenv("DLLAMA_SPEC_MAX_MATCH")) : 4;
-        const long len = (long)hist.size();
-        for (int n = maxMatch; n >= minMatch && draft.empty() && limit > 0u; n--) {
-            if (len < n + 1) continue;
-            for (long i = len - n - 1; i >= 0; i--) {
-                bool match = true;
-                for (int j = 0; j < n && match; j++)
-                    match = hist[i + j] == hist[len - n + j];
-                if (!match) continue;
-                for (long j = i + n; j < len && draft.size() < limit; j++)
-                    draft.push_back(hist[j]);
-                break;
+    // Extended O(1) hash-indexed suffix lookup over current hist + rolling session history.
+    // Scales draft length smoothly with match length: m=2 -> up to 3, m=3 -> up to 5, m=4 -> up to 8, m>=5 -> up to limit (10).
+    NnUint lookupExtended(NnUint limit) {
+        if (limit == 0u || hist.size() < 3u) return 0u;
+        const NnUint maxMatch = 16u;
+        histIdx.sync(hist);
+        size_t bestPos = 0u;
+        NnUint bestLen = histIdx.findLongest(hist, hist, maxMatch, bestPos, true);
+        const std::vector<int> *srcVec = &hist;
+
+        // Also check rolling cross-turn session history if current hist had no strong match (< 4)
+        if (bestLen < 4u && sessionHist.size() >= 4u) {
+            sessionIdx.sync(sessionHist);
+            size_t sessPos = 0u;
+            const NnUint sessLen = sessionIdx.findLongest(sessionHist, hist, maxMatch, sessPos, false);
+            if (sessLen > bestLen) {
+                bestLen = sessLen;
+                bestPos = sessPos;
+                srcVec = &sessionHist;
             }
         }
+
+        if (bestLen >= 3u) {
+            NnUint want = limit;
+            if (bestLen == 3u) want = std::min(limit, 5u);
+            else if (bestLen == 4u) want = std::min(limit, 8u);
+            const size_t sLen = srcVec->size();
+            for (size_t j = bestPos + 1u; j < sLen && draft.size() < want; j++)
+                draft.push_back((*srcVec)[j]);
+            return bestLen;
+        }
+
+        // Fast bounded 2-gram fallback on last 512 tokens of hist (matches previous minMatch=2 behavior)
+        const long len = (long)hist.size();
+        const long minI = std::max<long>(0, len - 512);
+        const NnUint want2 = std::min(limit, 3u);
+        for (long i = len - 3; i >= minI; i--) {
+            if (hist[i] == hist[len - 2] && hist[i + 1] == hist[len - 1]) {
+                for (long j = i + 2; j < len && draft.size() < want2; j++)
+                    draft.push_back(hist[j]);
+                return 2u;
+            }
+        }
+        return 0u;
     }
 
     int argmax(NnUint row) {
