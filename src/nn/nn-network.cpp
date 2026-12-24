@@ -21,6 +21,7 @@ typedef SSIZE_T ssize_t;
 #include <netdb.h>  // for getaddrinfo
 #endif
 #include "nn-network.hpp"
+#include "nn-cpu-ops.hpp"
 #include "nn-quants.hpp"
 #include <cassert>
 #include <cerrno>
@@ -2064,12 +2065,16 @@ NnRootWeightLoader::~NnRootWeightLoader() {
         delete[] temp;
 }
 
+static const NnUint WEIGHT_FLAG_RELAY_SHM = 0x80000000u;
+static const NnUint WEIGHT_MARKER_FROM_SHM = 0x40000000u;
+
 void NnRootWeightLoader::finish() {
     NnUint zeroSize = 0;
-    for (NnUint socketIndex = 0; socketIndex < nNodes - 1; socketIndex++) {
+    for (NnUint socketIndex = 0; socketIndex < nNodes - 1; socketIndex++)
         network->write(socketIndex, &zeroSize, sizeof(zeroSize));
+    waitAllAsyncRepacks();
+    for (NnUint socketIndex = 0; socketIndex < nNodes - 1; socketIndex++)
         network->readAck(socketIndex);
-    }
     if (tempSize > 0) {
         delete[] temp;
         tempSize = 0;
@@ -2114,6 +2119,52 @@ NnSize NnRootWeightLoader::loadRoot(const char *opName, NnUint opIndex, NnSize n
 }
 
 NnSize NnRootWeightLoader::loadAll(const char *opName, NnUint opIndex, NnSize nBytes, NnByte *weight) {
+    // Once-per-host SHM broadcast deduplication: send replicated weights >= 256 KB only once over 10GbE
+    // to each remote host's low socket, which relays over local SHM (~10 GB/s) to its paired high socket.
+    if (nNodes > 1u && network != nullptr && network->pairedReduce && nBytes >= (256u << 10)) {
+        const NnUint nHosts = (NnUint)network->pairHostLow.size();
+        const NnUint marker = WEIGHT_MARKER_FROM_SHM;
+        for (NnUint h = 0u; h < nHosts; h++) {
+            const NnUint low = network->pairHostLow[h];
+            const NnUint high = network->pairHostHigh[h];
+            if (low != 0u)
+                network->write(high - 1u, &marker, sizeof(marker));
+        }
+        std::vector<std::thread> threads;
+        threads.reserve(nHosts + 1u);
+        threads.emplace_back([=]() { executor->loadWeight(opName, opIndex, 0u, nBytes, weight); });
+        threads.emplace_back([=]() { writeWeight(network->pairLocalNode, opName, opIndex, 0u, nBytes, weight); });
+        const NnUint rawNameSize = (NnUint)(std::strlen(opName) + 1);
+        const NnUint flaggedNameSize = rawNameSize | WEIGHT_FLAG_RELAY_SHM;
+        for (NnUint h = 0u; h < nHosts; h++) {
+            const NnUint low = network->pairHostLow[h];
+            if (low == 0u) continue;
+            threads.emplace_back([=]() {
+                const NnUint sock = low - 1u;
+                const NnSize hdrSize = sizeof(flaggedNameSize) + rawNameSize + sizeof(opIndex) + sizeof(NnSize) + sizeof(nBytes);
+                NnByte hdr[512];
+                const NnSize zeroOff = 0u;
+                if (hdrSize <= sizeof(hdr)) {
+                    NnSize p = 0u;
+                    std::memcpy(hdr + p, &flaggedNameSize, sizeof(flaggedNameSize)); p += sizeof(flaggedNameSize);
+                    std::memcpy(hdr + p, opName, rawNameSize); p += rawNameSize;
+                    std::memcpy(hdr + p, &opIndex, sizeof(opIndex)); p += sizeof(opIndex);
+                    std::memcpy(hdr + p, &zeroOff, sizeof(zeroOff)); p += sizeof(zeroOff);
+                    std::memcpy(hdr + p, &nBytes, sizeof(nBytes)); p += sizeof(nBytes);
+                    network->write(sock, hdr, p);
+                } else {
+                    network->write(sock, &flaggedNameSize, sizeof(flaggedNameSize));
+                    network->write(sock, opName, rawNameSize);
+                    network->write(sock, &opIndex, sizeof(opIndex));
+                    network->write(sock, &zeroOff, sizeof(zeroOff));
+                    network->write(sock, &nBytes, sizeof(nBytes));
+                }
+                network->write(sock, weight, nBytes);
+            });
+        }
+        for (auto &t : threads) t.join();
+        return nBytes;
+    }
     if (nNodes > 1u && nBytes >= (512u << 10)) {
         std::vector<std::thread> threads;
         threads.reserve(nNodes);
@@ -2291,8 +2342,9 @@ void NnWorkerWeightReader::read() {
     NnSize offset;
     NnSize nBytes;
     while (true) {
-        network->read(0, &nameSize, sizeof(nameSize));
+        network->read(ROOT_SOCKET_INDEX, &nameSize, sizeof(nameSize));
         if (nameSize == 0) {
+            waitAllAsyncRepacks();
             network->writeAck(ROOT_SOCKET_INDEX);
             if (tempSize > 0) {
                 delete[] temp;
@@ -2300,19 +2352,42 @@ void NnWorkerWeightReader::read() {
             }
             break;
         }
+        NnUint srcSock = ROOT_SOCKET_INDEX;
+        bool relayToShm = false;
+        if (nameSize == WEIGHT_MARKER_FROM_SHM) {
+            srcSock = network->pairLocalSock;
+            network->read(srcSock, &nameSize, sizeof(nameSize));
+        } else if ((nameSize & WEIGHT_FLAG_RELAY_SHM) != 0u) {
+            relayToShm = true;
+            nameSize &= ~WEIGHT_FLAG_RELAY_SHM;
+        }
         if (nameSize > MAX_WIRE_STRING)
             throw std::runtime_error("read: op name too long");
         std::unique_ptr<char[]> opNamePtr(new char[nameSize]);
         char *opName = opNamePtr.get();
-        network->read(ROOT_SOCKET_INDEX, opName, nameSize);
+        network->read(srcSock, opName, nameSize);
         if (opName[nameSize - 1] != '\0')
             throw std::runtime_error("read: unterminated op name");
-        network->read(ROOT_SOCKET_INDEX, &opIndex, sizeof(opIndex));
-        network->read(ROOT_SOCKET_INDEX, &offset, sizeof(offset));
-        network->read(ROOT_SOCKET_INDEX, &nBytes, sizeof(nBytes));
+        network->read(srcSock, &opIndex, sizeof(opIndex));
+        network->read(srcSock, &offset, sizeof(offset));
+        network->read(srcSock, &nBytes, sizeof(nBytes));
         allocate(nBytes);
-        network->read(0, temp, nBytes);
-        executor->loadWeight(opName, opIndex, offset, nBytes, temp);
+        network->read(srcSock, temp, nBytes);
+        if (relayToShm) {
+            const NnUint peerSock = network->pairLocalSock;
+            std::thread relay([&]() {
+                network->write(peerSock, &nameSize, sizeof(nameSize));
+                network->write(peerSock, opName, nameSize);
+                network->write(peerSock, &opIndex, sizeof(opIndex));
+                network->write(peerSock, &offset, sizeof(offset));
+                network->write(peerSock, &nBytes, sizeof(nBytes));
+                network->write(peerSock, temp, nBytes);
+            });
+            executor->loadWeight(opName, opIndex, offset, nBytes, temp);
+            relay.join();
+        } else {
+            executor->loadWeight(opName, opIndex, offset, nBytes, temp);
+        }
         printf("💿 Loaded %22s %3d, %12zu kB\n", opName, opIndex, nBytes / 1024);
     }
     printf("💿 Weights loaded\n");

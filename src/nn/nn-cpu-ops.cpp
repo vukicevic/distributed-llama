@@ -7,6 +7,9 @@
 #include <vector>
 #include <thread>
 #include <functional>
+#include <deque>
+#include <condition_variable>
+#include <mutex>
 #if !defined(_WIN32)
 #include <fcntl.h>
 #include <unistd.h>
@@ -2135,6 +2138,99 @@ void repackWeightIfPossible(NnCpuOpContext *context) {
 #else
     (void)context;
 #endif
+}
+
+
+namespace {
+struct AsyncRepackPool {
+    std::mutex mu;
+    std::condition_variable cvWork;
+    std::condition_variable cvDone;
+    std::deque<NnCpuOpContext *> queue;
+    std::thread coordinator;
+    bool running = false;
+    std::size_t inFlight = 0u;
+    std::atomic<bool> pending{false};
+
+    void startLocked() {
+        if (running) return;
+        running = true;
+        coordinator = std::thread([this]() {
+            for (;;) {
+                NnCpuOpContext *ctx = nullptr;
+                {
+                    std::unique_lock<std::mutex> lk(mu);
+                    cvWork.wait(lk, [&]() { return !queue.empty() || !running; });
+                    if (queue.empty() && !running) break;
+                    ctx = queue.front();
+                    queue.pop_front();
+                    inFlight++;
+                }
+                repackWeightIfPossible(ctx);
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    inFlight--;
+                    if (queue.empty() && inFlight == 0u) {
+                        pending.store(false, std::memory_order_release);
+                        cvDone.notify_all();
+                    }
+                }
+            }
+        });
+    }
+
+    void enqueue(NnCpuOpContext *ctx) {
+        std::lock_guard<std::mutex> lk(mu);
+        startLocked();
+        queue.push_back(ctx);
+        pending.store(true, std::memory_order_release);
+        cvWork.notify_one();
+    }
+
+    void waitAndShutdown() {
+        std::thread toJoin;
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            if (!running && queue.empty() && inFlight == 0u) {
+                pending.store(false, std::memory_order_release);
+                return;
+            }
+            cvDone.wait(lk, [&]() { return queue.empty() && inFlight == 0u; });
+            running = false;
+            cvWork.notify_all();
+            toJoin = std::move(coordinator);
+            pending.store(false, std::memory_order_release);
+        }
+        if (toJoin.joinable()) toJoin.join();
+    }
+
+    ~AsyncRepackPool() {
+        waitAndShutdown();
+    }
+};
+
+static AsyncRepackPool &getAsyncRepackPool() {
+    static AsyncRepackPool pool;
+    return pool;
+}
+} // namespace
+
+void enqueueAsyncRepack(NnCpuOpContext *context) {
+    if (context->isMatmul && context->inputSize.floatType == F_Q80 &&
+        (context->weightSize.floatType == F_Q40 || context->weightSize.floatType == F_MXFP4 || context->weightSize.floatType == F_Q80) &&
+        context->weightSize.nBytes >= (4u << 20)) {
+        getAsyncRepackPool().enqueue(context);
+    } else {
+        repackWeightIfPossible(context);
+    }
+}
+
+void waitAllAsyncRepacks() {
+    getAsyncRepackPool().waitAndShutdown();
+}
+
+bool hasAsyncRepacksPending() {
+    return getAsyncRepackPool().pending.load(std::memory_order_acquire);
 }
 
 #if defined(__AVX2__) && defined(__F16C__)

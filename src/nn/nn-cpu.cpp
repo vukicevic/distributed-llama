@@ -295,7 +295,7 @@ void NnCpuDeviceSegment::loadWeight(NnUint opIndex, NnSize offset, NnSize nBytes
     std::memcpy(&context->weight[offset], weight, nBytes);
     context->weightLoaded += nBytes;
     if (context->weightLoaded == context->weightSize.nBytes)
-        repackWeightIfPossible(context);
+        enqueueAsyncRepack(context);
 #endif
 }
 

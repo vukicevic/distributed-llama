@@ -10,6 +10,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <thread>
 #if !defined(_WIN32)
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -831,21 +832,39 @@ static void dsv4EngramPreloadRam(NnCpuOpContext *context) {
 #endif
     NnByte *buf = (NnByte *)mem;
     const auto t0 = std::chrono::steady_clock::now();
-    const NnSize chunkBytes = 64u * 1024u * 1024u;
+    const NnSize chunkBytes = 16u * 1024u * 1024u;
     const std::uint64_t startOff = fileBaseOff + rowStart * (std::uint64_t)rowBytes;
-    NnSize done = 0u;
-    while (done < totalBytes) {
-        const NnSize want = std::min(chunkBytes, totalBytes - done);
-        ssize_t got = ::pread(fd, buf + done, want, (off_t)(startOff + done));
-        if (got <= 0) {
-            ::munmap(buf, totalBytes);
-            ::close(fd);
-            throw std::runtime_error("Engram RAM preload short pread");
-        }
+    const NnUint nReaders = (totalBytes >= (256u << 20)) ? 4u : 1u;
+    const NnSize align = (NnSize)1u << 20;
+    std::atomic<bool> failed(false);
+    std::vector<std::thread> rThreads;
+    rThreads.reserve(nReaders);
+    for (NnUint ti = 0u; ti < nReaders; ti++) {
+        const NnSize s0 = (ti == 0u) ? 0u : (((totalBytes * ti / nReaders) + align - 1u) & ~(align - 1u));
+        const NnSize s1 = (ti + 1u == nReaders) ? totalBytes : (((totalBytes * (ti + 1u) / nReaders) + align - 1u) & ~(align - 1u));
+        if (s0 >= s1 || s0 >= totalBytes) continue;
+        const NnSize endOff = std::min(s1, totalBytes);
+        rThreads.emplace_back([&, s0, endOff]() {
+            NnSize cur = s0;
+            while (cur < endOff && !failed.load(std::memory_order_relaxed)) {
+                const NnSize want = std::min(chunkBytes, endOff - cur);
+                ssize_t got = ::pread(fd, buf + cur, want, (off_t)(startOff + cur));
+                if (got <= 0) {
+                    failed.store(true, std::memory_order_relaxed);
+                    return;
+                }
 #if defined(__linux__)
-        ::posix_fadvise(fd, (off_t)(startOff + done), (off_t)got, POSIX_FADV_DONTNEED);
+                ::posix_fadvise(fd, (off_t)(startOff + cur), (off_t)got, POSIX_FADV_DONTNEED);
 #endif
-        done += (NnSize)got;
+                cur += (NnSize)got;
+            }
+        });
+    }
+    for (auto &th : rThreads) th.join();
+    if (failed.load(std::memory_order_relaxed)) {
+        ::munmap(buf, totalBytes);
+        ::close(fd);
+        throw std::runtime_error("Engram RAM preload short pread");
     }
     ::close(fd);
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();

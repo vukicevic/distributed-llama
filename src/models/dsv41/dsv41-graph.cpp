@@ -1,6 +1,7 @@
 #include "dsv41-graph.hpp"
 #include "../../nn/nn-config-builder.hpp"
 #include "../../mmap.hpp"
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstdio>
@@ -1088,7 +1089,7 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
 }
 
 #ifndef _WIN32
-static void seqPreadAll(int fd, NnByte *dst, NnSize fileOff, NnSize nBytes) {
+static void seqPreadRange(int fd, NnByte *dst, NnSize fileOff, NnSize nBytes) {
     const NnSize chunk = (NnSize)16u << 20;
     NnSize done = 0u;
     while (done < nBytes) {
@@ -1097,6 +1098,34 @@ static void seqPreadAll(int fd, NnByte *dst, NnSize fileOff, NnSize nBytes) {
         if (r <= 0)
             throw std::runtime_error("pread failed at byte " + std::to_string(fileOff + done));
         done += (NnSize)r;
+    }
+}
+
+static void seqPreadAll(int fd, NnByte *dst, NnSize fileOff, NnSize nBytes) {
+    if (nBytes >= (64u << 20)) {
+        const NnUint nReaders = 4u;
+        const NnSize align = (NnSize)1u << 20;
+        std::atomic<bool> failed(false);
+        std::vector<std::thread> ts;
+        ts.reserve(nReaders);
+        for (NnUint t = 0u; t < nReaders; t++) {
+            const NnSize s0 = (t == 0u) ? 0u : (((nBytes * t / nReaders) + align - 1u) & ~(align - 1u));
+            const NnSize s1 = (t + 1u == nReaders) ? nBytes : (((nBytes * (t + 1u) / nReaders) + align - 1u) & ~(align - 1u));
+            if (s0 >= s1 || s0 >= nBytes) continue;
+            const NnSize len = std::min(s1, nBytes) - s0;
+            ts.emplace_back([&, s0, len]() {
+                try {
+                    seqPreadRange(fd, dst + s0, fileOff + s0, len);
+                } catch (...) {
+                    failed.store(true, std::memory_order_relaxed);
+                }
+            });
+        }
+        for (auto &th : ts) th.join();
+        if (failed.load(std::memory_order_relaxed))
+            throw std::runtime_error("parallel pread failed at byte " + std::to_string(fileOff));
+    } else {
+        seqPreadRange(fd, dst, fileOff, nBytes);
     }
     ::posix_fadvise(fd, (off_t)fileOff, (off_t)nBytes, POSIX_FADV_DONTNEED);
 }

@@ -40,6 +40,9 @@ typedef struct {
 } NnCpuOpContext;
 
 void repackWeightIfPossible(NnCpuOpContext *context);
+void enqueueAsyncRepack(NnCpuOpContext *context);
+void waitAllAsyncRepacks();
+bool hasAsyncRepacksPending();
 bool fusedMergeAddNormCast_F32_Q80(NnCpuOpContext *contexts, NnUint nOps, NnUint batchSize);
 bool fusedW13ActQ80_Q80_Q40x8_Q80(NnCpuOpContext *contexts, NnUint nOps, NnUint nThreads, NnUint threadIndex, NnUint batchSize);
 bool matmulGroupForward_Q80_Q40_F32(NnCpuOpContext *contexts, NnUint nOps, NnUint nThreads, NnUint threadIndex, NnUint batchSize);

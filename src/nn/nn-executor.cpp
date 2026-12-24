@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "nn-executor.hpp"
+#include "nn-cpu-ops.hpp"
 #if defined(__linux__)
 #include <pthread.h>
 #include <sched.h>
@@ -533,6 +534,7 @@ static void workerLoop(NnExecutorThread *thread) {
 }
 
 void NnExecutor::forward(NnUint program) {
+    if (hasAsyncRepacksPending()) waitAllAsyncRepacks();
     assert(netExecution->batchSize > 0);
     NnUint startStep = 0u;
     if (program == 0u) {
