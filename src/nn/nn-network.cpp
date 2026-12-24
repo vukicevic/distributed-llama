@@ -27,6 +27,7 @@ typedef SSIZE_T ssize_t;
 #include <cstring>
 #include <csignal>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 #include <fcntl.h>
 
@@ -2029,7 +2030,7 @@ NnSize NnRootWeightLoader::loadAll(const char *opName, NnUint opIndex, NnSize nB
 }
 
 NnSize NnRootWeightLoader::loadRowMatmulSlices(const char *opName, const NnUint opIndex, const NnUint expertIndex, NnRowMatmulSlice *slice, NnByte *weight) {
-    const NnUint offset = expertIndex * slice->sliceSize.nBytes;
+    const NnSize offset = (NnSize)expertIndex * slice->sliceSize.nBytes;
     if (nNodes == 1u) {
         executor->loadWeight(opName, opIndex, offset, slice->sliceSize.nBytes, weight);
     } else {
@@ -2047,7 +2048,7 @@ NnSize NnRootWeightLoader::loadRowMatmulSlices(const char *opName, const NnUint 
 }
 
 NnSize NnRootWeightLoader::loadColMatmulSlices(const char *opName, const NnUint opIndex, const NnUint expertIndex, NnColMatmulSlice *slice, NnByte *weight) {
-    const NnUint offset = expertIndex * slice->sliceSize.nBytes;
+    const NnSize offset = (NnSize)expertIndex * slice->sliceSize.nBytes;
     if (nNodes == 1) {
         executor->loadWeight(opName, opIndex, offset, slice->sliceSize.nBytes, weight);
     } else {
@@ -2063,6 +2064,71 @@ NnSize NnRootWeightLoader::loadColMatmulSlices(const char *opName, const NnUint 
     return slice->size.nBytes;
 }
 
+NnSize NnRootWeightLoader::loadRowMatmulExpertBatch(const char *opName, const NnUint opIndex, const NnUint nExperts, NnRowMatmulSlice *slice, NnByte *weight) {
+    const NnSize totalBytes = (NnSize)nExperts * slice->size.nBytes;
+    const NnSize sliceBytes = slice->sliceSize.nBytes;
+    if (nNodes == 1u) {
+        executor->loadWeight(opName, opIndex, 0u, totalBytes, weight);
+        return totalBytes;
+    }
+    const NnUint batchExperts = 64u;
+    std::vector<std::thread> threads;
+    threads.reserve(nNodes);
+    for (NnUint nodeIndex = 0u; nodeIndex < nNodes; nodeIndex++) {
+        threads.emplace_back([=]() {
+            const NnUint sliceIdx = nodeIndex * slice->nNodes / nNodes;
+            std::vector<NnByte> buf((NnSize)std::min(nExperts, batchExperts) * sliceBytes);
+            for (NnUint e0 = 0u; e0 < nExperts; e0 += batchExperts) {
+                const NnUint cnt = std::min(batchExperts, nExperts - e0);
+                for (NnUint k = 0u; k < cnt; k++) {
+                    NnByte *expSrc = weight + (NnSize)(e0 + k) * slice->size.nBytes;
+                    splitRowMatmulWeight(slice, sliceIdx, expSrc, buf.data() + (NnSize)k * sliceBytes);
+                }
+                const NnSize off = (NnSize)e0 * sliceBytes;
+                const NnSize bytes = (NnSize)cnt * sliceBytes;
+                if (nodeIndex == 0u)
+                    executor->loadWeight(opName, opIndex, off, bytes, buf.data());
+                else
+                    writeWeight(nodeIndex, opName, opIndex, off, bytes, buf.data());
+            }
+        });
+    }
+    for (auto &t : threads) t.join();
+    return totalBytes;
+}
+
+NnSize NnRootWeightLoader::loadColMatmulExpertBatch(const char *opName, const NnUint opIndex, const NnUint nExperts, NnColMatmulSlice *slice, NnByte *weight) {
+    const NnSize totalBytes = (NnSize)nExperts * slice->size.nBytes;
+    const NnSize sliceBytes = slice->sliceSize.nBytes;
+    if (nNodes == 1u) {
+        executor->loadWeight(opName, opIndex, 0u, totalBytes, weight);
+        return totalBytes;
+    }
+    const NnUint batchExperts = 64u;
+    std::vector<std::thread> threads;
+    threads.reserve(nNodes);
+    for (NnUint nodeIndex = 0u; nodeIndex < nNodes; nodeIndex++) {
+        threads.emplace_back([=]() {
+            std::vector<NnByte> buf((NnSize)std::min(nExperts, batchExperts) * sliceBytes);
+            for (NnUint e0 = 0u; e0 < nExperts; e0 += batchExperts) {
+                const NnUint cnt = std::min(batchExperts, nExperts - e0);
+                for (NnUint k = 0u; k < cnt; k++) {
+                    NnByte *expSrc = weight + (NnSize)(e0 + k) * slice->size.nBytes;
+                    splitColMatmulWeight(slice, nodeIndex, expSrc, buf.data() + (NnSize)k * sliceBytes);
+                }
+                const NnSize off = (NnSize)e0 * sliceBytes;
+                const NnSize bytes = (NnSize)cnt * sliceBytes;
+                if (nodeIndex == 0u)
+                    executor->loadWeight(opName, opIndex, off, bytes, buf.data());
+                else
+                    writeWeight(nodeIndex, opName, opIndex, off, bytes, buf.data());
+            }
+        });
+    }
+    for (auto &t : threads) t.join();
+    return totalBytes;
+}
+
 NnWorkerWeightReader::NnWorkerWeightReader(NnExecutor *executor, NnNetwork *network) {
     this->executor = executor;
     this->network = network;
@@ -2074,7 +2140,7 @@ NnWorkerWeightReader::~NnWorkerWeightReader() {
         delete[] temp;
 }
 
-void NnWorkerWeightReader::allocate(NnUint size) {
+void NnWorkerWeightReader::allocate(NnSize size) {
     if (tempSize < size) {
         if (tempSize > 0)
             delete[] temp;

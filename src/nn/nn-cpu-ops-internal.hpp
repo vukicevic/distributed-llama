@@ -35,12 +35,16 @@ struct NnSpinBarrier {
     alignas(64) std::atomic<NnUint> gen{0u};
     void wait(NnUint nThreads) {
         if (nThreads <= 1u) return;
-        const NnUint g = gen.load(std::memory_order_relaxed);
+        const NnUint g = gen.load(std::memory_order_acquire);
         if (arrived.fetch_add(1u, std::memory_order_acq_rel) == nThreads - 1u) {
             arrived.store(0u, std::memory_order_relaxed);
             gen.store(g + 1u, std::memory_order_release);
         } else {
-            while (gen.load(std::memory_order_acquire) == g) {}
+            while (gen.load(std::memory_order_acquire) == g) {
+#if defined(__x86_64__) || defined(_M_X64)
+                _mm_pause();
+#endif
+            }
         }
     }
 };

@@ -164,6 +164,8 @@ public:
     NnSize loadAll(const char *opName, NnUint opIndex, NnSize nBytes, NnByte *weight);
     NnSize loadRowMatmulSlices(const char *opName, const NnUint opIndex, const NnUint expertIndex, NnRowMatmulSlice *slice, NnByte *weight);
     NnSize loadColMatmulSlices(const char *opName, const NnUint opIndex, const NnUint expertIndex, NnColMatmulSlice *slice, NnByte *weight);
+    NnSize loadRowMatmulExpertBatch(const char *opName, const NnUint opIndex, const NnUint nExperts, NnRowMatmulSlice *slice, NnByte *weight);
+    NnSize loadColMatmulExpertBatch(const char *opName, const NnUint opIndex, const NnUint nExperts, NnColMatmulSlice *slice, NnByte *weight);
     void finish();
 private:
     void allocate(NnSize size);};
@@ -173,13 +175,13 @@ private:
     NnExecutor *executor;
     NnNetwork *network;
     NnByte *temp;
-    NnUint tempSize;
+    NnSize tempSize;
 public:
     NnWorkerWeightReader(NnExecutor *executor, NnNetwork *network);
     ~NnWorkerWeightReader();
     void read();
 private:
-    void allocate(NnUint size);
+    void allocate(NnSize size);
 };
 
 bool logitsArgmaxEnabled();

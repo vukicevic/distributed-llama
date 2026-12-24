@@ -553,6 +553,7 @@ void Dsv41LlmModel::loadGraph(const char *path, LlmGraph *baseGraph, NnRootWeigh
 
     // 2. Layers 0..nLayers-1
     for (NnUint il = 0u; il < h->nLayers; il++) {
+        const NnSize layerStartOffset = offset;
         if (findEngramIndex(h, il) >= 0) {
             row("block_engram_kv", il, g->engramKvSlice);
             all("block_engram_gate", il, g->engramGateSize.nBytes);
@@ -587,15 +588,27 @@ void Dsv41LlmModel::loadGraph(const char *path, LlmGraph *baseGraph, NnRootWeigh
         all("block_ffn_norm", il, g->rmsNormSize.nBytes);
         all("block_moe_gate", il, g->moeGateSize.nBytes);
         all("block_moe_bias", il, g->moeBiasSize.nBytes);
-        for (NnUint e = 0u; e < h->nExperts; e++)
-            loader->loadRowMatmulSlices("block_moe_w1", il, e, &g->moeW1Slice, take(g->moeW1Slice.size.nBytes));
-        for (NnUint e = 0u; e < h->nExperts; e++)
-            loader->loadRowMatmulSlices("block_moe_w3", il, e, &g->moeW3Slice, take(g->moeW3Slice.size.nBytes));
-        for (NnUint e = 0u; e < h->nExperts; e++)
-            loader->loadColMatmulSlices("block_moe_w2", il, e, &g->moeW2Slice, take(g->moeW2Slice.size.nBytes));
+        loader->loadRowMatmulExpertBatch("block_moe_w1", il, h->nExperts, &g->moeW1Slice, take((NnSize)h->nExperts * g->moeW1Slice.size.nBytes));
+        loader->loadRowMatmulExpertBatch("block_moe_w3", il, h->nExperts, &g->moeW3Slice, take((NnSize)h->nExperts * g->moeW3Slice.size.nBytes));
+        loader->loadColMatmulExpertBatch("block_moe_w2", il, h->nExperts, &g->moeW2Slice, take((NnSize)h->nExperts * g->moeW2Slice.size.nBytes));
+        if ((il + 1u) % 5u == 0u || il + 1u == h->nLayers) {
+            printf("💿 Loaded DeepSeek-V4.1 layer %u/%u (%.1f GB)\n", il + 1u, h->nLayers, (double)offset / 1e9);
+            fflush(stdout);
+        }
         row("block_sh_w1", il, g->shW1Slice);
         row("block_sh_w3", il, g->shW3Slice);
         col("block_sh_w2", il, g->shW2Slice);
+#ifndef _WIN32
+        // Drop page-cache pages for this layer (~7.4 GB) on root immediately after streaming to workers
+        // so root never accumulates 298 GB of .m file cache alongside its own worker weight allocations.
+        {
+            const NnSize pageMask = 4095u;
+            const NnSize dropStart = layerStartOffset & ~pageMask;
+            const NnSize dropEnd = offset & ~pageMask;
+            if (dropEnd > dropStart)
+                madvise(static_cast<NnByte *>(file.data) + dropStart, dropEnd - dropStart, MADV_DONTNEED);
+        }
+#endif
     }
 
     // 3. Final output

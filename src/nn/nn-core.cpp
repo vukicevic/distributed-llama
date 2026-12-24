@@ -173,8 +173,8 @@ NnSize3D size2D(NnFloatType floatType, NnUint y, NnUint x) {
 }
 
 NnSize3D size3D(NnFloatType floatType, NnUint z, NnUint y, NnUint x) {
-    NnSize len = z * y * x;
-    NnSize lenXY = y * x;
+    NnSize len = (NnSize)z * (NnSize)y * (NnSize)x;
+    NnSize lenXY = (NnSize)y * (NnSize)x;
     return { floatType, z, y, x, len, getBytes(floatType, len), getBytes(floatType, lenXY) };
 }
 
@@ -363,16 +363,10 @@ NnUint splitRowMatmulWeight(NnRowMatmulSlice *slice, NnUint nodeIndex, NnByte *w
 
     NnSize n = slice->n / blockSize;
     assert(nodeIndex < slice->nNodes);
-    NnSize offset = (NnSize)slice->d0 * nodeIndex * n * batchBytes;
-    NnSize copiedBytes = 0;
-    for (NnUint d = 0; d < slice->d0; d++) {
-        for (NnUint j = 0; j < n; j++) {
-            NnSize o = (d * n + j) * batchBytes;
-            std::memcpy(weight0 + o, weight + offset + o, batchBytes);
-            copiedBytes += batchBytes;
-        }
-    }
-    return copiedBytes;
+    const NnSize offset = (NnSize)slice->d0 * nodeIndex * n * batchBytes;
+    const NnSize copiedBytes = (NnSize)slice->d0 * n * batchBytes;
+    std::memcpy(weight0, weight + offset, copiedBytes);
+    return (NnUint)copiedBytes;
 }
 
 NnUint splitColMatmulWeight(NnColMatmulSlice *slice, NnUint nodeIndex, NnByte *weight, NnByte *weight0) {

@@ -19,6 +19,7 @@ import os
 import re
 import struct
 import sys
+import time
 import numpy as np
 
 sys.path.insert(0, os.environ.get("GGUF_PY", os.path.expanduser("~/llm/src/llama.cpp/gguf-py")))
@@ -122,7 +123,7 @@ class MultiShardSource:
         return {
             "shard": os.path.basename(p),
             "shard_path": os.path.abspath(p),
-            "data_offset": int(r.data_offset + t.data_offset),
+            "data_offset": int(t.data_offset),
             "n_bytes": int(t.n_bytes),
             "type": t.tensor_type.name,
             "shape": [int(x) for x in t.shape],
@@ -426,9 +427,9 @@ def build_plan(src, non_expert_q40=False):
         p.add_weight("block_wq_b", il, f"{b}.attn_q_b.weight", (n_heads * head_dim, q_lora_rank), (q_lora_rank, n_heads * head_dim))
         p.add_weight("block_wkv", il, f"{b}.attn_kv.weight", (head_dim, dim), (dim, head_dim))
         p.add_f32("block_attn_kv_norm", il, f"{b}.attn_kv_a_norm.weight", (head_dim,))
-        p.add_f32("block_attn_sinks", il, f"{b}.attn_sinks", (n_heads,))
+        p.add_f32("block_attn_sinks", il, f"{b}.attn_sinks.weight", (n_heads,))
         # wo_a GGUF shape: (group_in=4096, o_lora_rank=1024, o_groups=8) -> contiguous by group!
-        p.add_weight("block_wo_a", il, f"{b}.attn_output_a.weight", (o_groups, o_lora_rank, group_in), (group_in, o_lora_rank, o_groups))
+        p.add_weight("block_wo_a", il, f"{b}.attn_output_a.weight", (o_groups, o_lora_rank, group_in), (group_in, o_groups * o_lora_rank))
         p.add_weight("block_wo_b", il, f"{b}.attn_output_b.weight", (dim, o_groups * o_lora_rank), (o_groups * o_lora_rank, dim))
 
         # FFN mHC
@@ -539,25 +540,36 @@ def main():
             "end_index": end,
             "end_offset": manifest["tensors"][end - 1]["offset"] + manifest["tensors"][end - 1]["bytes"],
         }
-    print(f"✅ {len(p.items)} tensors, {offset / 1e9:.2f} GB; main part ends at {manifest[parts][main][end_offset] / 1e9:.2f} GB")
-    print(f"   external engram table: {p.external[engram_table][shard]} @ offset {p.external[engram_table][data_offset]} ({p.external[engram_table][n_bytes] / 1e9:.2f} GB)")
+    print(f"✅ {len(p.items)} tensors, {offset / 1e9:.2f} GB; main part ends at {manifest['parts']['main']['end_offset'] / 1e9:.2f} GB")
+    print(f"   external engram table: {p.external['engram_table']['shard']} @ offset {p.external['engram_table']['data_offset']} ({p.external['engram_table']['n_bytes'] / 1e9:.2f} GB)")
 
     suffix = "mxfp4_q40" if non_expert_q40 else "mxfp4_q80"
     out = f"dllama_model_{name}_{suffix}.m"
     if dry_run:
         return
 
-    with open(out, "wb") as f:
+    t0 = time.monotonic()
+    last_log_gb = -1
+    total_gb = offset / 1e9
+    with open(out, "wb", buffering=16 * 1024 * 1024) as f:
         f.write(struct.pack("ii", HEADER_MAGIC, header_size))
         f.write(header_data)
-        for (tname, layer, typ, shape, source, produce), m in zip(p.items, manifest["tensors"]):
+        for idx, ((tname, layer, typ, shape, source, produce), m) in enumerate(zip(p.items, manifest["tensors"])):
             assert f.tell() == m["offset"], (tname, f.tell(), m["offset"])
             n = 0
             for chunk in produce():
                 f.write(chunk)
                 n += len(chunk)
             if n != m["bytes"]:
-                raise RuntimeError(f"{tname} layer {layer}: wrote {n} bytes, expected {m[bytes]}")
+                raise RuntimeError(f"{tname} layer {layer}: wrote {n} bytes, expected {m['bytes']}")
+            cur_gb = int((m["offset"] + n) // 10_000_000_000)
+            if cur_gb > last_log_gb or idx + 1 == len(p.items):
+                last_log_gb = cur_gb
+                done_gb = (m["offset"] + n) / 1e9
+                dt = max(0.1, time.monotonic() - t0)
+                mbs = done_gb * 1000.0 / dt
+                eta = (total_gb - done_gb) * 1000.0 / mbs if mbs > 0.1 else 0.0
+                print(f"[{time.strftime('%H:%M:%S')}] {done_gb:6.2f}/{total_gb:.2f} GB ({100*done_gb/total_gb:5.1f}%) | L{layer:02d} {tname} | {mbs:6.1f} MB/s | ETA {eta:5.0f}s", flush=True)
     with open(out + ".json", "w") as f:
         json.dump(manifest, f, indent=1)
     print(f"✅ {out} created")
