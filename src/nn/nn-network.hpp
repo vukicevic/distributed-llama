@@ -3,6 +3,9 @@
 
 #include <vector>
 #include <atomic>
+#include <thread>
+#include <mutex>
+#include <condition_variable>
 
 #include "nn-executor.hpp"
 
@@ -95,11 +98,42 @@ public:
     std::vector<NnUint> pairHostHigh;
     std::vector<NnUint> pairRemoteSocks;
     std::vector<NnUint> pairRemoteHostIdx;
+    std::atomic<NnUint> pairShmReady;
+    std::atomic<NnUint> pairAddDone;
     std::atomic<NnUint> pairPhase1Ready;
     std::atomic<NnUint> pairPhase2Done;
+    std::vector<NnByte> pairLowRecvBuf;
     std::vector<NnByte> pairHostBuf;
+    // Persistent async comm pool for split-half compute-communication overlap
+    struct AsyncPairJob {
+        NnUint nodeIndex;
+        NnUint nNodes;
+        NnByte *pipe;
+        NnSize batchBytes;
+        NnUint batchSize;
+        NnUint blockStart;
+        NnUint blockCount;
+    };
+    bool asyncCommInited;
+    bool asyncCommShutdown;
+    NnUint asyncCommNThreads;
+    std::vector<std::thread> asyncCommThreads;
+    AsyncPairJob asyncJob;
+    std::atomic<NnUint> asyncStartGen;
+    std::atomic<NnUint> asyncDoneCount;
+    std::atomic<NnUint> asyncDoneGen;
+    std::atomic<NnUint> asyncSleeping;
+    std::mutex asyncMutex;
+    std::condition_variable asyncCv;
+    void ensureAsyncCommPool();
+    void asyncCommWorker(NnUint tid);
     bool canPairedReduce(const NnPipeConfig *pipeConfig, NnUint nNodes, NnUint batchSize) const;
+    void syncNodeSlicesPairedReduceSub(NnUint nodeIndex, NnUint nNodes, NnByte *pipe, NnSize batchBytes, NnUint batchSize,
+        NnUint blockStart, NnUint blockCount, NnUint nThreads, NnUint threadIndex);
     void syncNodeSlicesPairedReduce(NnUint nodeIndex, NnUint nNodes, NnByte *pipe, NnSize batchBytes, NnUint batchSize, NnUint nThreads, NnUint threadIndex);
+    void startAsyncPairedReduceSub(NnUint nodeIndex, NnUint nNodes, NnByte *pipe, NnSize batchBytes, NnUint batchSize,
+        NnUint blockStart, NnUint blockCount);
+    void waitAsyncPairedReduceSub();
 
     NnNetwork(std::vector<NnSocket> *sockets);
     ~NnNetwork();
@@ -128,6 +162,9 @@ public:
     ~NnNetworkNodeSynchronizer() override {};
     void sync(NnUint segmentIndex, NnUint nThreads, NnUint threadIndex) override;
     bool isSingleThreadSync() override;
+    bool canSplitPairedReduce(NnUint segmentIndex, NnUint batchSize, NnUint &outTotalBlocks, NnUint &outHalf0Blocks) override;
+    void startAsyncPairedReduceSub(NnUint segmentIndex, NnUint blockStart, NnUint blockCount) override;
+    void waitAsyncPairedReduceSub() override;
 };
 
 class NnRootConfigWriter {

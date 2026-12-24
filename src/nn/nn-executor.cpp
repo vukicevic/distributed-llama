@@ -342,6 +342,30 @@ static void runSteps(NnExecutorThread *thread) {
                 groupLen = 3u;
             }
         }
+        // 1c. DSV4 Split-Half Compute-Comm Overlap + Fused W2/WoB+Cast (works for all batch sizes when fuse enabled!)
+        if (context->fuseMaxBatch > 0u && !serial && !fusedW13 && fusedQwen4Kind == 0u && step[0].type == STEP_EXECUTE_OP) {
+            const NnOpCode c0 = step[0].opConfig->code;
+            if (c0 == OP_MATMUL &&
+                currentStepIndex + 6u <= context->stepEnd &&
+                step[1].type == STEP_EXECUTE_OP && step[1].opConfig->code == OP_MATMUL && !step[1].entry &&
+                step[2].type == STEP_EXECUTE_OP && step[2].opConfig->code == OP_MERGE_SUM && !step[2].entry &&
+                step[3].type == STEP_EXECUTE_OP && step[3].opConfig->code == OP_MERGE_ADD && !step[3].entry &&
+                step[4].type == STEP_EXECUTE_OP && step[4].opConfig->code == OP_CAST && !step[4].entry &&
+                step[5].type == STEP_SYNC_NODES && !step[5].entry &&
+                step[0].segment == step[4].segment && step[0].arg0 + 4u == step[4].arg0 &&
+                step[0].segment->canFuseDsv4FfnW2Cast(step[0].arg0)) {
+                fusedQwen4Kind = 6u;
+                groupLen = 6u;
+            } else if (c0 == OP_MATMUL &&
+                currentStepIndex + 3u <= context->stepEnd &&
+                step[1].type == STEP_EXECUTE_OP && step[1].opConfig->code == OP_CAST && !step[1].entry &&
+                step[2].type == STEP_SYNC_NODES && !step[2].entry &&
+                step[0].segment == step[1].segment && step[0].arg0 + 1u == step[1].arg0 &&
+                step[0].segment->canFuseDsv4WoBCast(step[0].arg0)) {
+                fusedQwen4Kind = 5u;
+                groupLen = 3u;
+            }
+        }
         // 2. Collapse local-board SYNC + following serial chain into 1 leader step (saves 25 barriers/tok!)
         if (context->fuseSerial && step->type == STEP_SYNC_NODES &&
             context->synchronizer->isSingleThreadSync() &&
@@ -420,6 +444,42 @@ static void runSteps(NnExecutorThread *thread) {
                     executeStep(&step[0], nThreads, thread, context);
                     groupLen = 1u;
                 }
+            } else if (fusedQwen4Kind == 5u || fusedQwen4Kind == 6u) {
+                const NnUint segIdx = step[groupLen - 1u].arg0;
+                NnUint totalBlocks = 0u, half0 = 0u;
+                const bool doSplit = context->synchronizer->canSplitPairedReduce(segIdx, context->batchSize, totalBlocks, half0);
+                if (doSplit) {
+                    if (fusedQwen4Kind == 5u)
+                        step[0].segment->forwardDsv4WoBCastRange(step[0].arg0, nThreads, thread->threadIndex, context->batchSize, 0u, half0);
+                    else
+                        step[0].segment->forwardDsv4FfnW2CastRange(step[0].arg0, nThreads, thread->threadIndex, context->batchSize, 0u, half0);
+                    context->splitBarrier.wait(nThreads);
+                    if (isLeader)
+                        context->synchronizer->startAsyncPairedReduceSub(segIdx, 0u, half0);
+                    if (fusedQwen4Kind == 5u)
+                        step[0].segment->forwardDsv4WoBCastRange(step[0].arg0, nThreads, thread->threadIndex, context->batchSize, half0, totalBlocks - half0);
+                    else
+                        step[0].segment->forwardDsv4FfnW2CastRange(step[0].arg0, nThreads, thread->threadIndex, context->batchSize, half0, totalBlocks - half0);
+                    context->splitBarrier.wait(nThreads);
+                    if (isLeader) {
+                        const NnUint tSync0 = context->timer != nullptr ? context->timer->elapsedMicroseconds() : 0u;
+                        context->synchronizer->waitAsyncPairedReduceSub();
+                        context->synchronizer->startAsyncPairedReduceSub(segIdx, half0, totalBlocks - half0);
+                        context->synchronizer->waitAsyncPairedReduceSub();
+                        if (context->timer != nullptr) {
+                            const NnUint tSync1 = context->timer->elapsedMicroseconds();
+                            context->splitSyncTimeUs = (tSync1 >= tSync0) ? (tSync1 - tSync0) : 0u;
+                            context->usedSplitSync = true;
+                        }
+                    }
+                } else {
+                    if (fusedQwen4Kind == 5u)
+                        step[0].segment->forwardDsv4WoBCastRange(step[0].arg0, nThreads, thread->threadIndex, context->batchSize, 0u, 0u);
+                    else
+                        step[0].segment->forwardDsv4FfnW2CastRange(step[0].arg0, nThreads, thread->threadIndex, context->batchSize, 0u, 0u);
+                    context->splitBarrier.wait(nThreads);
+                    context->synchronizer->sync(segIdx, nThreads, thread->threadIndex);
+                }
             } else if (serial) {
                 if (isLeader)
                     runSerialOps(step, groupLen);
@@ -482,7 +542,15 @@ static void runSteps(NnExecutorThread *thread) {
                     step[k].segment->afterForward(step[k].arg0, context->batchSize);
             if (context->timer != nullptr) {
                 NnUint time = context->timer->elapsedMicroseconds();
-                context->totalTime[step->type] += time;
+                if (context->usedSplitSync) {
+                    const NnUint sUs = std::min(time, context->splitSyncTimeUs);
+                    context->totalTime[STEP_SYNC_NODES] += sUs;
+                    context->totalTime[STEP_EXECUTE_OP] += (time - sUs);
+                    context->usedSplitSync = false;
+                    context->splitSyncTimeUs = 0u;
+                } else {
+                    context->totalTime[step->type] += time;
+                }
                 context->stepTime[currentStepIndex] += time;
                 context->timer->reset();
             }
@@ -571,6 +639,8 @@ void NnExecutor::forward(NnUint program) {
     context.doneThreadCount.store(0u, std::memory_order_relaxed);
     context.batchSize = netExecution->batchSize;
     context.fuseSerial = netExecution->batchSize <= context.fuseMaxBatch;
+    context.splitSyncTimeUs = 0u;
+    context.usedSplitSync = false;
 
     if (context.timer != nullptr) {
         std::memset(context.totalTime, 0, sizeof(context.totalTime));

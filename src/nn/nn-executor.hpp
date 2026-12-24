@@ -22,6 +22,10 @@ public:
     virtual bool forwardHcMixCast(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize) { return false; }
     virtual bool forwardMoeMergeAddCast(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize) { return false; }
     virtual bool forwardDsv4W13ClampQ80(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize) { return false; }
+    virtual bool canFuseDsv4WoBCast(NnUint opIndex) { return false; }
+    virtual bool forwardDsv4WoBCastRange(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnUint blockStart, NnUint blockCount) { return false; }
+    virtual bool canFuseDsv4FfnW2Cast(NnUint opIndex) { return false; }
+    virtual bool forwardDsv4FfnW2CastRange(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnUint blockStart, NnUint blockCount) { return false; }
     // called by one thread after every thread has finished the op
     virtual void afterForward(NnUint opIndex, NnUint batchSize) {}
 };
@@ -38,6 +42,32 @@ public:
     virtual ~NnNodeSynchronizer() {};
     virtual void sync(NnUint segmentIndex, NnUint nThreads, NnUint threadIndex) = 0;
     virtual bool isSingleThreadSync() { return false; }
+    virtual bool canSplitPairedReduce(NnUint segmentIndex, NnUint batchSize, NnUint &outTotalBlocks, NnUint &outHalf0Blocks) { return false; }
+    virtual void startAsyncPairedReduceSub(NnUint segmentIndex, NnUint blockStart, NnUint blockCount) {}
+    virtual void waitAsyncPairedReduceSub() {}
+};
+
+struct NnExecutorSpinBarrier {
+    char padA[64];
+    std::atomic_uint arrived;
+    char padB[64];
+    std::atomic_uint gen;
+    char padC[64];
+    NnExecutorSpinBarrier() : arrived(0u), gen(0u) {}
+    void wait(NnUint nThreads) {
+        if (nThreads <= 1u) return;
+        const NnUint g = gen.load(std::memory_order_acquire);
+        if (arrived.fetch_add(1u, std::memory_order_acq_rel) == nThreads - 1u) {
+            arrived.store(0u, std::memory_order_relaxed);
+            gen.store(g + 1u, std::memory_order_release);
+        } else {
+            while (gen.load(std::memory_order_acquire) == g) {
+#if defined(__x86_64__) || defined(_M_X64)
+                __builtin_ia32_pause();
+#endif
+            }
+        }
+    }
 };
 
 class NnFakeNodeSynchronizer : public NnNodeSynchronizer {
@@ -101,6 +131,9 @@ typedef struct {
     bool fuseTail; // a chain of tiny ops is run by thread 0 at the end of the step before it
     Timer *timer;
     NnUint totalTime[N_STEP_TYPES];
+    NnUint splitSyncTimeUs;
+    bool usedSplitSync;
+    NnExecutorSpinBarrier splitBarrier;
     unsigned long long *stepTime; // per-step wall time (us), only when timer != nullptr
     // DLLAMA_THREAD_STATS=1: per step, summed over threads (TSC ticks): time from release to pickup, time in the op,
     // and the longest op time of any thread

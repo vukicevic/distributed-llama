@@ -50,10 +50,16 @@ bool fusedHcNormCast_F32_Q80(NnCpuOpContext *contexts, NnUint nThreads, NnUint t
 bool fusedHcMixCast_F32_Q80(NnCpuOpContext *contexts, NnUint nThreads, NnUint threadIndex, NnUint batchSize);
 bool fusedMoeMergeAddCast_F32_Q80(NnCpuOpContext *contexts, NnUint nThreads, NnUint threadIndex, NnUint batchSize);
 bool fusedDsv4W13ClampQ80(NnCpuOpContext *contexts, NnUint nThreads, NnUint threadIndex, NnUint batchSize);
+bool canFuseDsv4WoBCast(const NnCpuOpContext *contexts);
+bool fusedDsv4WoBCastRange(NnCpuOpContext *contexts, NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnUint blockStart, NnUint blockCount);
+bool canFuseDsv4FfnW2Cast(const NnCpuOpContext *contexts);
+bool fusedDsv4FfnW2CastRange(NnCpuOpContext *contexts, NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnUint blockStart, NnUint blockCount);
 
 typedef void (*NnCpuOpForwardInit)(NnCpuOpContext *context);
 typedef void (*NnCpuOpForward)(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context);
 typedef bool (*NnCpuFusionForward)(NnCpuOpContext *contexts, NnUint nThreads, NnUint threadIndex, NnUint batchSize);
+typedef bool (*NnCpuCanFuseFn)(const NnCpuOpContext *contexts);
+typedef bool (*NnCpuRangeFusionForward)(NnCpuOpContext *contexts, NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnUint blockStart, NnUint blockCount);
 
 void registerCpuOp(NnOpCode code, NnOpQuantType quantType, NnCpuOpForwardInit initFn, NnCpuOpForward fwdFn);
 void registerCpuOpInit(NnOpCode code, NnCpuOpForwardInit initFn);
@@ -61,6 +67,8 @@ void registerCpuFusionHcNormCast(NnCpuFusionForward fn);
 void registerCpuFusionHcMixCast(NnCpuFusionForward fn);
 void registerCpuFusionMoeMergeAddCast(NnCpuFusionForward fn);
 void registerCpuFusionDsv4W13ClampQ80(NnCpuFusionForward fn);
+void registerCpuFusionDsv4WoBCast(NnCpuCanFuseFn canFn, NnCpuRangeFusionForward fn);
+void registerCpuFusionDsv4FfnW2Cast(NnCpuCanFuseFn canFn, NnCpuRangeFusionForward fn);
 typedef void (*NnCpuOpHook)(NnCpuOpContext *context);
 void registerCpuDsv4EngramPreload(NnCpuOpHook fn);
 

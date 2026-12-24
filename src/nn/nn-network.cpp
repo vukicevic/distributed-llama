@@ -909,11 +909,29 @@ NnNetwork::NnNetwork(std::vector<NnSocket> *sockets) {
     this->pairLocalNode = 0u;
     this->pairIsHigh = false;
     this->pairMyHostIdx = 0u;
+    this->pairShmReady.store(0u);
+    this->pairAddDone.store(0u);
     this->pairPhase1Ready.store(0u);
     this->pairPhase2Done.store(0u);
+    this->asyncCommInited = false;
+    this->asyncCommShutdown = false;
+    this->asyncCommNThreads = 0u;
+    this->asyncStartGen.store(0u);
+    this->asyncDoneCount.store(0u);
+    this->asyncDoneGen.store(0u);
+    this->asyncSleeping.store(0u);
 }
 
 NnNetwork::~NnNetwork() {
+    if (asyncCommInited) {
+        {
+            std::lock_guard<std::mutex> lk(asyncMutex);
+            asyncCommShutdown = true;
+        }
+        asyncCv.notify_all();
+        for (auto &th : asyncCommThreads)
+            if (th.joinable()) th.join();
+    }
     delete[] sentBytes;
     delete[] recvBytes;
     for (NnUint i = 0; i < nSockets; i++)
@@ -1465,11 +1483,12 @@ bool NnNetwork::canPairedReduce(const NnPipeConfig *pipeConfig, NnUint nNodes, N
 // - High socket (NUMA 1): zero TCP! Pushes slice to low socket over SHM, waits for all host sums back over SHM.
 // - Low socket (NUMA 0, NIC-local): sums both local sockets, exchanges host sum in parallel across nRemote threads
 //   with only the nHosts-1 other NUMA-0 leaders (4x less NIC traffic, zero cross-QPI NIC contention), pushes back to high.
-void NnNetwork::syncNodeSlicesPairedReduce(NnUint nodeIndex, NnUint nNodes, NnByte *pipe, NnSize batchBytes, NnUint batchSize,
-    NnUint nThreads, NnUint threadIndex) {
+void NnNetwork::syncNodeSlicesPairedReduceSub(NnUint nodeIndex, NnUint nNodes, NnByte *pipe, NnSize batchBytes, NnUint batchSize,
+    NnUint blockStart, NnUint blockCount, NnUint nThreads, NnUint threadIndex) {
     const NnSize sliceBytes = batchBytes / nNodes;
-    const NnUint nb = (NnUint)(sliceBytes / sizeof(NnBlockQ80));
-    const NnSize msgBytes = (NnSize)batchSize * sliceBytes;
+    const NnSize subBytes = (NnSize)blockCount * sizeof(NnBlockQ80);
+    const NnSize subOff = (NnSize)blockStart * sizeof(NnBlockQ80);
+    const NnSize msgBytes = (NnSize)batchSize * subBytes;
     const NnUint nHosts = (NnUint)pairHostLow.size();
     const NnUint nRemote = (NnUint)pairRemoteSocks.size();
     NnShmLink *localShm = shmLinks[pairLocalSock];
@@ -1480,8 +1499,8 @@ void NnNetwork::syncNodeSlicesPairedReduce(NnUint nodeIndex, NnUint nNodes, NnBy
         highSendBuf.resize(msgBytes);
         highRecvBuf.resize((NnSize)nHosts * msgBytes);
         for (NnUint b = 0u; b < batchSize; b++)
-            std::memcpy(&highSendBuf[(NnSize)b * sliceBytes],
-                &pipe[(NnSize)b * batchBytes + (NnSize)nodeIndex * sliceBytes], sliceBytes);
+            std::memcpy(&highSendBuf[(NnSize)b * subBytes],
+                &pipe[(NnSize)b * batchBytes + (NnSize)nodeIndex * sliceBytes + subOff], subBytes);
         shmWrite(localShm, highSendBuf.data(), msgBytes);
         shmRead(localShm, highRecvBuf.data(), (NnSize)nHosts * msgBytes);
         for (NnUint h = 0u; h < nHosts; h++) {
@@ -1489,36 +1508,62 @@ void NnNetwork::syncNodeSlicesPairedReduce(NnUint nodeIndex, NnUint nNodes, NnBy
             const NnUint highSlice = pairHostHigh[h];
             const NnByte *srcH = &highRecvBuf[(NnSize)h * msgBytes];
             for (NnUint b = 0u; b < batchSize; b++) {
-                std::memcpy(&pipe[(NnSize)b * batchBytes + (NnSize)lowSlice * sliceBytes],
-                    srcH + (NnSize)b * sliceBytes, sliceBytes);
-                NnBlockQ80 *dstHigh = (NnBlockQ80 *)&pipe[(NnSize)b * batchBytes + (NnSize)highSlice * sliceBytes];
-                for (NnUint j = 0u; j < nb; j++) dstHigh[j].d = 0;
+                std::memcpy(&pipe[(NnSize)b * batchBytes + (NnSize)lowSlice * sliceBytes + subOff],
+                    srcH + (NnSize)b * subBytes, subBytes);
+                NnBlockQ80 *dstHigh = (NnBlockQ80 *)&pipe[(NnSize)b * batchBytes + (NnSize)highSlice * sliceBytes + subOff];
+                for (NnUint j = 0u; j < blockCount; j++) dstHigh[j].d = 0;
             }
         }
         return;
     }
 
-    // Low socket (NUMA-0 NIC leader): nActive threads (up to nRemote) run Phase 2 TCP in parallel
+    // Low socket (NUMA-0 NIC leader): nActive threads (up to nRemote) run Phase 1 add + Phase 2 TCP in parallel
     const NnUint nActive = std::min(nThreads, std::max(nRemote, 1u));
     if (threadIndex >= nActive) return;
 
     if (threadIndex == 0u) {
-        static thread_local std::vector<NnByte> lowRecvBuf;
-        lowRecvBuf.resize(msgBytes);
+        if (pairLowRecvBuf.size() < msgBytes)
+            pairLowRecvBuf.resize(msgBytes);
         if (pairHostBuf.size() < (NnSize)nHosts * msgBytes)
             pairHostBuf.resize((NnSize)nHosts * msgBytes);
-        shmRead(localShm, lowRecvBuf.data(), msgBytes);
-        NnByte *myHostDst = &pairHostBuf[(NnSize)pairMyHostIdx * msgBytes];
-        for (NnUint b = 0u; b < batchSize; b++) {
-            const NnBlockQ80 *srcA = (const NnBlockQ80 *)&pipe[(NnSize)b * batchBytes + (NnSize)nodeIndex * sliceBytes];
-            const NnBlockQ80 *srcB = (const NnBlockQ80 *)&lowRecvBuf[(NnSize)b * sliceBytes];
-            NnBlockQ80 *dst = (NnBlockQ80 *)&myHostDst[(NnSize)b * sliceBytes];
-            q80AddBlocks(dst, srcA, srcB, nb);
-        }
-        pairPhase1Ready.store(1u, std::memory_order_release);
+        shmRead(localShm, pairLowRecvBuf.data(), msgBytes);
+        if (nActive > 1u)
+            pairShmReady.store(1u, std::memory_order_release);
     } else {
-        while (pairPhase1Ready.load(std::memory_order_acquire) == 0u)
+        while (pairShmReady.load(std::memory_order_acquire) == 0u)
             shmRelax();
+    }
+
+    // Parallel Phase 1: sum local low + high slices across nActive threads
+    NnByte *myHostDst = &pairHostBuf[(NnSize)pairMyHostIdx * msgBytes];
+    const NnUint totalBlk = batchSize * blockCount;
+    const NnUint kSlice = totalBlk / nActive;
+    const NnUint kRest = totalBlk % nActive;
+    NnUint k = threadIndex * kSlice + (threadIndex < kRest ? threadIndex : kRest);
+    const NnUint kEnd = k + kSlice + (threadIndex < kRest ? 1u : 0u);
+    while (k < kEnd) {
+        const NnUint b = k / blockCount;
+        const NnUint j = k % blockCount;
+        const NnUint run = std::min(blockCount - j, kEnd - k);
+        const NnBlockQ80 *srcA = (const NnBlockQ80 *)&pipe[(NnSize)b * batchBytes + (NnSize)nodeIndex * sliceBytes + subOff];
+        const NnBlockQ80 *srcB = (const NnBlockQ80 *)&pairLowRecvBuf[(NnSize)b * subBytes];
+        NnBlockQ80 *dst = (NnBlockQ80 *)&myHostDst[(NnSize)b * subBytes];
+        q80AddBlocks(dst + j, srcA + j, srcB + j, run);
+        k += run;
+    }
+
+    if (nActive > 1u) {
+        if (threadIndex != 0u) {
+            pairAddDone.fetch_add(1u, std::memory_order_release);
+            while (pairPhase1Ready.load(std::memory_order_acquire) == 0u)
+                shmRelax();
+        } else {
+            while (pairAddDone.load(std::memory_order_acquire) < nActive - 1u)
+                shmRelax();
+            pairShmReady.store(0u, std::memory_order_relaxed);
+            pairAddDone.store(0u, std::memory_order_relaxed);
+            pairPhase1Ready.store(1u, std::memory_order_release);
+        }
     }
 
     // Phase 2: parallel TCP exchange across nActive NUMA-0 threads (1 socket per thread on 4 hosts!)
@@ -1556,12 +1601,76 @@ void NnNetwork::syncNodeSlicesPairedReduce(NnUint nodeIndex, NnUint nNodes, NnBy
         const NnUint highSlice = pairHostHigh[h];
         const NnByte *srcH = &pairHostBuf[(NnSize)h * msgBytes];
         for (NnUint b = 0u; b < batchSize; b++) {
-            std::memcpy(&pipe[(NnSize)b * batchBytes + (NnSize)lowSlice * sliceBytes],
-                srcH + (NnSize)b * sliceBytes, sliceBytes);
-            NnBlockQ80 *dstHigh = (NnBlockQ80 *)&pipe[(NnSize)b * batchBytes + (NnSize)highSlice * sliceBytes];
-            for (NnUint j = 0u; j < nb; j++) dstHigh[j].d = 0;
+            std::memcpy(&pipe[(NnSize)b * batchBytes + (NnSize)lowSlice * sliceBytes + subOff],
+                srcH + (NnSize)b * subBytes, subBytes);
+            NnBlockQ80 *dstHigh = (NnBlockQ80 *)&pipe[(NnSize)b * batchBytes + (NnSize)highSlice * sliceBytes + subOff];
+            for (NnUint j = 0u; j < blockCount; j++) dstHigh[j].d = 0;
         }
     }
+}
+
+void NnNetwork::syncNodeSlicesPairedReduce(NnUint nodeIndex, NnUint nNodes, NnByte *pipe, NnSize batchBytes, NnUint batchSize,
+    NnUint nThreads, NnUint threadIndex) {
+    const NnSize sliceBytes = batchBytes / nNodes;
+    const NnUint nb = (NnUint)(sliceBytes / sizeof(NnBlockQ80));
+    syncNodeSlicesPairedReduceSub(nodeIndex, nNodes, pipe, batchBytes, batchSize, 0u, nb, nThreads, threadIndex);
+}
+
+void NnNetwork::ensureAsyncCommPool() {
+    if (asyncCommInited) return;
+    asyncCommNThreads = pairIsHigh ? 1u : std::max<NnUint>(1u, std::min<NnUint>(3u, (NnUint)pairRemoteSocks.size()));
+    asyncCommThreads.reserve(asyncCommNThreads);
+    for (NnUint tid = 0u; tid < asyncCommNThreads; tid++)
+        asyncCommThreads.emplace_back(&NnNetwork::asyncCommWorker, this, tid);
+    asyncCommInited = true;
+}
+
+void NnNetwork::asyncCommWorker(NnUint tid) {
+    NnUint myGen = 0u;
+    for (;;) {
+        const NnUint nextGen = myGen + 1u;
+        NnUint spins = 0u;
+        while (asyncStartGen.load(std::memory_order_acquire) < nextGen && !asyncCommShutdown) {
+            if (++spins < 65536u) {
+                shmRelax();
+            } else {
+                std::unique_lock<std::mutex> lk(asyncMutex);
+                asyncSleeping.fetch_add(1u, std::memory_order_seq_cst);
+                asyncCv.wait(lk, [&]() {
+                    return asyncStartGen.load(std::memory_order_seq_cst) >= nextGen || asyncCommShutdown;
+                });
+                asyncSleeping.fetch_sub(1u, std::memory_order_seq_cst);
+                spins = 0u;
+            }
+        }
+        if (asyncCommShutdown) break;
+        myGen = nextGen;
+        syncNodeSlicesPairedReduceSub(asyncJob.nodeIndex, asyncJob.nNodes, asyncJob.pipe,
+            asyncJob.batchBytes, asyncJob.batchSize, asyncJob.blockStart, asyncJob.blockCount,
+            asyncCommNThreads, tid);
+        if (asyncDoneCount.fetch_add(1u, std::memory_order_acq_rel) + 1u == asyncCommNThreads) {
+            asyncDoneCount.store(0u, std::memory_order_relaxed);
+            asyncDoneGen.store(myGen, std::memory_order_release);
+        }
+    }
+}
+
+void NnNetwork::startAsyncPairedReduceSub(NnUint nodeIndex, NnUint nNodes, NnByte *pipe, NnSize batchBytes, NnUint batchSize,
+    NnUint blockStart, NnUint blockCount) {
+    if (!asyncCommInited) ensureAsyncCommPool();
+    asyncJob = AsyncPairJob{ nodeIndex, nNodes, pipe, batchBytes, batchSize, blockStart, blockCount };
+    const NnUint g = asyncStartGen.load(std::memory_order_relaxed) + 1u;
+    asyncStartGen.store(g, std::memory_order_seq_cst);
+    if (asyncSleeping.load(std::memory_order_seq_cst) > 0u) {
+        std::lock_guard<std::mutex> lk(asyncMutex);
+        asyncCv.notify_all();
+    }
+}
+
+void NnNetwork::waitAsyncPairedReduceSub() {
+    const NnUint target = asyncStartGen.load(std::memory_order_relaxed);
+    while (asyncDoneGen.load(std::memory_order_acquire) < target)
+        shmRelax();
 }
 
 static void syncNodeSlicesBatched(NnNetwork *network, NnUint nodeIndex, NnUint nNodes, NnByte *pipe, NnSize batchBytes,
@@ -1721,6 +1830,51 @@ NnNetworkNodeSynchronizer::NnNetworkNodeSynchronizer(NnNetwork *network, NnNetEx
 
 bool NnNetworkNodeSynchronizer::isSingleThreadSync() {
     return network->boardReady();
+}
+
+bool NnNetworkNodeSynchronizer::canSplitPairedReduce(NnUint segmentIndex, NnUint batchSize, NnUint &outTotalBlocks, NnUint &outHalf0Blocks) {
+    static const bool disabled = [] {
+        const char *v = std::getenv("DLLAMA_NO_SPLIT_OVERLAP");
+        return v != nullptr && v[0] == '1';
+    }();
+    if (disabled) return false;
+    NnSegmentConfig *segmentConfig = &nodeConfig->segments[segmentIndex];
+    if (segmentConfig->nSyncs != 1u) return false;
+    NnSyncConfig *syncConfig = &segmentConfig->syncs[0];
+    if (syncConfig->syncType != SYNC_NODE_SLICES_REDUCE) return false;
+    NnPipeConfig *pipeConfig = &netConfig->pipes[syncConfig->pipeIndex];
+    if (!network->canPairedReduce(pipeConfig, netConfig->nNodes, batchSize)) return false;
+    const NnUint sliceElems = pipeConfig->size.x / netConfig->nNodes;
+    if (sliceElems % Q80_BLOCK_SIZE != 0u) return false;
+    const NnUint nb = sliceElems / Q80_BLOCK_SIZE;
+    if (nb < 64u) return false;
+    static const NnUint ratioPct = [] {
+        const char *v = std::getenv("DLLAMA_SPLIT_RATIO");
+        int r = v != nullptr ? std::atoi(v) : 60;
+        if (r < 25) r = 25;
+        if (r > 75) r = 75;
+        return (NnUint)r;
+    }();
+    NnUint half0 = ((nb * ratioPct / 100u) + 16u) & ~31u;
+    if (half0 < 32u) half0 = 32u;
+    if (half0 >= nb) half0 = nb - 32u;
+    if (half0 == 0u || half0 >= nb) return false;
+    outTotalBlocks = nb;
+    outHalf0Blocks = half0;
+    return true;
+}
+
+void NnNetworkNodeSynchronizer::startAsyncPairedReduceSub(NnUint segmentIndex, NnUint blockStart, NnUint blockCount) {
+    NnSegmentConfig *segmentConfig = &nodeConfig->segments[segmentIndex];
+    NnSyncConfig *syncConfig = &segmentConfig->syncs[0];
+    NnByte *pipe = execution->pipes[syncConfig->pipeIndex];
+    NnPipeConfig *pipeConfig = &netConfig->pipes[syncConfig->pipeIndex];
+    const NnSize batchBytes = getBytes(pipeConfig->size.floatType, pipeConfig->size.x);
+    network->startAsyncPairedReduceSub(nodeConfig->nodeIndex, netConfig->nNodes, pipe, batchBytes, execution->batchSize, blockStart, blockCount);
+}
+
+void NnNetworkNodeSynchronizer::waitAsyncPairedReduceSub() {
+    network->waitAsyncPairedReduceSub();
 }
 
 void NnNetworkNodeSynchronizer::sync(NnUint segmentIndex, NnUint nThreads, NnUint threadIndex) {

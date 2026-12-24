@@ -41,6 +41,10 @@ public:
     bool forwardHcMixCast(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize) override;
     bool forwardMoeMergeAddCast(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize) override;
     bool forwardDsv4W13ClampQ80(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize) override;
+    bool canFuseDsv4WoBCast(NnUint opIndex) override;
+    bool forwardDsv4WoBCastRange(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnUint blockStart, NnUint blockCount) override;
+    bool canFuseDsv4FfnW2Cast(NnUint opIndex) override;
+    bool forwardDsv4FfnW2CastRange(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnUint blockStart, NnUint blockCount) override;
     void afterForward(NnUint opIndex, NnUint batchSize) override;
 };
 

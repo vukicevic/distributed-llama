@@ -5442,6 +5442,10 @@ static NnCpuFusionForward &fusionHcNormCastSlot() { static NnCpuFusionForward fn
 static NnCpuFusionForward &fusionHcMixCastSlot() { static NnCpuFusionForward fn = nullptr; return fn; }
 static NnCpuFusionForward &fusionMoeMergeAddCastSlot() { static NnCpuFusionForward fn = nullptr; return fn; }
 static NnCpuFusionForward &fusionDsv4W13ClampQ80Slot() { static NnCpuFusionForward fn = nullptr; return fn; }
+static NnCpuCanFuseFn &canFuseDsv4WoBCastSlot() { static NnCpuCanFuseFn fn = nullptr; return fn; }
+static NnCpuRangeFusionForward &fusionDsv4WoBCastSlot() { static NnCpuRangeFusionForward fn = nullptr; return fn; }
+static NnCpuCanFuseFn &canFuseDsv4FfnW2CastSlot() { static NnCpuCanFuseFn fn = nullptr; return fn; }
+static NnCpuRangeFusionForward &fusionDsv4FfnW2CastSlot() { static NnCpuRangeFusionForward fn = nullptr; return fn; }
 static NnCpuOpHook &dsv4EngramPreloadSlot() { static NnCpuOpHook fn = nullptr; return fn; }
 void registerCpuDsv4EngramPreload(NnCpuOpHook fn) { dsv4EngramPreloadSlot() = fn; }
 
@@ -5461,6 +5465,8 @@ void registerCpuFusionHcNormCast(NnCpuFusionForward fn) { fusionHcNormCastSlot()
 void registerCpuFusionHcMixCast(NnCpuFusionForward fn) { fusionHcMixCastSlot() = fn; }
 void registerCpuFusionMoeMergeAddCast(NnCpuFusionForward fn) { fusionMoeMergeAddCastSlot() = fn; }
 void registerCpuFusionDsv4W13ClampQ80(NnCpuFusionForward fn) { fusionDsv4W13ClampQ80Slot() = fn; }
+void registerCpuFusionDsv4WoBCast(NnCpuCanFuseFn canFn, NnCpuRangeFusionForward fn) { canFuseDsv4WoBCastSlot() = canFn; fusionDsv4WoBCastSlot() = fn; }
+void registerCpuFusionDsv4FfnW2Cast(NnCpuCanFuseFn canFn, NnCpuRangeFusionForward fn) { canFuseDsv4FfnW2CastSlot() = canFn; fusionDsv4FfnW2CastSlot() = fn; }
 
 bool fusedHcNormCast_F32_Q80(NnCpuOpContext *contexts, NnUint nThreads, NnUint threadIndex, NnUint batchSize) {
     NnCpuFusionForward fn = fusionHcNormCastSlot();
@@ -5477,6 +5483,22 @@ bool fusedMoeMergeAddCast_F32_Q80(NnCpuOpContext *contexts, NnUint nThreads, NnU
 bool fusedDsv4W13ClampQ80(NnCpuOpContext *contexts, NnUint nThreads, NnUint threadIndex, NnUint batchSize) {
     NnCpuFusionForward fn = fusionDsv4W13ClampQ80Slot();
     return fn != nullptr ? fn(contexts, nThreads, threadIndex, batchSize) : false;
+}
+bool canFuseDsv4WoBCast(const NnCpuOpContext *contexts) {
+    NnCpuCanFuseFn fn = canFuseDsv4WoBCastSlot();
+    return fn != nullptr ? fn(contexts) : false;
+}
+bool fusedDsv4WoBCastRange(NnCpuOpContext *contexts, NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnUint blockStart, NnUint blockCount) {
+    NnCpuRangeFusionForward fn = fusionDsv4WoBCastSlot();
+    return fn != nullptr ? fn(contexts, nThreads, threadIndex, batchSize, blockStart, blockCount) : false;
+}
+bool canFuseDsv4FfnW2Cast(const NnCpuOpContext *contexts) {
+    NnCpuCanFuseFn fn = canFuseDsv4FfnW2CastSlot();
+    return fn != nullptr ? fn(contexts) : false;
+}
+bool fusedDsv4FfnW2CastRange(NnCpuOpContext *contexts, NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnUint blockStart, NnUint blockCount) {
+    NnCpuRangeFusionForward fn = fusionDsv4FfnW2CastSlot();
+    return fn != nullptr ? fn(contexts, nThreads, threadIndex, batchSize, blockStart, blockCount) : false;
 }
 
 NnCpuOpForwardInit getCpuOpForwardInit(NnOpCode code, NnOpQuantType quantType) {

@@ -302,26 +302,40 @@ static void dsv4HcPostForward_Q80_F32(NnUint nThreads, NnUint threadIndex, NnUin
     if (bStart >= bEnd) return;
     const NnUint start = bStart * Q80_BLOCK_SIZE;
     const NnUint end = bEnd * Q80_BLOCK_SIZE;
-    std::vector<float> tmp(end - start);
+    const NnUint len = end - start;
+    float tmpStack[512];
+    std::vector<float> tmpHeap;
+    float *tmp = tmpStack;
+    if (len > 512u) { tmpHeap.resize(len); tmp = tmpHeap.data(); }
 
     for (NnUint b = 0u; b < batchSize; b++) {
         const NnBlockQ80 *in = (const NnBlockQ80 *)context->input[b];
-        std::memset(tmp.data(), 0, tmp.size() * sizeof(float));
+        std::memset(tmp, 0, (NnSize)len * sizeof(float));
         for (NnUint s = 0u; s < nSlices; s++) {
             const NnBlockQ80 *sl = in + (NnSize)s * nb;
             for (NnUint bi = bStart; bi < bEnd; bi++) {
                 if (sl[bi].d == 0) continue;
                 const float d = CONVERT_F16_TO_F32(sl[bi].d);
-                float *dst = tmp.data() + (NnSize)(bi - bStart) * Q80_BLOCK_SIZE;
+                float *dst = tmp + (NnSize)(bi - bStart) * Q80_BLOCK_SIZE;
+#if defined(__AVX2__) && defined(__F16C__)
+                const __m256 dv = _mm256_set1_ps(d);
+                const __m128i qLo = _mm_loadu_si128((const __m128i *)sl[bi].qs);
+                const __m128i qHi = _mm_loadu_si128((const __m128i *)(sl[bi].qs + 16));
+                _mm256_storeu_ps(dst + 0,  _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(qLo)), dv, _mm256_loadu_ps(dst + 0)));
+                _mm256_storeu_ps(dst + 8,  _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(qLo, 8))), dv, _mm256_loadu_ps(dst + 8)));
+                _mm256_storeu_ps(dst + 16, _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(qHi)), dv, _mm256_loadu_ps(dst + 16)));
+                _mm256_storeu_ps(dst + 24, _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(qHi, 8))), dv, _mm256_loadu_ps(dst + 24)));
+#else
                 for (NnUint k = 0u; k < Q80_BLOCK_SIZE; k++)
                     dst[k] += (float)sl[bi].qs[k] * d;
+#endif
             }
         }
         const float *res = resAll + (NnSize)b * hc * dim;
         float *out = (float *)context->output[b];
         const float *post = mixAll + (NnSize)b * mixStride + hc;
         const float *comb = post + hc;
-        dsv4HcPostApplyRange(tmp.data(), res, out, post, comb, hc, dim, start, end);
+        dsv4HcPostApplyRange(tmp, res, out, post, comb, hc, dim, start, end);
     }
 }
 
@@ -2393,6 +2407,328 @@ static void dsv4DsaIndexForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnU
 }
 
 namespace {
+
+#if defined(__AVX2__) && defined(__F16C__)
+static inline void quantizeBlockQ80_avx2(const float *x, NnBlockQ80 *dst) {
+    const __m256 absMask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+    const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    const __m256 v0 = _mm256_loadu_ps(x + 0);
+    const __m256 v1 = _mm256_loadu_ps(x + 8);
+    const __m256 v2 = _mm256_loadu_ps(x + 16);
+    const __m256 v3 = _mm256_loadu_ps(x + 24);
+    const __m256 m01 = _mm256_max_ps(_mm256_and_ps(v0, absMask), _mm256_and_ps(v1, absMask));
+    const __m256 m23 = _mm256_max_ps(_mm256_and_ps(v2, absMask), _mm256_and_ps(v3, absMask));
+    const __m256 maxAbs = _mm256_max_ps(m01, m23);
+    __m128 m128 = _mm_max_ps(_mm256_extractf128_ps(maxAbs, 1), _mm256_castps256_ps128(maxAbs));
+    m128 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
+    m128 = _mm_max_ss(m128, _mm_shuffle_ps(m128, m128, _MM_SHUFFLE(1, 1, 1, 1)));
+    const float amax = _mm_cvtss_f32(m128);
+    const float d = amax / 127.0f;
+    const float id = (d != 0.0f) ? 1.0f / d : 0.0f;
+    dst->d = CONVERT_F32_TO_F16(d);
+    const __m256 idVec = _mm256_set1_ps(id);
+    const __m256i i0 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v0, idVec), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+    const __m256i i1 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v1, idVec), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+    const __m256i i2 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v2, idVec), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+    const __m256i i3 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v3, idVec), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+    const __m256i p01 = _mm256_packs_epi32(i0, i1);
+    const __m256i p23 = _mm256_packs_epi32(i2, i3);
+    _mm256_storeu_si256((__m256i *)dst->qs, _mm256_permutevar8x32_epi32(_mm256_packs_epi16(p01, p23), perm));
+}
+#endif
+
+static bool dsv4CanFuseWoBCast(const NnCpuOpContext *contexts) {
+#if defined(__AVX2__) && defined(__F16C__)
+    const NnCpuOpContext &cw = contexts[0];
+    const NnCpuOpContext &cc = contexts[1];
+    if (!cw.isMatmul || !cw.weightRepacked || cw.opConfig == nullptr) return false;
+    const NnMatmulOpConfig *mc = (const NnMatmulOpConfig *)cw.opConfig;
+    if (mc->nActiveExperts != 0u || mc->batchMode != BATCH_MODE_ALL) return false;
+    if (cw.inputSize.floatType != F_Q80 || cw.outputSize.floatType != F_32) return false;
+    if (cw.weightSize.floatType != F_Q40 && cw.weightSize.floatType != F_Q80) return false;
+    if (cc.inputSize.floatType != F_32 || cc.outputSize.floatType != F_Q80) return false;
+    if (cw.weightSize.x != cc.outputSize.x || cw.weightSize.x % Q80_BLOCK_SIZE != 0u) return false;
+    return true;
+#else
+    (void)contexts;
+    return false;
+#endif
+}
+
+static bool dsv4FusedWoBCastRange(NnCpuOpContext *contexts, NnUint nThreads, NnUint threadIndex,
+    NnUint batchSize, NnUint blockStart, NnUint blockCount) {
+#if defined(__AVX2__) && defined(__F16C__)
+    if (batchSize == 0u || !dsv4CanFuseWoBCast(contexts)) return false;
+    const NnCpuOpContext &cw = contexts[0];
+    const NnCpuOpContext &cc = contexts[1];
+    const NnFloatType wt = cw.weightSize.floatType;
+    const NnUint totalBlocks = cw.weightSize.x / Q80_BLOCK_SIZE;
+    const NnUint count = (blockCount == 0u) ? (totalBlocks - blockStart) : blockCount;
+    const NnUint nbIn = cw.weightSize.y / Q80_BLOCK_SIZE;
+    SPLIT_THREADS(relStart, relEnd, count, nThreads, threadIndex);
+    if (relStart >= relEnd) return true;
+
+    static thread_local std::vector<float> rowXd;
+    static thread_local std::vector<int32_t> rowXb;
+    if (rowXd.size() < (NnSize)batchSize * nbIn) rowXd.resize((NnSize)batchSize * nbIn);
+    if (wt == F_Q40 && rowXb.size() < (NnSize)batchSize * nbIn) rowXb.resize((NnSize)batchSize * nbIn);
+    for (NnUint y = 0u; y < batchSize; y++) {
+        const NnBlockQ80 *x0 = (const NnBlockQ80 *)cw.input[y];
+        float *xd = rowXd.data() + (NnSize)y * nbIn;
+        int32_t *xb = (wt == F_Q40) ? (rowXb.data() + (NnSize)y * nbIn) : nullptr;
+        for (NnUint j = 0u; j < nbIn; j++) {
+            xd[j] = CONVERT_F16_TO_F32(x0[j].d);
+            if (wt == F_Q40) xb[j] = nnQ80BlockSum8_avx2(&x0[j]);
+        }
+    }
+
+    float out32[16][32];
+    const NnBlockQ80 *xs[16];
+    const float *xds[16];
+    const int32_t *xbs[16];
+    float *outs[16];
+
+    for (NnUint b0 = 0u; b0 < batchSize; b0 += 16u) {
+        const NnUint M = std::min(16u, batchSize - b0);
+        for (NnUint m = 0u; m < M; m++) {
+            xs[m] = (const NnBlockQ80 *)cw.input[b0 + m];
+            xds[m] = rowXd.data() + (NnSize)(b0 + m) * nbIn;
+            if (wt == F_Q40) xbs[m] = rowXb.data() + (NnSize)(b0 + m) * nbIn;
+        }
+        for (NnUint r = relStart; r < relEnd; r++) {
+            const NnUint bo = blockStart + r;
+            const NnUint g0 = bo * 4u;
+            if (wt == F_Q40) {
+                const NnBlockQ40x8 *w = (const NnBlockQ40x8 *)cw.weight;
+                for (NnUint gg = 0u; gg < 4u; gg++) {
+                    for (NnUint m = 0u; m < M; m++) outs[m] = &out32[m][gg * 8u];
+                    nnMatmulRepackedMultiPre_Q80_Q40x8_F32(w + (NnSize)(g0 + gg) * nbIn, nbIn, xs, xds, xbs, outs, M);
+                }
+            } else {
+                const NnBlockQ80x8 *w = (const NnBlockQ80x8 *)cw.weight;
+                for (NnUint gg = 0u; gg < 4u; gg++) {
+                    for (NnUint m = 0u; m < M; m++) outs[m] = &out32[m][gg * 8u];
+                    nnMatmulRepackedMultiPre_Q80_Q80x8_F32(w + (NnSize)(g0 + gg) * nbIn, nbIn, xs, xds, outs, M);
+                }
+            }
+            for (NnUint m = 0u; m < M; m++) {
+                NnBlockQ80 *dst = (NnBlockQ80 *)cc.output[b0 + m];
+                quantizeBlockQ80_avx2(out32[m], &dst[bo]);
+            }
+        }
+    }
+    return true;
+#else
+    (void)contexts; (void)nThreads; (void)threadIndex; (void)batchSize; (void)blockStart; (void)blockCount;
+    return false;
+#endif
+}
+
+static bool dsv4CanFuseFfnW2Cast(const NnCpuOpContext *contexts) {
+#if defined(__AVX2__) && defined(__F16C__)
+    const NnCpuOpContext &cm = contexts[0];
+    const NnCpuOpContext &cs = contexts[1];
+    const NnCpuOpContext &csum = contexts[2];
+    const NnCpuOpContext &cc = contexts[4];
+    if (!cm.isMatmul || !cm.weightRepacked || cm.opConfig == nullptr) return false;
+    if (!cs.isMatmul || !cs.weightRepacked || cs.opConfig == nullptr) return false;
+    const NnMatmulOpConfig *mc = (const NnMatmulOpConfig *)cm.opConfig;
+    const NnMatmulOpConfig *sc = (const NnMatmulOpConfig *)cs.opConfig;
+    if (mc->nActiveExperts == 0u || sc->nActiveExperts != 0u) return false;
+    if (mc->batchMode != BATCH_MODE_ALL || sc->batchMode != BATCH_MODE_ALL) return false;
+    if (cm.inputSize.floatType != F_Q80 || cs.inputSize.floatType != F_Q80) return false;
+    if (cm.weightSize.floatType != F_MXFP4 && cm.weightSize.floatType != F_Q40 && cm.weightSize.floatType != F_Q80) return false;
+    if (cs.weightSize.floatType != F_Q40 && cs.weightSize.floatType != F_Q80) return false;
+    if (csum.inputSize.z != mc->nActiveExperts) return false;
+    if (cc.outputSize.floatType != F_Q80) return false;
+    if (cm.weightSize.x != cs.weightSize.x || cm.weightSize.x != cc.outputSize.x || cm.weightSize.x % Q80_BLOCK_SIZE != 0u) return false;
+    return true;
+#else
+    (void)contexts;
+    return false;
+#endif
+}
+
+static bool dsv4FusedFfnW2CastRange(NnCpuOpContext *contexts, NnUint nThreads, NnUint threadIndex,
+    NnUint batchSize, NnUint blockStart, NnUint blockCount) {
+#if defined(__AVX2__) && defined(__F16C__)
+    if (batchSize == 0u || !dsv4CanFuseFfnW2Cast(contexts)) return false;
+    const NnCpuOpContext &cm = contexts[0];
+    const NnCpuOpContext &cs = contexts[1];
+    const NnCpuOpContext &csum = contexts[2];
+    const NnCpuOpContext &cc = contexts[4];
+
+    const NnFloatType mwt = cm.weightSize.floatType;
+    const NnFloatType swt = cs.weightSize.floatType;
+    const NnUint totalBlocks = cm.weightSize.x / Q80_BLOCK_SIZE;
+    const NnUint count = (blockCount == 0u) ? (totalBlocks - blockStart) : blockCount;
+    const NnUint nbMoe = cm.weightSize.y / Q80_BLOCK_SIZE;
+    const NnUint nbSh = cs.weightSize.y / Q80_BLOCK_SIZE;
+    SPLIT_THREADS(relStart, relEnd, count, nThreads, threadIndex);
+    if (relStart >= relEnd) return true;
+
+    const NnMatmulOpConfig *mc = (const NnMatmulOpConfig *)cm.opConfig;
+    const NnUint nActive = mc->nActiveExperts;
+    const float *activeIdx = (const float *)cm.buffers[mc->activeExpertIndexesBufferIndex];
+    const NnMergeSumOpCodeConfig *sumCfg = (const NnMergeSumOpCodeConfig *)csum.opConfig;
+    const float *scales = (sumCfg->fusedScaleBufferIndexPlus1 > 0u)
+        ? (const float *)csum.buffers[sumCfg->fusedScaleBufferIndexPlus1 - 1u]
+        : nullptr;
+
+    // Precompute xd/xb for shared expert input rows
+    static thread_local std::vector<float> shXd;
+    static thread_local std::vector<int32_t> shXb;
+    if (shXd.size() < (NnSize)batchSize * nbSh) shXd.resize((NnSize)batchSize * nbSh);
+    if (swt == F_Q40 && shXb.size() < (NnSize)batchSize * nbSh) shXb.resize((NnSize)batchSize * nbSh);
+    for (NnUint y = 0u; y < batchSize; y++) {
+        const NnBlockQ80 *x0 = (const NnBlockQ80 *)cs.input[y];
+        float *xd = shXd.data() + (NnSize)y * nbSh;
+        int32_t *xb = (swt == F_Q40) ? (shXb.data() + (NnSize)y * nbSh) : nullptr;
+        for (NnUint j = 0u; j < nbSh; j++) {
+            xd[j] = CONVERT_F16_TO_F32(x0[j].d);
+            if (swt == F_Q40) xb[j] = nnQ80BlockSum8_avx2(&x0[j]);
+        }
+    }
+
+    // Precompute xd/xb for MoE input rows (nActive * batchSize tiny vectors of nbMoe blocks)
+    const NnUint nMoeRows = nActive * batchSize;
+    static thread_local std::vector<float> moeXd;
+    static thread_local std::vector<int32_t> moeXb;
+    if (moeXd.size() < (NnSize)nMoeRows * nbMoe) moeXd.resize((NnSize)nMoeRows * nbMoe);
+    if ((mwt == F_MXFP4 || mwt == F_Q40) && moeXb.size() < (NnSize)nMoeRows * nbMoe)
+        moeXb.resize((NnSize)nMoeRows * nbMoe);
+    for (NnUint y = 0u; y < batchSize; y++) {
+        for (NnUint e = 0u; e < nActive; e++) {
+            const NnUint idx = y * nActive + e;
+            const NnBlockQ80 *x0 = (const NnBlockQ80 *)cm.input[e * cm.inputSize.y + y];
+            float *xd = moeXd.data() + (NnSize)idx * nbMoe;
+            int32_t *xb = (mwt == F_MXFP4 || mwt == F_Q40) ? (moeXb.data() + (NnSize)idx * nbMoe) : nullptr;
+            for (NnUint j = 0u; j < nbMoe; j++) {
+                xd[j] = CONVERT_F16_TO_F32(x0[j].d);
+                if (mwt == F_MXFP4) xb[j] = nnQ80BlockSum12_avx2(&x0[j]);
+                else if (mwt == F_Q40) xb[j] = nnQ80BlockSum8_avx2(&x0[j]);
+            }
+        }
+    }
+
+    struct MoeItem { NnUint ex; NnUint localY; NnUint flatIdx; float weight; const NnBlockQ80 *x; };
+    static thread_local std::vector<MoeItem> items;
+    static thread_local std::vector<NnUint> segStart;
+
+    float acc[16][32];
+    float tmp[16][32];
+    const NnBlockQ80 *xs[16];
+    const float *xds[16];
+    const int32_t *xbs[16];
+    float *outs[16];
+
+    for (NnUint b0 = 0u; b0 < batchSize; b0 += 16u) {
+        const NnUint M = std::min(16u, batchSize - b0);
+        // Group identical experts within this batch chunk [b0, b0 + M)
+        items.clear();
+        for (NnUint m = 0u; m < M; m++) {
+            const NnUint y = b0 + m;
+            for (NnUint e = 0u; e < nActive; e++) {
+                const NnUint ex = (NnUint)activeIdx[y * nActive + e];
+                const float w = (scales != nullptr) ? scales[e * csum.nBatches + y] : 1.0f;
+                items.push_back(MoeItem{
+                    ex, m, y * nActive + e, w,
+                    (const NnBlockQ80 *)cm.input[e * cm.inputSize.y + y]
+                });
+            }
+        }
+        std::stable_sort(items.begin(), items.end(), [](const MoeItem &a, const MoeItem &b) { return a.ex < b.ex; });
+        segStart.clear();
+        for (NnUint i = 0u; i < (NnUint)items.size(); i++) {
+            if (i == 0u || items[i].ex != items[i - 1u].ex) segStart.push_back(i);
+        }
+        const NnUint nSegs = (NnUint)segStart.size();
+
+        const NnBlockQ80 *shXs[16];
+        const float *shXds[16];
+        const int32_t *shXbs[16];
+        for (NnUint m = 0u; m < M; m++) {
+            shXs[m] = (const NnBlockQ80 *)cs.input[b0 + m];
+            shXds[m] = shXd.data() + (NnSize)(b0 + m) * nbSh;
+            if (swt == F_Q40) shXbs[m] = shXb.data() + (NnSize)(b0 + m) * nbSh;
+        }
+
+        for (NnUint r = relStart; r < relEnd; r++) {
+            const NnUint bo = blockStart + r;
+            const NnUint g0 = bo * 4u;
+
+            // 1. Shared expert W2 directly initializes acc[0..M-1][0..31]
+            if (swt == F_Q40) {
+                const NnBlockQ40x8 *w = (const NnBlockQ40x8 *)cs.weight;
+                for (NnUint gg = 0u; gg < 4u; gg++) {
+                    for (NnUint m = 0u; m < M; m++) outs[m] = &acc[m][gg * 8u];
+                    nnMatmulRepackedMultiPre_Q80_Q40x8_F32(w + (NnSize)(g0 + gg) * nbSh, nbSh, shXs, shXds, shXbs, outs, M);
+                }
+            } else {
+                const NnBlockQ80x8 *w = (const NnBlockQ80x8 *)cs.weight;
+                for (NnUint gg = 0u; gg < 4u; gg++) {
+                    for (NnUint m = 0u; m < M; m++) outs[m] = &acc[m][gg * 8u];
+                    nnMatmulRepackedMultiPre_Q80_Q80x8_F32(w + (NnSize)(g0 + gg) * nbSh, nbSh, shXs, shXds, outs, M);
+                }
+            }
+
+            // 2. Routed MoE W2 grouped by unique expert, weighted-accumulated into L1 acc[][]
+            for (NnUint sIdx = 0u; sIdx < nSegs; sIdx++) {
+                const NnUint beg = segStart[sIdx];
+                const NnUint end = (sIdx + 1u < nSegs) ? segStart[sIdx + 1u] : (NnUint)items.size();
+                const NnUint ex = items[beg].ex;
+                for (NnUint p = beg; p < end; p += 16u) {
+                    const NnUint Me = std::min(16u, end - p);
+                    for (NnUint m = 0u; m < Me; m++) {
+                        xs[m] = items[p + m].x;
+                        xds[m] = moeXd.data() + (NnSize)items[p + m].flatIdx * nbMoe;
+                        if (mwt == F_MXFP4 || mwt == F_Q40)
+                            xbs[m] = moeXb.data() + (NnSize)items[p + m].flatIdx * nbMoe;
+                    }
+                    if (mwt == F_MXFP4) {
+                        const NnBlockMXFP4x8 *w = (const NnBlockMXFP4x8 *)&cm.weight[(NnSize)ex * cm.weightSize.nBytesXY];
+                        for (NnUint gg = 0u; gg < 4u; gg++) {
+                            for (NnUint m = 0u; m < Me; m++) outs[m] = &tmp[m][gg * 8u];
+                            nnMatmulRepackedMultiPre_Q80_MXFP4x8_F32(w + (NnSize)(g0 + gg) * nbMoe, nbMoe, xs, xds, xbs, outs, Me);
+                        }
+                    } else if (mwt == F_Q40) {
+                        const NnBlockQ40x8 *w = (const NnBlockQ40x8 *)&cm.weight[(NnSize)ex * cm.weightSize.nBytesXY];
+                        for (NnUint gg = 0u; gg < 4u; gg++) {
+                            for (NnUint m = 0u; m < Me; m++) outs[m] = &tmp[m][gg * 8u];
+                            nnMatmulRepackedMultiPre_Q80_Q40x8_F32(w + (NnSize)(g0 + gg) * nbMoe, nbMoe, xs, xds, xbs, outs, Me);
+                        }
+                    } else {
+                        const NnBlockQ80x8 *w = (const NnBlockQ80x8 *)&cm.weight[(NnSize)ex * cm.weightSize.nBytesXY];
+                        for (NnUint gg = 0u; gg < 4u; gg++) {
+                            for (NnUint m = 0u; m < Me; m++) outs[m] = &tmp[m][gg * 8u];
+                            nnMatmulRepackedMultiPre_Q80_Q80x8_F32(w + (NnSize)(g0 + gg) * nbMoe, nbMoe, xs, xds, outs, Me);
+                        }
+                    }
+                    for (NnUint m = 0u; m < Me; m++) {
+                        float *dstRow = acc[items[p + m].localY];
+                        const __m256 wv = _mm256_set1_ps(items[p + m].weight);
+                        _mm256_storeu_ps(dstRow + 0,  _mm256_fmadd_ps(_mm256_loadu_ps(tmp[m] + 0),  wv, _mm256_loadu_ps(dstRow + 0)));
+                        _mm256_storeu_ps(dstRow + 8,  _mm256_fmadd_ps(_mm256_loadu_ps(tmp[m] + 8),  wv, _mm256_loadu_ps(dstRow + 8)));
+                        _mm256_storeu_ps(dstRow + 16, _mm256_fmadd_ps(_mm256_loadu_ps(tmp[m] + 16), wv, _mm256_loadu_ps(dstRow + 16)));
+                        _mm256_storeu_ps(dstRow + 24, _mm256_fmadd_ps(_mm256_loadu_ps(tmp[m] + 24), wv, _mm256_loadu_ps(dstRow + 24)));
+                    }
+                }
+            }
+
+            // 3. Quantize L1 acc[][] directly into zSyncPipe slice Q80 blocks!
+            for (NnUint m = 0u; m < M; m++) {
+                NnBlockQ80 *dst = (NnBlockQ80 *)cc.output[b0 + m];
+                quantizeBlockQ80_avx2(acc[m], &dst[bo]);
+            }
+        }
+    }
+    return true;
+#else
+    (void)contexts; (void)nThreads; (void)threadIndex; (void)batchSize; (void)blockStart; (void)blockCount;
+    return false;
+#endif
+}
+
 struct Dsv41OpsRegistrar {
     Dsv41OpsRegistrar() {
         registerCpuOp(OP_DSV4_HC_FLAT_NORM, F32_F32_F32, initDsv4HcFlatNormForward, dsv4HcFlatNormForward_F32_F32);
@@ -2423,6 +2759,8 @@ struct Dsv41OpsRegistrar {
         registerCpuOp(OP_DSV4_DSA_INDEX_K_WRITE, F32_F32_F32, initDsv4DsaIndexKWriteForward, dsv4DsaIndexKWriteForward_F32_F32_F32);
         registerCpuOp(OP_DSV4_DSA_INDEX, F32_F32_F32, initDsv4DsaIndexForward, dsv4DsaIndexForward_F32_F32);
         registerCpuFusionDsv4W13ClampQ80(dsv4FusedW13ClampQ80);
+        registerCpuFusionDsv4WoBCast(dsv4CanFuseWoBCast, dsv4FusedWoBCastRange);
+        registerCpuFusionDsv4FfnW2Cast(dsv4CanFuseFfnW2Cast, dsv4FusedFfnW2CastRange);
         registerCpuDsv4EngramPreload(dsv4EngramPreloadRam);
     }
 };

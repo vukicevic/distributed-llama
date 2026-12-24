@@ -353,6 +353,18 @@ bool NnCpuDeviceSegment::forwardMoeMergeAddCast(NnUint opIndex, NnUint nThreads,
 bool NnCpuDeviceSegment::forwardDsv4W13ClampQ80(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize) {
     return fusedDsv4W13ClampQ80(&opContexts[opIndex], nThreads, threadIndex, batchSize);
 }
+bool NnCpuDeviceSegment::canFuseDsv4WoBCast(NnUint opIndex) {
+    return ::canFuseDsv4WoBCast(&opContexts[opIndex]);
+}
+bool NnCpuDeviceSegment::forwardDsv4WoBCastRange(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnUint blockStart, NnUint blockCount) {
+    return fusedDsv4WoBCastRange(&opContexts[opIndex], nThreads, threadIndex, batchSize, blockStart, blockCount);
+}
+bool NnCpuDeviceSegment::canFuseDsv4FfnW2Cast(NnUint opIndex) {
+    return ::canFuseDsv4FfnW2Cast(&opContexts[opIndex]);
+}
+bool NnCpuDeviceSegment::forwardDsv4FfnW2CastRange(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnUint blockStart, NnUint blockCount) {
+    return fusedDsv4FfnW2CastRange(&opContexts[opIndex], nThreads, threadIndex, batchSize, blockStart, blockCount);
+}
 
 void NnCpuDeviceSegment::afterForward(NnUint opIndex, NnUint batchSize) {
     if (dumpFile != nullptr)

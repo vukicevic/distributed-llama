@@ -927,16 +927,17 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
                 size3D(et, h->nExperts, g.moeW3Slice.n, g.moeW3Slice.d0), moeMatmul);
             ff.addOp(OP_DSV4_SWIGLU_CLAMP, "block_moe_act", il, BUF(moeDBuf), BUF(moeDQBuf),
                 size0(), NnDsv4SwigluClampOpConfig{ moeLBuf, h->swigluLimit });
-            ff.addOp(OP_MATMUL, "block_moe_w2", il, BUF(moeDQBuf), BUF(moeOutBuf),
-                size3D(et, h->nExperts, g.moeW2Slice.n0, g.moeW2Slice.d), moeMatmul);
-
-            // Shared expert — executor fuses [w1, w3, SWIGLU_CLAMP_Q80] into 1 L1-hot pass!
+            // Shared expert [w1, w3, act] placed before moe_w2 so [moe_w2, sh_w2, moe_sum, sh_add, cast, SYNC]
+            // are strictly consecutive for L1-hot fused W2+Cast + split-half compute-comm overlap!
             ff.addOp(OP_MATMUL, "block_sh_w1", il, BUF(curQBuf), BUF(shDBuf),
                 size2D(g.mainDenseWt, g.mainShW1Slice.n, g.mainShW1Slice.d0), plainMatmul);
             ff.addOp(OP_MATMUL, "block_sh_w3", il, BUF(curQBuf), BUF(shLBuf),
                 size2D(g.mainDenseWt, g.mainShW3Slice.n, g.mainShW3Slice.d0), plainMatmul);
             ff.addOp(OP_DSV4_SWIGLU_CLAMP, "block_sh_act", il, BUF(shDBuf), BUF(shDQBuf),
                 size0(), NnDsv4SwigluClampOpConfig{ shLBuf, h->swigluLimit });
+
+            ff.addOp(OP_MATMUL, "block_moe_w2", il, BUF(moeDQBuf), BUF(moeOutBuf),
+                size3D(et, h->nExperts, g.moeW2Slice.n0, g.moeW2Slice.d), moeMatmul);
             ff.addOp(OP_MATMUL, "block_sh_w2", il, BUF(shDQBuf), BUF(shOutBuf),
                 size2D(g.mainDenseWt, g.mainShW2Slice.n0, g.mainShW2Slice.d), plainMatmul);
 
