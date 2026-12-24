@@ -840,12 +840,13 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
             ff.addOp(OP_DSV4_HC_MIXES, "block_hc_ffn_mixes", il, BUF(hcResBuf), BUF(ffnMixBuf),
                 g.hcMixesWeightSize, NnDsv4HcMixesOpConfig{ hc, h->hcSinkhornIters, h->normEpsilon, h->hcEpsilon });
 
-            // Fused FFN pre-collapse + RMSNorm + Q80 cast (also writes F32 curBuf for router!)
+            const bool routerQ80 = (std::getenv("DLLAMA_ROUTER_Q80") != nullptr && std::getenv("DLLAMA_ROUTER_Q80")[0] == '1');
+            // Fused FFN pre-collapse + RMSNorm + Q80 cast (skips F32 curBuf write when DLLAMA_ROUTER_Q80=1)
             ff.addOp(OP_DSV4_HC_PRE_NORM_CAST, "block_ffn_norm", il, BUF(hcResBuf), BUF(curQBuf),
-                g.rmsNormSize, NnDsv4HcPreNormCastOpConfig{ attnMixBuf, curBuf, hc, 0u, h->normEpsilon });
+                g.rmsNormSize, NnDsv4HcPreNormCastOpConfig{ attnMixBuf, routerQ80 ? ~0u : curBuf, hc, 0u, h->normEpsilon });
 
-            // Router (F32 matmul + sqrtsoftplus + bias + top-6 + norm * 1.5)
-            ff.addOp(OP_MATMUL, "block_moe_gate", il, BUF(curBuf), BUF(moeLogitsBuf), g.moeGateSize, plainMatmul);
+            // Router (Q80x8 repacked AVX2 MultiPre when DLLAMA_ROUTER_Q80=1, else F32)
+            ff.addOp(OP_MATMUL, "block_moe_gate", il, routerQ80 ? BUF(curQBuf) : BUF(curBuf), BUF(moeLogitsBuf), g.moeGateSize, plainMatmul);
             ff.addOp(OP_DSV4_MOE_GATE, "block_moe_bias", il, BUF(moeLogitsBuf), BUF(moeWeightBuf),
                 g.moeBiasSize, NnDsv4MoeGateOpConfig{ h->nActiveExperts, moeIdxBuf, 1u, h->routedScale, h->normEpsilon });
 
@@ -923,8 +924,9 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
             size0(), NnDsv4HcPostOpConfig{ hcResBuf, ffnMixBuf, hc });
         end.addOp(OP_DSV4_HC_PRE_NORM_CAST, "final_norm", 0u, BUF(hcResBuf), BUF(curQBuf),
             g.rmsNormSize, NnDsv4HcPreNormCastOpConfig{ ffnMixBuf, ~0u, hc, 0u, h->normEpsilon });
+        const NnMatmulOpConfig logitsMatmul{ 0u, 0u, 0u, BATCH_MODE_SPEC_OR_LAST };
         end.addOp(OP_MATMUL, "final_logits", 0u, BUF(curQBuf), BUF(logitsSliceBuf),
-            size2D(wt, g.wclsSlice.n, g.wclsSlice.d0), plainMatmul);
+            size2D(wt, g.wclsSlice.n, g.wclsSlice.d0), logitsMatmul);
         end.addOp(OP_CAST, "final_cast_logits", 0u, BUF(logitsSliceBuf),
             pointerBatchedSliceConfig(SRC_PIPE, g.outputPipeIndex), size0(), NnCastOpCodeConfig{});
         end.addSync(g.outputPipeIndex, SYNC_NODE_SLICES_EXCEPT_ROOT);
@@ -1004,10 +1006,11 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
                     size0(), NnDsv4HcPostOpConfig{ hcResBuf, attnMixBuf, hc });
                 dFf.addOp(OP_DSV4_HC_MIXES, "dspark_hc_ffn_mixes", dl, BUF(hcResBuf), BUF(ffnMixBuf),
                     g.hcMixesWeightSize, NnDsv4HcMixesOpConfig{ hc, h->hcSinkhornIters, h->normEpsilon, h->hcEpsilon });
+                const bool dRouterQ80 = (std::getenv("DLLAMA_ROUTER_Q80") != nullptr && std::getenv("DLLAMA_ROUTER_Q80")[0] == '1');
                 dFf.addOp(OP_DSV4_HC_PRE_NORM_CAST, "dspark_ffn_norm", dl, BUF(hcResBuf), BUF(curQBuf),
-                    g.rmsNormSize, NnDsv4HcPreNormCastOpConfig{ attnMixBuf, curBuf, hc, 0u, h->normEpsilon });
+                    g.rmsNormSize, NnDsv4HcPreNormCastOpConfig{ attnMixBuf, dRouterQ80 ? ~0u : curBuf, hc, 0u, h->normEpsilon });
 
-                dFf.addOp(OP_MATMUL, "dspark_moe_gate", dl, BUF(curBuf), BUF(dsparkMoeLogitsBuf), g.dsparkMoeGateSize, plainMatmul);
+                dFf.addOp(OP_MATMUL, "dspark_moe_gate", dl, dRouterQ80 ? BUF(curQBuf) : BUF(curBuf), BUF(dsparkMoeLogitsBuf), g.dsparkMoeGateSize, plainMatmul);
                 dFf.addOp(OP_DSV4_MOE_GATE, "dspark_moe_bias", dl, BUF(dsparkMoeLogitsBuf), BUF(dsparkMoeWeightBuf),
                     g.dsparkMoeBiasSize, NnDsv4MoeGateOpConfig{ h->dsparkNActiveExperts, dsparkMoeIdxBuf, 1u, h->dsparkRoutedScale, h->normEpsilon });
 

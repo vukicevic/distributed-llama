@@ -184,6 +184,7 @@ enum NnAttentionMask {
 enum NnBatchMode {
     BATCH_MODE_ALL = 0,
     BATCH_MODE_LAST = 1,
+    BATCH_MODE_SPEC_OR_LAST = 2, // all rows for spec-verify (<=8), last row only for large prefill batches
 };
 
 typedef struct {
@@ -193,6 +194,8 @@ typedef struct {
 
 inline NnBatchRange getBatchRange(NnUint batchSize, NnBatchMode batchMode) {
     if (batchMode == BATCH_MODE_LAST && batchSize > 0u)
+        return {batchSize - 1u, batchSize};
+    if (batchMode == BATCH_MODE_SPEC_OR_LAST && batchSize > 8u)
         return {batchSize - 1u, batchSize};
     return {0u, batchSize};
 }

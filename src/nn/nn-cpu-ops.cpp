@@ -2083,6 +2083,34 @@ void repackWeightIfPossible(NnCpuOpContext *context) {
         context->weightRepacked = true;
         return;
     }
+    if (context->weightSize.floatType == F_32 && context->weightSize.z == 1u) {
+        const NnUint n = context->weightSize.y;
+        const NnUint nBlocks = n / Q80_BLOCK_SIZE;
+        if (n % Q80_BLOCK_SIZE != 0u || context->weightSize.nBytesXY != (NnSize)d * n * sizeof(float))
+            return;
+        const float *src = (const float *)context->weight;
+        NnBlockQ80x8 *outBase = (NnBlockQ80x8 *)context->weight;
+        std::vector<NnBlockQ80> tmp((NnSize)8u * nBlocks);
+        for (NnUint g = 0u; g < d / 8u; g++) {
+            for (NnUint r = 0u; r < 8u; r++)
+                quantizeF32toQ80(&src[(NnSize)(g * 8u + r) * n], &tmp[(NnSize)r * nBlocks], n, 1u, 0u);
+            NnBlockQ80x8 *out = outBase + (NnSize)g * nBlocks;
+            for (NnUint j = 0u; j < nBlocks; j++) {
+                NnBlockQ80x8 b;
+                for (NnUint r = 0u; r < 8u; r++)
+                    b.d[r] = tmp[(NnSize)r * nBlocks + j].d;
+                for (NnUint c = 0u; c < 8u; c++) {
+                    for (NnUint r = 0u; r < 8u; r++) {
+                        std::memcpy(&b.qs[c * 32u + r * 4u], &tmp[(NnSize)r * nBlocks + j].qs[c * 4u], 4u);
+                    }
+                }
+                std::memcpy(&out[j], &b, sizeof(b));
+            }
+        }
+        context->weightQ80 = true;
+        context->weightRepacked = true;
+        return;
+    }
 #else
     (void)context;
 #endif
@@ -2271,54 +2299,57 @@ static void matmulForward_Q80_Q40_F32(NnUint nThreads, NnUint threadIndex, NnUin
         // so small per-node expert slices do not leave most threads idle at the next barrier.
         const NnUint nGroups = context->weightSize.x / 8u;
         const NnUint nRows = batchRange.end - batchRange.begin;
-        if (nRows > 1u && config->nActiveExperts == 0u && nRows <= 16u && !std::getenv("DLLAMA_NO_BATCH_GEMM")) {
-            // Fast dense multi-row path (speculative verification / short prompt): zero sorting, precompute xd/xbias once
+        if (nRows > 1u && config->nActiveExperts == 0u && !std::getenv("DLLAMA_NO_BATCH_GEMM")) {
+            // Fast dense multi-row path (speculative verification & prompt prefill): precompute xd/xbias once,
+            // reuse every L2-hot weight group wBase[g] across all 16-row chunks.
             const NnUint nb = context->weightSize.y / Q80_BLOCK_SIZE;
             SPLIT_THREADS(gStart, gEnd, nGroups, nThreads, threadIndex);
             if (gStart >= gEnd) return;
-            const NnBlockQ80 *xs[16];
-            float *outBase[16];
-            float xdBuf[16 * 512];
-            int32_t xbBuf[16 * 512];
-            std::vector<float> xdVec;
-            std::vector<int32_t> xbVec;
-            float *xdMem = xdBuf;
-            int32_t *xbMem = xbBuf;
-            if (nb > 512u) {
-                xdVec.resize((NnSize)nRows * nb);
-                xbVec.resize((NnSize)nRows * nb);
-                xdMem = xdVec.data();
-                xbMem = xbVec.data();
-            }
-            const float *xds[16];
-            const int32_t *xbs[16];
+            static thread_local std::vector<const NnBlockQ80 *> xsAll;
+            static thread_local std::vector<float *> outBaseAll;
+            static thread_local std::vector<float> xdVec;
+            static thread_local std::vector<int32_t> xbVec;
+            xsAll.resize(nRows);
+            outBaseAll.resize(nRows);
+            xdVec.resize((NnSize)nRows * nb);
+            xbVec.resize((NnSize)nRows * nb);
             for (NnUint m = 0u; m < nRows; m++) {
                 const NnUint y = batchRange.begin + m;
-                xs[m] = (const NnBlockQ80 *)context->input[y];
-                outBase[m] = (float *)context->output[y];
-                float *d = xdMem + (NnSize)m * nb;
-                int32_t *bi = xbMem + (NnSize)m * nb;
+                xsAll[m] = (const NnBlockQ80 *)context->input[y];
+                outBaseAll[m] = (float *)context->output[y];
+                float *d = xdVec.data() + (NnSize)m * nb;
+                int32_t *bi = xbVec.data() + (NnSize)m * nb;
                 for (NnUint j = 0u; j < nb; j++) {
-                    d[j] = CONVERT_F16_TO_F32(xs[m][j].d);
-                    bi[j] = q80BlockSum8_avx2(&xs[m][j]);
+                    d[j] = CONVERT_F16_TO_F32(xsAll[m][j].d);
+                    bi[j] = q80BlockSum8_avx2(&xsAll[m][j]);
                 }
-                xds[m] = d;
-                xbs[m] = bi;
             }
             const NnBlockQ40x8 *wBase = (const NnBlockQ40x8 *)context->weight;
+            const float *xds[16];
+            const int32_t *xbs[16];
             float *outs[16];
             for (NnUint g = gStart; g < gEnd; g++) {
-                for (NnUint m = 0u; m < nRows; m++) outs[m] = outBase[m] + (NnSize)g * 8u;
-                matmulRepackedMultiPre_Q80_Q40x8_F32(wBase + (NnSize)g * nb, nb, xs, xds, xbs, outs, nRows);
+                const NnBlockQ40x8 *wg = wBase + (NnSize)g * nb;
+                for (NnUint r0 = 0u; r0 < nRows; r0 += 16u) {
+                    const NnUint M = std::min(16u, nRows - r0);
+                    for (NnUint m = 0u; m < M; m++) {
+                        xds[m] = xdVec.data() + (NnSize)(r0 + m) * nb;
+                        xbs[m] = xbVec.data() + (NnSize)(r0 + m) * nb;
+                        outs[m] = outBaseAll[r0 + m] + (NnSize)g * 8u;
+                    }
+                    matmulRepackedMultiPre_Q80_Q40x8_F32(wg, nb, &xsAll[r0], xds, xbs, outs, M);
+                }
             }
             return;
         }
         if (nRows > 1u && !std::getenv("DLLAMA_NO_BATCH_GEMM")) {
-            // Several rows (speculative verify or prompt): group (row, slot) pairs by expert so every weight
-            // group is unpacked once per batch instead of once per row.
+            // Several rows (speculative verify or prompt): group (row, slot) pairs by expert and precompute
+            // xd/xbias once per touched item instead of repeating inside every weight group.
             struct Item { NnUint expert; const NnBlockQ80 *x; float *out; };
             static thread_local std::vector<Item> items;
             static thread_local std::vector<NnUint> segStart;
+            static thread_local std::vector<float> xdVec;
+            static thread_local std::vector<int32_t> xbVec;
             items.clear();
             for (NnUint y = batchRange.begin; y < batchRange.end; y++)
                 for (NnUint e = 0; e < nActiveExpertsOr1; e++) {
@@ -2334,8 +2365,25 @@ static void matmulForward_Q80_Q40_F32(NnUint nThreads, NnUint threadIndex, NnUin
             segStart.push_back((NnUint)items.size());
             const NnUint nSeg = (NnUint)segStart.size() - 1u;
             SPLIT_THREADS(uStart, uEnd, nSeg * nGroups, nThreads, threadIndex);
+            if (uStart >= uEnd) return;
             const NnUint nb = context->weightSize.y / Q80_BLOCK_SIZE;
+            const NnUint iStart = segStart[uStart / nGroups];
+            const NnUint iEnd = segStart[(uEnd - 1u) / nGroups + 1u];
+            const NnUint nTouch = iEnd - iStart;
+            xdVec.resize((NnSize)nTouch * nb);
+            xbVec.resize((NnSize)nTouch * nb);
+            for (NnUint idx = 0u; idx < nTouch; idx++) {
+                const NnBlockQ80 *x = items[iStart + idx].x;
+                float *d = xdVec.data() + (NnSize)idx * nb;
+                int32_t *bi = xbVec.data() + (NnSize)idx * nb;
+                for (NnUint j = 0u; j < nb; j++) {
+                    d[j] = CONVERT_F16_TO_F32(x[j].d);
+                    bi[j] = q80BlockSum8_avx2(&x[j]);
+                }
+            }
             const NnBlockQ80 *xs[16];
+            const float *xds[16];
+            const int32_t *xbs[16];
             float *outs[16];
             for (NnUint u = uStart; u < uEnd; u++) {
                 const NnUint s = u / nGroups, g = u % nGroups;
@@ -2345,9 +2393,11 @@ static void matmulForward_Q80_Q40_F32(NnUint nThreads, NnUint threadIndex, NnUin
                     NnUint M = 0;
                     for (; M < 16u && i < segStart[s + 1]; M++, i++) {
                         xs[M] = items[i].x;
+                        xds[M] = xdVec.data() + (NnSize)(i - iStart) * nb;
+                        xbs[M] = xbVec.data() + (NnSize)(i - iStart) * nb;
                         outs[M] = items[i].out + (NnSize)g * 8u;
                     }
-                    matmulRepackedMulti_Q80_Q40x8_F32(w, nb, xs, outs, M);
+                    matmulRepackedMultiPre_Q80_Q40x8_F32(w, nb, xs, xds, xbs, outs, M);
                 }
             }
             return;
@@ -2780,43 +2830,44 @@ static void matmulForward_Q80_MXFP4_F32(NnUint nThreads, NnUint threadIndex, NnU
     if (context->weightRepacked) {
         const NnUint nGroups = context->weightSize.x / 8u;
         const NnUint nRows = batchRange.end - batchRange.begin;
-        if (config->nActiveExperts == 0u && nRows > 1u && nRows <= 16u && !std::getenv("DLLAMA_NO_BATCH_GEMM")) {
+        if (config->nActiveExperts == 0u && nRows > 1u && !std::getenv("DLLAMA_NO_BATCH_GEMM")) {
             SPLIT_THREADS(gStart, gEnd, nGroups, nThreads, threadIndex);
+            if (gStart >= gEnd) return;
             const NnUint nb = context->weightSize.y / MXFP4_BLOCK_SIZE;
-            const NnBlockQ80 *xs[16];
-            float *outBase[16];
-            float xdBuf[16 * 256];
-            int32_t xbBuf[16 * 256];
-            std::vector<float> xdVec;
-            std::vector<int32_t> xbVec;
-            float *xdMem = xdBuf;
-            int32_t *xbMem = xbBuf;
-            if (nb > 256u) {
-                xdVec.resize((NnSize)nRows * nb);
-                xbVec.resize((NnSize)nRows * nb);
-                xdMem = xdVec.data();
-                xbMem = xbVec.data();
-            }
-            const float *xds[16];
-            const int32_t *xbs[16];
+            static thread_local std::vector<const NnBlockQ80 *> xsAll;
+            static thread_local std::vector<float *> outBaseAll;
+            static thread_local std::vector<float> xdVec;
+            static thread_local std::vector<int32_t> xbVec;
+            xsAll.resize(nRows);
+            outBaseAll.resize(nRows);
+            xdVec.resize((NnSize)nRows * nb);
+            xbVec.resize((NnSize)nRows * nb);
             for (NnUint m = 0u; m < nRows; m++) {
                 const NnUint y = batchRange.begin + m;
-                xs[m] = (const NnBlockQ80 *)context->input[y];
-                outBase[m] = (float *)context->output[y];
-                float *d = xdMem + (NnSize)m * nb;
-                int32_t *bi = xbMem + (NnSize)m * nb;
+                xsAll[m] = (const NnBlockQ80 *)context->input[y];
+                outBaseAll[m] = (float *)context->output[y];
+                float *d = xdVec.data() + (NnSize)m * nb;
+                int32_t *bi = xbVec.data() + (NnSize)m * nb;
                 for (NnUint j = 0u; j < nb; j++) {
-                    d[j] = CONVERT_F16_TO_F32(xs[m][j].d);
-                    bi[j] = q80BlockSum12_avx2(&xs[m][j]);
+                    d[j] = CONVERT_F16_TO_F32(xsAll[m][j].d);
+                    bi[j] = q80BlockSum12_avx2(&xsAll[m][j]);
                 }
-                xds[m] = d;
-                xbs[m] = bi;
             }
             const NnBlockMXFP4x8 *wBase = (const NnBlockMXFP4x8 *)context->weight;
+            const float *xds[16];
+            const int32_t *xbs[16];
             float *outs[16];
             for (NnUint g = gStart; g < gEnd; g++) {
-                for (NnUint m = 0u; m < nRows; m++) outs[m] = outBase[m] + (NnSize)g * 8u;
-                matmulRepackedMultiPre_Q80_MXFP4x8_F32(wBase + (NnSize)g * nb, nb, xs, xds, xbs, outs, nRows);
+                const NnBlockMXFP4x8 *wg = wBase + (NnSize)g * nb;
+                for (NnUint r0 = 0u; r0 < nRows; r0 += 16u) {
+                    const NnUint M = std::min(16u, nRows - r0);
+                    for (NnUint m = 0u; m < M; m++) {
+                        xds[m] = xdVec.data() + (NnSize)(r0 + m) * nb;
+                        xbs[m] = xbVec.data() + (NnSize)(r0 + m) * nb;
+                        outs[m] = outBaseAll[r0 + m] + (NnSize)g * 8u;
+                    }
+                    matmulRepackedMultiPre_Q80_MXFP4x8_F32(wg, nb, &xsAll[r0], xds, xbs, outs, M);
+                }
             }
             return;
         }
@@ -2824,6 +2875,8 @@ static void matmulForward_Q80_MXFP4_F32(NnUint nThreads, NnUint threadIndex, NnU
             struct Item { NnUint expert; const NnBlockQ80 *x; float *out; };
             static thread_local std::vector<Item> items;
             static thread_local std::vector<NnUint> segStart;
+            static thread_local std::vector<float> xdVec;
+            static thread_local std::vector<int32_t> xbVec;
             items.clear();
             for (NnUint y = batchRange.begin; y < batchRange.end; y++)
                 for (NnUint e = 0u; e < nActiveExpertsOr1; e++) {
@@ -2839,8 +2892,25 @@ static void matmulForward_Q80_MXFP4_F32(NnUint nThreads, NnUint threadIndex, NnU
             segStart.push_back((NnUint)items.size());
             const NnUint nSeg = (NnUint)segStart.size() - 1u;
             SPLIT_THREADS(uStart, uEnd, nSeg * nGroups, nThreads, threadIndex);
+            if (uStart >= uEnd) return;
             const NnUint nb = context->weightSize.y / MXFP4_BLOCK_SIZE;
+            const NnUint iStart = segStart[uStart / nGroups];
+            const NnUint iEnd = segStart[(uEnd - 1u) / nGroups + 1u];
+            const NnUint nTouch = iEnd - iStart;
+            xdVec.resize((NnSize)nTouch * nb);
+            xbVec.resize((NnSize)nTouch * nb);
+            for (NnUint idx = 0u; idx < nTouch; idx++) {
+                const NnBlockQ80 *x = items[iStart + idx].x;
+                float *d = xdVec.data() + (NnSize)idx * nb;
+                int32_t *bi = xbVec.data() + (NnSize)idx * nb;
+                for (NnUint j = 0u; j < nb; j++) {
+                    d[j] = CONVERT_F16_TO_F32(x[j].d);
+                    bi[j] = q80BlockSum12_avx2(&x[j]);
+                }
+            }
             const NnBlockQ80 *xs[16];
+            const float *xds[16];
+            const int32_t *xbs[16];
             float *outs[16];
             for (NnUint u = uStart; u < uEnd; u++) {
                 const NnUint s = u / nGroups, g = u % nGroups;
@@ -2850,9 +2920,11 @@ static void matmulForward_Q80_MXFP4_F32(NnUint nThreads, NnUint threadIndex, NnU
                     NnUint M = 0u;
                     for (; M < 16u && i < segStart[s + 1u]; M++, i++) {
                         xs[M] = items[i].x;
+                        xds[M] = xdVec.data() + (NnSize)(i - iStart) * nb;
+                        xbs[M] = xbVec.data() + (NnSize)(i - iStart) * nb;
                         outs[M] = items[i].out + (NnSize)g * 8u;
                     }
-                    matmulRepackedMulti_Q80_MXFP4x8_F32(w, nb, xs, outs, M);
+                    matmulRepackedMultiPre_Q80_MXFP4x8_F32(w, nb, xs, xds, xbs, outs, M);
                 }
             }
             return;
@@ -2926,33 +2998,37 @@ static void matmulForward_Q80_Q80_F32(NnUint nThreads, NnUint threadIndex, NnUin
     if (context->weightRepacked) {
         const NnUint nGroups = context->weightSize.x / 8u;
         const NnUint nRows = batchRange.end - batchRange.begin;
-        if (config->nActiveExperts == 0u && nRows > 1u && nRows <= 16u && !std::getenv("DLLAMA_NO_BATCH_GEMM")) {
+        if (config->nActiveExperts == 0u && nRows > 1u && !std::getenv("DLLAMA_NO_BATCH_GEMM")) {
             SPLIT_THREADS(gStart, gEnd, nGroups, nThreads, threadIndex);
+            if (gStart >= gEnd) return;
             const NnUint nb = context->weightSize.y / Q80_BLOCK_SIZE;
-            const NnBlockQ80 *xs[16];
-            float *outBase[16];
-            float xdBuf[16 * 256];
-            std::vector<float> xdVec;
-            float *xdMem = xdBuf;
-            if (nb > 256u) {
-                xdVec.resize((NnSize)nRows * nb);
-                xdMem = xdVec.data();
-            }
-            const float *xds[16];
+            static thread_local std::vector<const NnBlockQ80 *> xsAll;
+            static thread_local std::vector<float *> outBaseAll;
+            static thread_local std::vector<float> xdVec;
+            xsAll.resize(nRows);
+            outBaseAll.resize(nRows);
+            xdVec.resize((NnSize)nRows * nb);
             for (NnUint m = 0u; m < nRows; m++) {
                 const NnUint y = batchRange.begin + m;
-                xs[m] = (const NnBlockQ80 *)context->input[y];
-                outBase[m] = (float *)context->output[y];
-                float *d = xdMem + (NnSize)m * nb;
+                xsAll[m] = (const NnBlockQ80 *)context->input[y];
+                outBaseAll[m] = (float *)context->output[y];
+                float *d = xdVec.data() + (NnSize)m * nb;
                 for (NnUint j = 0u; j < nb; j++)
-                    d[j] = CONVERT_F16_TO_F32(xs[m][j].d);
-                xds[m] = d;
+                    d[j] = CONVERT_F16_TO_F32(xsAll[m][j].d);
             }
             const NnBlockQ80x8 *wBase = (const NnBlockQ80x8 *)context->weight;
+            const float *xds[16];
             float *outs[16];
             for (NnUint g = gStart; g < gEnd; g++) {
-                for (NnUint m = 0u; m < nRows; m++) outs[m] = outBase[m] + (NnSize)g * 8u;
-                matmulRepackedMultiPre_Q80_Q80x8_F32(wBase + (NnSize)g * nb, nb, xs, xds, outs, nRows);
+                const NnBlockQ80x8 *wg = wBase + (NnSize)g * nb;
+                for (NnUint r0 = 0u; r0 < nRows; r0 += 16u) {
+                    const NnUint M = std::min(16u, nRows - r0);
+                    for (NnUint m = 0u; m < M; m++) {
+                        xds[m] = xdVec.data() + (NnSize)(r0 + m) * nb;
+                        outs[m] = outBaseAll[r0 + m] + (NnSize)g * 8u;
+                    }
+                    matmulRepackedMultiPre_Q80_Q80x8_F32(wg, nb, &xsAll[r0], xds, outs, M);
+                }
             }
             return;
         }
@@ -2960,6 +3036,7 @@ static void matmulForward_Q80_Q80_F32(NnUint nThreads, NnUint threadIndex, NnUin
             struct Item { NnUint expert; const NnBlockQ80 *x; float *out; };
             static thread_local std::vector<Item> items;
             static thread_local std::vector<NnUint> segStart;
+            static thread_local std::vector<float> xdVec;
             items.clear();
             for (NnUint y = batchRange.begin; y < batchRange.end; y++)
                 for (NnUint e = 0u; e < nActiveExpertsOr1; e++) {
@@ -2975,8 +3052,20 @@ static void matmulForward_Q80_Q80_F32(NnUint nThreads, NnUint threadIndex, NnUin
             segStart.push_back((NnUint)items.size());
             const NnUint nSeg = (NnUint)segStart.size() - 1u;
             SPLIT_THREADS(uStart, uEnd, nSeg * nGroups, nThreads, threadIndex);
+            if (uStart >= uEnd) return;
             const NnUint nb = context->weightSize.y / Q80_BLOCK_SIZE;
+            const NnUint iStart = segStart[uStart / nGroups];
+            const NnUint iEnd = segStart[(uEnd - 1u) / nGroups + 1u];
+            const NnUint nTouch = iEnd - iStart;
+            xdVec.resize((NnSize)nTouch * nb);
+            for (NnUint idx = 0u; idx < nTouch; idx++) {
+                const NnBlockQ80 *x = items[iStart + idx].x;
+                float *d = xdVec.data() + (NnSize)idx * nb;
+                for (NnUint j = 0u; j < nb; j++)
+                    d[j] = CONVERT_F16_TO_F32(x[j].d);
+            }
             const NnBlockQ80 *xs[16];
+            const float *xds[16];
             float *outs[16];
             for (NnUint u = uStart; u < uEnd; u++) {
                 const NnUint s = u / nGroups, g = u % nGroups;
@@ -2986,9 +3075,10 @@ static void matmulForward_Q80_Q80_F32(NnUint nThreads, NnUint threadIndex, NnUin
                     NnUint M = 0u;
                     for (; M < 16u && i < segStart[s + 1u]; M++, i++) {
                         xs[M] = items[i].x;
+                        xds[M] = xdVec.data() + (NnSize)(i - iStart) * nb;
                         outs[M] = items[i].out + (NnSize)g * 8u;
                     }
-                    matmulRepackedMulti_Q80_Q80x8_F32(w, nb, xs, outs, M);
+                    matmulRepackedMultiPre_Q80_Q80x8_F32(w, nb, xs, xds, outs, M);
                 }
             }
             return;
@@ -3048,6 +3138,38 @@ static void matmulForward_Q80_Q80_F32(NnUint nThreads, NnUint threadIndex, NnUin
                 nThreads,
                 threadIndex);
             DEBUG_VECTOR(context, "output", output);
+        }
+    }
+}
+
+static void matmulForward_Q80_F32_F32(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
+    if (context->weightQ80 && context->weightRepacked) {
+        matmulForward_Q80_Q80_F32(nThreads, threadIndex, batchSize, context);
+        return;
+    }
+    const NnMatmulOpConfig *config = (NnMatmulOpConfig *)context->opConfig;
+    const NnBatchRange batchRange = getBatchRange(batchSize, config->batchMode);
+    const NnUint n = context->weightSize.y;
+    const NnUint d = context->weightSize.x;
+    const NnUint nb = n / Q80_BLOCK_SIZE;
+    const float *w = (const float *)context->weight;
+    SPLIT_THREADS(rStart, rEnd, d, nThreads, threadIndex);
+    static thread_local std::vector<float> xF32;
+    xF32.resize(n);
+    for (NnUint y = batchRange.begin; y < batchRange.end; y++) {
+        const NnBlockQ80 *xq = (const NnBlockQ80 *)context->input[y];
+        for (NnUint j = 0u; j < nb; j++) {
+            const float sc = CONVERT_F16_TO_F32(xq[j].d);
+            for (NnUint k = 0u; k < Q80_BLOCK_SIZE; k++)
+                xF32[j * Q80_BLOCK_SIZE + k] = sc * (float)xq[j].qs[k];
+        }
+        float *out = (float *)context->output[y];
+        for (NnUint r = rStart; r < rEnd; r++) {
+            const float *wr = w + (NnSize)r * n;
+            float sum = 0.0f;
+            for (NnUint k = 0u; k < n; k++)
+                sum += xF32[k] * wr[k];
+            out[r] = sum;
         }
     }
 }
@@ -5204,6 +5326,7 @@ NnCpuOpForward getCpuOpForward(NnOpCode code, NnOpQuantType quantType) {
         if (quantType == Q80_Q40_F32) return matmulForward_Q80_Q40_F32;
         if (quantType == Q80_MXFP4_F32) return matmulForward_Q80_MXFP4_F32;
         if (quantType == Q80_Q80_F32) return matmulForward_Q80_Q80_F32;
+        if (quantType == Q80_F32_F32) return matmulForward_Q80_F32_F32;
     }
     if (code == OP_ROPE) {
         if (quantType == F32_F32_F32) return ropeForward_F32_F32;
