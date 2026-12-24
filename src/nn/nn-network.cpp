@@ -1465,6 +1465,74 @@ static inline void q80AddBlocks(NnBlockQ80 *dst, const NnBlockQ80 *a, const NnBl
 #endif
 }
 
+
+// Sum nHosts Q80 blocks at identical offsets into dst[0..nBlocks-1] in AVX2 F32 -> 1 Q80 block (4x less SHM & HC_POST!)
+static inline void q80AddNBlocks(NnBlockQ80 *dst, const NnBlockQ80 *const *srcs, NnUint nHosts, NnUint nBlocks) {
+#if defined(__AVX2__) && defined(__F16C__)
+    const __m256 absMask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+    const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    for (NnUint i = 0u; i < nBlocks; i++) {
+        const NnBlockQ80 *s0 = &srcs[0][i];
+        const __m256 d0 = _mm256_set1_ps(CONVERT_F16_TO_F32(s0->d));
+        const __m128i lo0 = _mm_loadu_si128((const __m128i *)s0->qs);
+        const __m128i hi0 = _mm_loadu_si128((const __m128i *)(s0->qs + 16));
+        __m256 v0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo0)), d0);
+        __m256 v1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo0, 8))), d0);
+        __m256 v2 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi0)), d0);
+        __m256 v3 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi0, 8))), d0);
+        for (NnUint h = 1u; h < nHosts; h++) {
+            const NnBlockQ80 *sh = &srcs[h][i];
+            const __m256 dh = _mm256_set1_ps(CONVERT_F16_TO_F32(sh->d));
+            const __m128i loh = _mm_loadu_si128((const __m128i *)sh->qs);
+            const __m128i hih = _mm_loadu_si128((const __m128i *)(sh->qs + 16));
+            v0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(loh)), dh, v0);
+            v1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(loh, 8))), dh, v1);
+            v2 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hih)), dh, v2);
+            v3 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hih, 8))), dh, v3);
+        }
+        const __m256 m01 = _mm256_max_ps(_mm256_and_ps(v0, absMask), _mm256_and_ps(v1, absMask));
+        const __m256 m23 = _mm256_max_ps(_mm256_and_ps(v2, absMask), _mm256_and_ps(v3, absMask));
+        const __m256 maxAbs = _mm256_max_ps(m01, m23);
+        __m128 m128 = _mm_max_ps(_mm256_extractf128_ps(maxAbs, 1), _mm256_castps256_ps128(maxAbs));
+        m128 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
+        m128 = _mm_max_ss(m128, _mm_shuffle_ps(m128, m128, _MM_SHUFFLE(1, 1, 1, 1)));
+        const float amax = _mm_cvtss_f32(m128);
+        const float d = amax / 127.0f;
+        const float id = (d != 0.0f) ? 1.0f / d : 0.0f;
+        dst[i].d = CONVERT_F32_TO_F16(d);
+        const __m256 idVec = _mm256_set1_ps(id);
+        const __m256i i0 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v0, idVec), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        const __m256i i1 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v1, idVec), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        const __m256i i2 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v2, idVec), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        const __m256i i3 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v3, idVec), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        const __m256i p01 = _mm256_packs_epi32(i0, i1);
+        const __m256i p23 = _mm256_packs_epi32(i2, i3);
+        _mm256_storeu_si256((__m256i *)dst[i].qs, _mm256_permutevar8x32_epi32(_mm256_packs_epi16(p01, p23), perm));
+    }
+#else
+    for (NnUint i = 0u; i < nBlocks; i++) {
+        float v[Q80_BLOCK_SIZE] = {0};
+        for (NnUint h = 0u; h < nHosts; h++) {
+            const float dh = CONVERT_F16_TO_F32(srcs[h][i].d);
+            for (NnUint k = 0u; k < Q80_BLOCK_SIZE; k++) v[k] += (float)srcs[h][i].qs[k] * dh;
+        }
+        float amax = 0.0f;
+        for (NnUint k = 0u; k < Q80_BLOCK_SIZE; k++) {
+            const float av = v[k] < 0.0f ? -v[k] : v[k];
+            if (av > amax) amax = av;
+        }
+        const float d = amax / 127.0f;
+        const float id = (d != 0.0f) ? 1.0f / d : 0.0f;
+        dst[i].d = CONVERT_F32_TO_F16(d);
+        for (NnUint k = 0u; k < Q80_BLOCK_SIZE; k++) {
+            int q = (int)std::round(v[k] * id);
+            if (q > 127) q = 127; else if (q < -127) q = -127;
+            dst[i].qs[k] = (int8_t)q;
+        }
+    }
+#endif
+}
+
 bool NnNetwork::canPairedReduce(const NnPipeConfig *pipeConfig, NnUint nNodes, NnUint batchSize) const {
     if (!pairedReduce || pipeConfig->size.floatType != F_Q80) return false;
     static const NnUint minBatch = [] {
@@ -1492,16 +1560,33 @@ void NnNetwork::syncNodeSlicesPairedReduceSub(NnUint nodeIndex, NnUint nNodes, N
     const NnUint nHosts = (NnUint)pairHostLow.size();
     const NnUint nRemote = (NnUint)pairRemoteSocks.size();
     NnShmLink *localShm = shmLinks[pairLocalSock];
+    static const bool reduce4to1 = [] {
+        const char *v = std::getenv("DLLAMA_PAIR_REDUCE_4TO1");
+        return !(v != nullptr && v[0] == '0');
+    }();
+    const bool do4to1 = reduce4to1 && nHosts > 1u && nHosts <= 16u;
 
     if (pairIsHigh) {
         if (threadIndex != 0u) return;
         static thread_local std::vector<NnByte> highSendBuf, highRecvBuf;
         highSendBuf.resize(msgBytes);
-        highRecvBuf.resize((NnSize)nHosts * msgBytes);
         for (NnUint b = 0u; b < batchSize; b++)
             std::memcpy(&highSendBuf[(NnSize)b * subBytes],
                 &pipe[(NnSize)b * batchBytes + (NnSize)nodeIndex * sliceBytes + subOff], subBytes);
         shmWrite(localShm, highSendBuf.data(), msgBytes);
+        if (do4to1) {
+            highRecvBuf.resize(msgBytes);
+            shmRead(localShm, highRecvBuf.data(), msgBytes);
+            for (NnUint b = 0u; b < batchSize; b++) {
+                std::memcpy(&pipe[(NnSize)b * batchBytes + subOff], &highRecvBuf[(NnSize)b * subBytes], subBytes);
+                for (NnUint sl = 1u; sl < nNodes; sl++) {
+                    NnBlockQ80 *dstZ = (NnBlockQ80 *)&pipe[(NnSize)b * batchBytes + (NnSize)sl * sliceBytes + subOff];
+                    for (NnUint j = 0u; j < blockCount; j++) dstZ[j].d = 0;
+                }
+            }
+            return;
+        }
+        highRecvBuf.resize((NnSize)nHosts * msgBytes);
         shmRead(localShm, highRecvBuf.data(), (NnSize)nHosts * msgBytes);
         for (NnUint h = 0u; h < nHosts; h++) {
             const NnUint lowSlice = pairHostLow[h];
@@ -1539,9 +1624,9 @@ void NnNetwork::syncNodeSlicesPairedReduceSub(NnUint nodeIndex, NnUint nNodes, N
     const NnUint totalBlk = batchSize * blockCount;
     const NnUint kSlice = totalBlk / nActive;
     const NnUint kRest = totalBlk % nActive;
-    NnUint k = threadIndex * kSlice + (threadIndex < kRest ? threadIndex : kRest);
-    const NnUint kEnd = k + kSlice + (threadIndex < kRest ? 1u : 0u);
-    while (k < kEnd) {
+    const NnUint kStart = threadIndex * kSlice + (threadIndex < kRest ? threadIndex : kRest);
+    const NnUint kEnd = kStart + kSlice + (threadIndex < kRest ? 1u : 0u);
+    for (NnUint k = kStart; k < kEnd; ) {
         const NnUint b = k / blockCount;
         const NnUint j = k % blockCount;
         const NnUint run = std::min(blockCount - j, kEnd - k);
@@ -1594,7 +1679,28 @@ void NnNetwork::syncNodeSlicesPairedReduceSub(NnUint nodeIndex, NnUint nNodes, N
     pairPhase1Ready.store(0u, std::memory_order_relaxed);
     pairPhase2Done.store(0u, std::memory_order_relaxed);
 
-    // Phase 3: one-way SHM push to high socket (zero wait!) + unpack into pipe
+    if (do4to1) {
+        // Reduce all nHosts into pairLowRecvBuf (1x msgBytes!), push 4x smaller SHM message to high socket,
+        // and write only slice 0 into pipe (zeroing .d on slices 1..nNodes-1) -> 4x faster SHM & HC_POST!
+        const NnBlockQ80 *hostPtrs[16];
+        for (NnUint b = 0u; b < batchSize; b++) {
+            for (NnUint h = 0u; h < nHosts; h++)
+                hostPtrs[h] = (const NnBlockQ80 *)&pairHostBuf[(NnSize)h * msgBytes + (NnSize)b * subBytes];
+            NnBlockQ80 *dst = (NnBlockQ80 *)&pairLowRecvBuf[(NnSize)b * subBytes];
+            q80AddNBlocks(dst, hostPtrs, nHosts, blockCount);
+        }
+        shmWrite(localShm, pairLowRecvBuf.data(), msgBytes);
+        for (NnUint b = 0u; b < batchSize; b++) {
+            std::memcpy(&pipe[(NnSize)b * batchBytes + subOff], &pairLowRecvBuf[(NnSize)b * subBytes], subBytes);
+            for (NnUint sl = 1u; sl < nNodes; sl++) {
+                NnBlockQ80 *dstZ = (NnBlockQ80 *)&pipe[(NnSize)b * batchBytes + (NnSize)sl * sliceBytes + subOff];
+                for (NnUint j = 0u; j < blockCount; j++) dstZ[j].d = 0;
+            }
+        }
+        return;
+    }
+
+    // Phase 3 (exact 4-slice fallback): one-way SHM push to high socket + unpack into pipe
     shmWrite(localShm, pairHostBuf.data(), (NnSize)nHosts * msgBytes);
     for (NnUint h = 0u; h < nHosts; h++) {
         const NnUint lowSlice = pairHostLow[h];
@@ -1833,11 +1939,11 @@ bool NnNetworkNodeSynchronizer::isSingleThreadSync() {
 }
 
 bool NnNetworkNodeSynchronizer::canSplitPairedReduce(NnUint segmentIndex, NnUint batchSize, NnUint &outTotalBlocks, NnUint &outHalf0Blocks) {
-    static const bool disabled = [] {
-        const char *v = std::getenv("DLLAMA_NO_SPLIT_OVERLAP");
+    static const bool enabled = [] {
+        const char *v = std::getenv("DLLAMA_SPLIT_OVERLAP");
         return v != nullptr && v[0] == '1';
     }();
-    if (disabled) return false;
+    if (!enabled) return false;
     NnSegmentConfig *segmentConfig = &nodeConfig->segments[segmentIndex];
     if (segmentConfig->nSyncs != 1u) return false;
     NnSyncConfig *syncConfig = &segmentConfig->syncs[0];

@@ -478,7 +478,13 @@ static void runSteps(NnExecutorThread *thread) {
                     else
                         step[0].segment->forwardDsv4FfnW2CastRange(step[0].arg0, nThreads, thread->threadIndex, context->batchSize, 0u, 0u);
                     context->splitBarrier.wait(nThreads);
+                    const NnUint tSync0 = (isLeader && context->timer != nullptr) ? context->timer->elapsedMicroseconds() : 0u;
                     context->synchronizer->sync(segIdx, nThreads, thread->threadIndex);
+                    if (isLeader && context->timer != nullptr) {
+                        const NnUint tSync1 = context->timer->elapsedMicroseconds();
+                        context->splitSyncTimeUs = (tSync1 >= tSync0) ? (tSync1 - tSync0) : 0u;
+                        context->usedSplitSync = true;
+                    }
                 }
             } else if (serial) {
                 if (isLeader)

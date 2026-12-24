@@ -2615,7 +2615,11 @@ static bool dsv4FusedFfnW2CastRange(NnCpuOpContext *contexts, NnUint nThreads, N
     static thread_local std::vector<MoeItem> items;
     static thread_local std::vector<NnUint> segStart;
 
-    float acc[16][32];
+    const NnUint relCount = relEnd - relStart;
+    const NnUint chunkLen = relCount * 32u;
+    static thread_local std::vector<float> accBuf;
+    if (accBuf.size() < (NnSize)16u * chunkLen) accBuf.resize((NnSize)16u * chunkLen);
+
     float tmp[16][32];
     const NnBlockQ80 *xs[16];
     const float *xds[16];
@@ -2653,38 +2657,42 @@ static bool dsv4FusedFfnW2CastRange(NnCpuOpContext *contexts, NnUint nThreads, N
             if (swt == F_Q40) shXbs[m] = shXb.data() + (NnSize)(b0 + m) * nbSh;
         }
 
-        for (NnUint r = relStart; r < relEnd; r++) {
-            const NnUint bo = blockStart + r;
-            const NnUint g0 = bo * 4u;
-
-            // 1. Shared expert W2 directly initializes acc[0..M-1][0..31]
-            if (swt == F_Q40) {
-                const NnBlockQ40x8 *w = (const NnBlockQ40x8 *)cs.weight;
+        // 1. Shared expert W2: 1 sequential DRAM pass over [relStart..relEnd) initializes L1-resident accBuf!
+        if (swt == F_Q40) {
+            const NnBlockQ40x8 *w = (const NnBlockQ40x8 *)cs.weight;
+            for (NnUint r = 0u; r < relCount; r++) {
+                const NnUint g0 = (blockStart + relStart + r) * 4u;
                 for (NnUint gg = 0u; gg < 4u; gg++) {
-                    for (NnUint m = 0u; m < M; m++) outs[m] = &acc[m][gg * 8u];
+                    for (NnUint m = 0u; m < M; m++) outs[m] = &accBuf[(NnSize)m * chunkLen + r * 32u + gg * 8u];
                     nnMatmulRepackedMultiPre_Q80_Q40x8_F32(w + (NnSize)(g0 + gg) * nbSh, nbSh, shXs, shXds, shXbs, outs, M);
                 }
-            } else {
-                const NnBlockQ80x8 *w = (const NnBlockQ80x8 *)cs.weight;
+            }
+        } else {
+            const NnBlockQ80x8 *w = (const NnBlockQ80x8 *)cs.weight;
+            for (NnUint r = 0u; r < relCount; r++) {
+                const NnUint g0 = (blockStart + relStart + r) * 4u;
                 for (NnUint gg = 0u; gg < 4u; gg++) {
-                    for (NnUint m = 0u; m < M; m++) outs[m] = &acc[m][gg * 8u];
+                    for (NnUint m = 0u; m < M; m++) outs[m] = &accBuf[(NnSize)m * chunkLen + r * 32u + gg * 8u];
                     nnMatmulRepackedMultiPre_Q80_Q80x8_F32(w + (NnSize)(g0 + gg) * nbSh, nbSh, shXs, shXds, outs, M);
                 }
             }
+        }
 
-            // 2. Routed MoE W2 grouped by unique expert, weighted-accumulated into L1 acc[][]
-            for (NnUint sIdx = 0u; sIdx < nSegs; sIdx++) {
-                const NnUint beg = segStart[sIdx];
-                const NnUint end = (sIdx + 1u < nSegs) ? segStart[sIdx + 1u] : (NnUint)items.size();
-                const NnUint ex = items[beg].ex;
-                for (NnUint p = beg; p < end; p += 16u) {
-                    const NnUint Me = std::min(16u, end - p);
-                    for (NnUint m = 0u; m < Me; m++) {
-                        xs[m] = items[p + m].x;
-                        xds[m] = moeXd.data() + (NnSize)items[p + m].flatIdx * nbMoe;
-                        if (mwt == F_MXFP4 || mwt == F_Q40)
-                            xbs[m] = moeXb.data() + (NnSize)items[p + m].flatIdx * nbMoe;
-                    }
+        // 2. Routed MoE W2: EXPERT-OUTER, BLOCK-INNER -> 1 contiguous hardware-prefetched DRAM stream per expert!
+        for (NnUint sIdx = 0u; sIdx < nSegs; sIdx++) {
+            const NnUint beg = segStart[sIdx];
+            const NnUint end = (sIdx + 1u < nSegs) ? segStart[sIdx + 1u] : (NnUint)items.size();
+            const NnUint ex = items[beg].ex;
+            for (NnUint p = beg; p < end; p += 16u) {
+                const NnUint Me = std::min(16u, end - p);
+                for (NnUint m = 0u; m < Me; m++) {
+                    xs[m] = items[p + m].x;
+                    xds[m] = moeXd.data() + (NnSize)items[p + m].flatIdx * nbMoe;
+                    if (mwt == F_MXFP4 || mwt == F_Q40)
+                        xbs[m] = moeXb.data() + (NnSize)items[p + m].flatIdx * nbMoe;
+                }
+                for (NnUint r = 0u; r < relCount; r++) {
+                    const NnUint g0 = (blockStart + relStart + r) * 4u;
                     if (mwt == F_MXFP4) {
                         const NnBlockMXFP4x8 *w = (const NnBlockMXFP4x8 *)&cm.weight[(NnSize)ex * cm.weightSize.nBytesXY];
                         for (NnUint gg = 0u; gg < 4u; gg++) {
@@ -2705,7 +2713,7 @@ static bool dsv4FusedFfnW2CastRange(NnCpuOpContext *contexts, NnUint nThreads, N
                         }
                     }
                     for (NnUint m = 0u; m < Me; m++) {
-                        float *dstRow = acc[items[p + m].localY];
+                        float *dstRow = &accBuf[(NnSize)items[p + m].localY * chunkLen + r * 32u];
                         const __m256 wv = _mm256_set1_ps(items[p + m].weight);
                         _mm256_storeu_ps(dstRow + 0,  _mm256_fmadd_ps(_mm256_loadu_ps(tmp[m] + 0),  wv, _mm256_loadu_ps(dstRow + 0)));
                         _mm256_storeu_ps(dstRow + 8,  _mm256_fmadd_ps(_mm256_loadu_ps(tmp[m] + 8),  wv, _mm256_loadu_ps(dstRow + 8)));
@@ -2714,11 +2722,13 @@ static bool dsv4FusedFfnW2CastRange(NnCpuOpContext *contexts, NnUint nThreads, N
                     }
                 }
             }
+        }
 
-            // 3. Quantize L1 acc[][] directly into zSyncPipe slice Q80 blocks!
-            for (NnUint m = 0u; m < M; m++) {
-                NnBlockQ80 *dst = (NnBlockQ80 *)cc.output[b0 + m];
-                quantizeBlockQ80_avx2(acc[m], &dst[bo]);
+        // 3. Quantize L1-hot accBuf directly into zSyncPipe slice Q80 blocks!
+        for (NnUint m = 0u; m < M; m++) {
+            NnBlockQ80 *dst = (NnBlockQ80 *)cc.output[b0 + m];
+            for (NnUint r = 0u; r < relCount; r++) {
+                quantizeBlockQ80_avx2(&accBuf[(NnSize)m * chunkLen + r * 32u], &dst[blockStart + relStart + r]);
             }
         }
     }
