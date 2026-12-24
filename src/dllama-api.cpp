@@ -168,6 +168,7 @@ private:
     NnExecutor *executor;
     NnNetwork *network;
     pos_t statePos; // position the model state is at (after the last request)
+    int lastReasoningEffort;
 
 public:
     ApiServer(RootLlmInference *inference, Tokenizer *tokenizer, Sampler *sampler, AppCliArgs *args, LlmHeader *header, EosDetector *eosDetector, ChatTemplateGenerator *templateGenerator, SpecDrafter *drafter, MetricsCollector *metrics, NnExecutor *executor, NnNetwork *network) {
@@ -176,6 +177,7 @@ public:
         this->executor = executor;
         this->network = network;
         this->statePos = 0;
+        this->lastReasoningEffort = -2;
         this->inference = inference;
         this->tokenizer = tokenizer;
         this->sampler = sampler;
@@ -189,6 +191,10 @@ public:
         std::lock_guard<std::mutex> lock(inferenceMutex);
         InferenceParams params = parseRequest(request);
 
+        if (params.reasoning_effort != lastReasoningEffort) {
+            naiveCache.clear();
+            lastReasoningEffort = params.reasoning_effort;
+        }
         pos_t startPos = 0;
         std::vector<ChatMessage> deltaPrompt = params.messages;
         bool cacheHit = naiveCache.resolveDeltaPrompt(deltaPrompt, startPos);
@@ -211,7 +217,7 @@ public:
         }
 
         bool isStart = startPos == 0;
-        GeneratedChat inputPrompt = templateGenerator->generate(nInputItems, inputItems, true, isStart);
+        GeneratedChat inputPrompt = templateGenerator->generate(nInputItems, inputItems, true, isStart, params.reasoning_effort);
         printf("🔹\033[34m%s", inputPrompt.content);
         fflush(stdout);
 
@@ -419,7 +425,8 @@ private:
         }
         sampler->setTemp(params.temperature);
         sampler->setTopp(params.top_p);
-        sampler->setSeed(params.seed);
+        if (params.has_seed)
+            sampler->setSeed(params.seed);
         if (!params.tools.empty()) {
             std::string prompt = tryBuildToolsSystemPrompt(params.tools, params.tool_choice);
             ChatMessage toolMessage("system", prompt);

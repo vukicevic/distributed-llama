@@ -166,6 +166,8 @@ struct InferenceParams {
     std::vector<std::string> stop;
     bool stream;
     unsigned long long seed;
+    bool has_seed;
+    int reasoning_effort; // -1 = server default, 0 = off, 1..100 = reasoning effort budget
     std::vector<Tool> tools;
     ToolChoice tool_choice;
 };
@@ -338,25 +340,75 @@ static std::string normalizeMessageContent(const json &content) {
     return content.dump();
 }
 
+static int parseReasoningEffortValue(const json &val) {
+    if (val.is_null()) return -1;
+    if (val.is_boolean()) return val.get<bool>() ? 75 : 0;
+    if (val.is_number_integer() || val.is_number_float()) {
+        int v = (int)val.get<double>();
+        if (v <= 0) return 0;
+        return v > 100 ? 100 : v;
+    }
+    if (val.is_string()) {
+        std::string s = val.get<std::string>();
+        if (s == "none" || s == "off" || s == "false" || s == "disabled" || s == "0" || s == "chat") return 0;
+        if (s == "minimal" || s == "low") return 50;
+        if (s == "medium" || s == "high" || s == "thinking" || s == "true" || s == "enabled") return 75;
+        if (s == "xhigh" || s == "max") return 100;
+        int v = std::atoi(s.c_str());
+        if (v > 0) return v > 100 ? 100 : v;
+        return -1;
+    }
+    if (val.is_object()) {
+        if (val.contains("effort")) return parseReasoningEffortValue(val["effort"]);
+        if (val.contains("type") && val["type"].is_string()) {
+            std::string t = val["type"].get<std::string>();
+            if (t == "disabled" || t == "none") return 0;
+            if (t == "enabled") return 75;
+        }
+    }
+    return -1;
+}
+
 InferenceParams parseInferenceParams(json &json, float defaultTemperature, float defaultTopp, unsigned long long defaultSeed) {
     InferenceParams params;
     params.temperature = defaultTemperature;
     params.top_p = defaultTopp;
     params.seed = defaultSeed;
+    params.has_seed = false;
+    params.reasoning_effort = -1;
     params.stream = false;
     params.messages = parseChatMessages(json["messages"]);
     params.max_tokens = -1;
     params.tools.clear();
     params.tool_choice = ToolChoice();
 
-    if (json.contains("stream"))
+    if (json.contains("stream") && !json["stream"].is_null())
         params.stream = json["stream"].get<bool>();
-    if (json.contains("temperature"))
+    if (json.contains("temperature") && !json["temperature"].is_null())
         params.temperature = json["temperature"].template get<float>();
-    if (json.contains("seed"))
+    if (json.contains("top_p") && !json["top_p"].is_null())
+        params.top_p = json["top_p"].template get<float>();
+    if (json.contains("seed") && !json["seed"].is_null()) {
         params.seed = json["seed"].template get<unsigned long long>();
-    if (json.contains("max_tokens"))
+        params.has_seed = true;
+    }
+    if (json.contains("max_tokens") && !json["max_tokens"].is_null())
         params.max_tokens = json["max_tokens"].template get<int>();
+    if (json.contains("chat_template_kwargs") && json["chat_template_kwargs"].is_object()) {
+        const auto &kw = json["chat_template_kwargs"];
+        for (const char *k : {"thinking", "enable_thinking", "thinking_mode", "reasoning_effort"}) {
+            if (kw.contains(k)) {
+                int e = parseReasoningEffortValue(kw[k]);
+                if (e >= 0) params.reasoning_effort = e;
+            }
+        }
+    }
+    for (const char *k : {"enable_thinking", "thinking", "thinking_mode", "reasoning", "reasoning_effort"}) {
+        if (json.contains(k)) {
+            int e = parseReasoningEffortValue(json[k]);
+            if (e >= 0) params.reasoning_effort = e;
+        }
+    }
     if (json.contains("tools") && json["tools"].is_array()) {
         for (const auto &toolItem : json["tools"]) {
             Tool tool;

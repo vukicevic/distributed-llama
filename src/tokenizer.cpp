@@ -735,7 +735,7 @@ ChatTemplateGenerator::ChatTemplateGenerator(const ChatTemplateType type, const 
     printf("⭐ Chat template: %s\n", chatTemplateTypeToString(this->type));
 }
 
-GeneratedChat ChatTemplateGenerator::generate(unsigned int nItems, ChatItem* items, bool appendGenerationPrompt, bool isStart) {
+GeneratedChat ChatTemplateGenerator::generate(unsigned int nItems, ChatItem* items, bool appendGenerationPrompt, bool isStart, int reasoningEffort) {
     buffer.clear();
 
     size_t publicPromptSize = 0;
@@ -783,7 +783,14 @@ GeneratedChat ChatTemplateGenerator::generate(unsigned int nItems, ChatItem* ite
         // DeepSeek-V4.1 official chat template (matching encoding/encoding.py & chat_template.jinja)
         int budget = 75; // default "high"
         bool thinking = true;
-        if (const char *eff = std::getenv("DLLAMA_REASONING_EFFORT")) {
+        if (reasoningEffort >= 0) {
+            if (reasoningEffort == 0) {
+                thinking = false;
+            } else {
+                thinking = true;
+                budget = (reasoningEffort > 100) ? 100 : reasoningEffort;
+            }
+        } else if (const char *eff = std::getenv("DLLAMA_REASONING_EFFORT")) {
             if (strcmp(eff, "none") == 0 || strcmp(eff, "0") == 0 || strcmp(eff, "off") == 0) {
                 thinking = false;
             } else if (strcmp(eff, "low") == 0 || strcmp(eff, "minimal") == 0) {
@@ -855,7 +862,7 @@ GeneratedChat ChatTemplateGenerator::generate(unsigned int nItems, ChatItem* ite
         }
         if (appendGenerationPrompt) {
             buffer += "<|im_start|>assistant\n";
-            if (type == TEMPLATE_CHATML_THINKING) {
+            if (type == TEMPLATE_CHATML_THINKING && reasoningEffort != 0) {
                 buffer += "<think>\n";
                 publicPromptSize = 8;
             }

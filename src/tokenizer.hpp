@@ -132,7 +132,7 @@ public:
     ChatTemplateType type;
     std::string buffer;
     ChatTemplateGenerator(const ChatTemplateType type, const char *chatTemplate, const char *eos);
-    GeneratedChat generate(unsigned int nItems, ChatItem *items, bool appendGenerationPrompt, bool isStart = true);
+    GeneratedChat generate(unsigned int nItems, ChatItem *items, bool appendGenerationPrompt, bool isStart = true, int reasoningEffort = -1);
 };
 
 enum EosDetectorType {
