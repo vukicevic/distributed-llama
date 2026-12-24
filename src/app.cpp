@@ -227,13 +227,29 @@ void RootLlmInference::setBatchSize(NnUint batchSize) {
     controlPacket.batchSize = batchSize;
 }
 
+void RootLlmInference::setTreeMode(NnUint mode) {
+    controlPacket.treeMode = mode;
+}
+
+void RootLlmInference::setTreeCommit(NnUint branch, NnUint commitPos, NnUint commitTok) {
+    controlPacket.treeCommitBranch = branch;
+    controlPacket.treeCommitPos = commitPos;
+    controlPacket.treeCommitToken = commitTok;
+}
+
 void RootLlmInference::setPosition(NnUint position) {
     assert(position >= 0);
-    assert(position + execution->batchSize - 1 < header->seqLen);
+    assert(position + (controlPacket.treeMode ? 1u : (execution->batchSize - 1u)) < header->seqLen);
 
     controlPacket.position = position;
-    for (NnUint i = 0; i < execution->batchSize; i++)
-        positionPipe[i] = (float)(position + i);
+    if (controlPacket.treeMode != 0u) {
+        positionPipe[0] = (float)position;
+        for (NnUint i = 1u; i < execution->batchSize; i++)
+            positionPipe[i] = (float)(position + 1u);
+    } else {
+        for (NnUint i = 0; i < execution->batchSize; i++)
+            positionPipe[i] = (float)(position + i);
+    }
 }
 
 void RootLlmInference::setToken(NnUint batchIndex, NnUint token) {
@@ -244,9 +260,16 @@ void RootLlmInference::setToken(NnUint batchIndex, NnUint token) {
 }
 
 void RootLlmInference::forward() {
-    if (network != nullptr) 
+    gDsv4TreeCommitBranch = controlPacket.treeCommitBranch;
+    gDsv4TreeCommitPos = controlPacket.treeCommitPos;
+    gDsv4TreeCommitToken = controlPacket.treeCommitToken;
+    if (network != nullptr)
         network->writeAll(&controlPacket, sizeof(LlmControlPacket));
     executor->forward(controlPacket.program);
+    if (controlPacket.program == 0u) {
+        controlPacket.treeCommitBranch = 0u;
+        gDsv4TreeCommitBranch = 0u;
+    }
 }
 
 void RootLlmInference::finish() {
@@ -274,8 +297,13 @@ bool WorkerLlmInference::tryReadControlPacket() {
         isFinished = true;
         return true;
     }
+    gDsv4TreeCommitBranch = controlPacket.treeCommitBranch;
+    gDsv4TreeCommitPos = controlPacket.treeCommitPos;
+    gDsv4TreeCommitToken = controlPacket.treeCommitToken;
     for (NnUint i = 0; i < controlPacket.batchSize; i++) {
-        positionPipe[i] = (float)(controlPacket.position + i);
+        positionPipe[i] = (controlPacket.treeMode != 0u && i >= 1u)
+            ? (float)(controlPacket.position + 1u)
+            : (float)(controlPacket.position + i);
         if (tokenPipe != nullptr && i < LLM_CONTROL_MAX_TOKENS)
             tokenPipe[i] = (float)controlPacket.tokens[i];
     }

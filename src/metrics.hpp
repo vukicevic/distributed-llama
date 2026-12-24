@@ -361,7 +361,7 @@ public:
             {"peakDecodeTps", peakDecodeTps}
         };
         nlohmann::json rowArr = nlohmann::json::array();
-        for (NnUint r = 1u; r < 9u; r++) {
+        for (NnUint r = 1u; r < 17u; r++) {
             rowArr.push_back({
                 {"rows", r},
                 {"count", batchCount[r]},

@@ -195,7 +195,7 @@ typedef struct {
 inline NnBatchRange getBatchRange(NnUint batchSize, NnBatchMode batchMode) {
     if (batchMode == BATCH_MODE_LAST && batchSize > 0u)
         return {batchSize - 1u, batchSize};
-    if (batchMode == BATCH_MODE_SPEC_OR_LAST && batchSize > 8u)
+    if (batchMode == BATCH_MODE_SPEC_OR_LAST && batchSize > 16u)
         return {batchSize - 1u, batchSize};
     return {0u, batchSize};
 }
@@ -764,5 +764,9 @@ NnUint splitColMatmulWeight(NnColMatmulSlice *slice, NnUint nodeIndex, NnByte *w
 // rope
 
 void fullfillRopeCache(const NnRopeOpConfig *config, float *cache);
+
+extern NnUint gDsv4TreeCommitBranch;
+extern NnUint gDsv4TreeCommitPos;
+extern NnUint gDsv4TreeCommitToken;
 
 #endif

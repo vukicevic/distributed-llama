@@ -1228,6 +1228,102 @@ static void testDsaEndToEnd() {
     printf("[PASS] DSA (ratio=2 + ratio=1 + topK=4 + candMask) batch & odd-pos rollback invariance (diffBatch=%.2e, diffRoll=%.2e)\n",
         diffBatch, diffRoll);
 
+    // 3. Bit-exact 3-branch mini-tree + commit invariance across SWA + DSA (ratio=2, ratio=1, topK=4, candMask) + Engram!
+    // Tests BOTH odd pos0+1=11 (completes ratio=2 & ratio=1 groups!) and even pos0+1=12 (half ratio=2, full ratio=1)!
+    for (int testCase = 0; testCase < 2; testCase++) {
+        const NnUint splitPos = (testCase == 0) ? 10u : 11u;
+        const int candToks[3] = { 17, 42, 53 };
+        const NnUint winBranch = (testCase == 0) ? 2u : 3u;
+        const int followToks[4] = { 29, 37, 50, 9 };
+        const NnUint nFollow = (testCase == 0) ? 4u : 3u;
+
+        auto makeExec = [&](std::unique_ptr<LlmHeader> &hOut, std::unique_ptr<LlmGraph> &gOut,
+                            std::unique_ptr<NnNetExecution> &eOut, std::vector<NnExecutorDevice> &dOut,
+                            std::unique_ptr<NnFakeNodeSynchronizer> &sOut, std::unique_ptr<NnExecutor> &exOut) {
+            hOut = loadLlmHeader(model, LLM_MAGIC_DSV41, mainPath, seqLen, F_Q80);
+            gOut = model.buildGraph(hOut.get(), 1u, nBatches);
+            eOut.reset(new NnNetExecution(4u, &gOut->netConfig));
+            dOut.push_back(NnExecutorDevice(new NnCpuDevice(&gOut->netConfig, &gOut->nodeConfigs[0], eOut.get()), -1, -1));
+            sOut.reset(new NnFakeNodeSynchronizer());
+            exOut.reset(new NnExecutor(&gOut->netConfig, &gOut->nodeConfigs[0], &dOut, eOut.get(), sOut.get(), false));
+            NnRootWeightLoader loader(exOut.get(), nullptr, 1u);
+            model.loadGraph(mainPath, gOut.get(), &loader);
+        };
+
+        std::vector<float> refBranch[3];
+        std::vector<float> refPostCommit;
+        for (int b = 0; b < 3; b++) {
+            gDsv4TreeCommitBranch = 0u;
+            std::unique_ptr<LlmHeader> h; std::unique_ptr<LlmGraph> g;
+            std::unique_ptr<NnNetExecution> exec; std::vector<NnExecutorDevice> devs;
+            std::unique_ptr<NnFakeNodeSynchronizer> sync; std::unique_ptr<NnExecutor> ex;
+            makeExec(h, g, exec, devs, sync, ex);
+            float *posPipe = (float *)exec->pipes[g->positionPipeIndex];
+            float *tokPipe = (float *)exec->pipes[g->tokenPipeIndex];
+            float *outPipe = (float *)exec->pipes[g->outputPipeIndex];
+            exec->setBatchSize(1u);
+            for (NnUint p = 0u; p <= splitPos; p++) {
+                posPipe[0] = (float)p; tokPipe[0] = (float)seq[p]; ex->forward(0u);
+            }
+            posPipe[0] = (float)(splitPos + 1u); tokPipe[0] = (float)candToks[b]; ex->forward(0u);
+            refBranch[b].assign(outPipe, outPipe + vocab);
+            if ((NnUint)(b + 1) == winBranch) {
+                for (NnUint f = 0u; f < nFollow; f++) {
+                    posPipe[0] = (float)(splitPos + 2u + f); tokPipe[0] = (float)followToks[f]; ex->forward(0u);
+                }
+                refPostCommit.assign(outPipe, outPipe + vocab);
+            }
+        }
+
+        gDsv4TreeCommitBranch = 0u;
+        std::unique_ptr<LlmHeader> h; std::unique_ptr<LlmGraph> g;
+        std::unique_ptr<NnNetExecution> exec; std::vector<NnExecutorDevice> devs;
+        std::unique_ptr<NnFakeNodeSynchronizer> sync; std::unique_ptr<NnExecutor> ex;
+        makeExec(h, g, exec, devs, sync, ex);
+        float *posPipe = (float *)exec->pipes[g->positionPipeIndex];
+        float *tokPipe = (float *)exec->pipes[g->tokenPipeIndex];
+        float *outPipe = (float *)exec->pipes[g->outputPipeIndex];
+        exec->setBatchSize(1u);
+        for (NnUint p = 0u; p < splitPos; p++) {
+            posPipe[0] = (float)p; tokPipe[0] = (float)seq[p]; ex->forward(0u);
+        }
+        exec->setBatchSize(4u);
+        posPipe[0] = (float)splitPos; tokPipe[0] = (float)seq[splitPos];
+        for (NnUint b = 1u; b <= 3u; b++) {
+            posPipe[b] = (float)(splitPos + 1u);
+            tokPipe[b] = (float)candToks[b - 1u];
+        }
+        ex->forward(0u);
+
+        float maxTreeDiff = 0.0f;
+        for (NnUint b = 1u; b <= 3u; b++) {
+            const float *row = outPipe + (NnSize)b * vocab;
+            for (NnUint v = 0u; v < vocab; v++) {
+                assert(std::isfinite(row[v]));
+                maxTreeDiff = std::max(maxTreeDiff, std::fabs(row[v] - refBranch[b - 1u][v]));
+            }
+        }
+
+        gDsv4TreeCommitBranch = winBranch;
+        gDsv4TreeCommitPos = splitPos + 1u;
+        gDsv4TreeCommitToken = (NnUint)candToks[winBranch - 1u];
+        exec->setBatchSize(1u);
+        for (NnUint f = 0u; f < nFollow; f++) {
+            posPipe[0] = (float)(splitPos + 2u + f); tokPipe[0] = (float)followToks[f];
+            ex->forward(0u);
+            gDsv4TreeCommitBranch = 0u;
+        }
+        float maxPostDiff = 0.0f;
+        for (NnUint v = 0u; v < vocab; v++) {
+            assert(std::isfinite(outPipe[v]));
+            maxPostDiff = std::max(maxPostDiff, std::fabs(outPipe[v] - refPostCommit[v]));
+        }
+        assert(maxTreeDiff < 1e-4f);
+        assert(maxPostDiff < 1e-4f);
+        printf("[PASS] 3-branch mini-tree + commit (splitPos=%u, winBranch=%u, treeDiff=%.2e, postCommitDiff=%.2e)\n",
+            splitPos, winBranch, maxTreeDiff, maxPostDiff);
+    }
+
     unsetenv("DLLAMA_DSA_MODEL");
     remove(mainPath);
     remove(dsaPath);

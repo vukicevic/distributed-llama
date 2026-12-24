@@ -453,3 +453,7 @@ void fullfillRopeCache(const NnRopeOpConfig *config, float *cache) {
     else
         throw std::invalid_argument("Unsupported rope type");
 }
+
+NnUint gDsv4TreeCommitBranch = 0u;
+NnUint gDsv4TreeCommitPos = 0u;
+NnUint gDsv4TreeCommitToken = 0u;

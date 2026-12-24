@@ -54,6 +54,10 @@ typedef struct {
     NnUint batchSize; // 0 = stop signal
     NnUint program;   // 0 = the model, 1 = draft block, 2 = DSpark Markov step
     NnUint tokens[LLM_CONTROL_MAX_TOKENS]; // exact batch tokens synced to all workers (Engram RAM + DSpark)
+    NnUint treeMode;         // 0 = linear (pos+i), 1 = flat mini-tree (row0=pos, rows 1..batch-1 = pos+1)
+    NnUint treeCommitBranch; // 0 = none, 1..3 = commit winning branch w from previous tree at treeCommitPos
+    NnUint treeCommitPos;
+    NnUint treeCommitToken;
 } LlmControlPacket;
 
 class RootLlmInference {
@@ -74,6 +78,8 @@ public:
     void setPosition(NnUint position);
     void setToken(NnUint batchIndex, NnUint token);
     void setProgram(NnUint program);
+    void setTreeMode(NnUint mode);
+    void setTreeCommit(NnUint branch, NnUint commitPos, NnUint commitTok);
     void forward();
     void finish();
 };
