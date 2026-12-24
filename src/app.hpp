@@ -50,12 +50,14 @@ public:
 typedef struct {
     NnUint position;
     NnUint batchSize; // 0 = stop signal
-    NnUint program;   // 0 = the model, 1 = its draft block
+    NnUint program;   // 0 = the model, 1 = draft block, 2 = DSpark Markov step
+    NnUint token0;    // first token (carried to workers in program 2 with zero extra sync)
 } LlmControlPacket;
 
 class RootLlmInference {
 public:
     float *outputPipe;
+    float *dsparkConfPipe;
 private:
     float *tokenPipe;
     float *positionPipe;
@@ -80,6 +82,7 @@ public:
     NnUint program;
 private:
     float *positionPipe;
+    float *tokenPipe;
     NnNetExecution *execution;
     NnNetwork *network;
     LlmControlPacket controlPacket;

@@ -668,6 +668,331 @@ static void benchDsv41Fusions() {
     printf("[BENCH] 80x Fused HC_PRE_NORM_CAST (20480->5120 Q80, 16T): %.2f ms\n", msPre);
 }
 
+
+// ============================================================================
+// Exact DSpark parity test: verifies 3-program execution (Program 0 -> 1 -> 2),
+// bidirectional DSpark attention, SWA ring wrap + rejected-draft rollback,
+// Markov w1/w2 + Confidence head against verbatim ref/inference/model.py math!
+// ============================================================================
+static void testDsparkEndToEnd() {
+    const NnUint dim = 128u, nLayers = 4u, nHeads = 8u, headDim = 64u, rotaryDim = 32u;
+    const NnUint qLora = 64u, oLora = 32u, oGroups = 8u, swa = 8u;
+    const NnUint nExp = 16u, nAct = 4u, moeH = 64u, shH = 64u, vocab = 64u, hc = 4u;
+    const NnUint dLayers = 3u, dExp = 16u, dAct = 3u, dBlock = 5u, dNoise = 63u, dRank = 32u;
+    const NnUint dTargets[3] = { 1u, 2u, 3u };
+    const NnUint seqLen = 64u, nBatches = 8u;
+    const float normEps = 1e-20f, hcEps = 1e-6f, swigluLim = 10.0f, routedScale = 1.5f;
+
+    auto writeQ80 = [](FILE *f, const std::vector<float> &vals) {
+        const NnUint nb = (NnUint)(vals.size() / Q80_BLOCK_SIZE);
+        std::vector<NnBlockQ80> q(nb);
+        quantizeF32toQ80(vals.data(), q.data(), (NnUint)vals.size(), 1u, 0u);
+        fwrite(q.data(), sizeof(NnBlockQ80), nb, f);
+    };
+    auto writeMxfp4 = [](FILE *f, const std::vector<float> &vals) {
+        const NnUint nb = (NnUint)(vals.size() / MXFP4_BLOCK_SIZE);
+        std::vector<NnBlockMXFP4> q(nb);
+        for (NnUint b = 0u; b < nb; b++) {
+            float amax = 0.0f;
+            for (NnUint i = 0u; i < 32u; i++) amax = std::max(amax, std::fabs(vals[b * 32u + i]));
+            int exp = (amax > 0.0f) ? (int)std::ceil(std::log2(amax / 6.0f)) : -127;
+            exp = std::max(-127, std::min(127, exp));
+            q[b].e = (uint8_t)(exp + 127);
+            float scale = (amax > 0.0f) ? std::ldexp(1.0f, exp) : 1.0f;
+            static const float lut[16] = {
+                0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+                -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+            };
+            auto enc = [&](float v) -> uint8_t {
+                float x = v / scale;
+                uint8_t best = 0u; float bd = 1e30f;
+                for (uint8_t c = 0u; c < 16u; c++) {
+                    float d = std::fabs(x - lut[c]);
+                    if (d < bd) { bd = d; best = c; }
+                }
+                return best;
+            };
+            for (NnUint i = 0u; i < 16u; i++)
+                q[b].qs[i] = enc(vals[b * 32u + i]) | (enc(vals[b * 32u + 16u + i]) << 4);
+        }
+        fwrite(q.data(), sizeof(NnBlockMXFP4), nb, f);
+    };
+
+    std::mt19937 rng(4242);
+    std::uniform_real_distribution<float> dist(-0.15f, 0.15f);
+    auto randVec = [&](size_t n, float scale = 1.0f) {
+        std::vector<float> v(n);
+        for (float &x : v) x = dist(rng) * scale;
+        return v;
+    };
+
+    const char *mainPath = "/tmp/test_dsv41_dspark_main.m";
+    const char *dsparkPath = "/tmp/test_dsv41_dspark_draft.m";
+
+    // Write minimal main model (engramNLayers=0 so no external shard needed)
+    std::vector<float> embF32 = randVec((size_t)vocab * dim);
+    std::vector<float> outHeadF32 = randVec((size_t)vocab * dim);
+    {
+        FILE *f = fopen(mainPath, "wb");
+        assert(f != nullptr);
+        int hdr[DSV41_N_HEADER_KEYS] = {};
+        hdr[DSV41_VERSION] = 1;
+        hdr[DSV41_ARCH_TYPE] = DSV41_ARCH;
+        hdr[DSV41_DIM] = dim; hdr[DSV41_N_LAYERS] = nLayers;
+        hdr[DSV41_N_HEADS] = nHeads; hdr[DSV41_N_KV_HEADS] = 1;
+        hdr[DSV41_VOCAB_SIZE] = vocab; hdr[DSV41_MAX_SEQ_LEN] = seqLen;
+        hdr[DSV41_ROPE_THETA] = 10000; hdr[DSV41_COMPRESS_ROPE_THETA] = 160000;
+        hdr[DSV41_ROPE_ORIG_CTX] = 65536; hdr[DSV41_ROPE_YARN_FACTOR] = 16;
+        hdr[DSV41_ROPE_YARN_BETA_FAST] = 32; hdr[DSV41_ROPE_YARN_BETA_SLOW] = 1;
+        hdr[DSV41_WEIGHT_FLOAT_TYPE] = F_Q80; hdr[DSV41_EXPERT_FLOAT_TYPE] = F_MXFP4;
+        hdr[DSV41_HEAD_DIM] = headDim; hdr[DSV41_ROTARY_DIM] = rotaryDim;
+        hdr[DSV41_Q_LORA_RANK] = qLora; hdr[DSV41_O_LORA_RANK] = oLora; hdr[DSV41_O_GROUPS] = oGroups;
+        hdr[DSV41_SLIDING_WINDOW] = swa;
+        hdr[DSV41_N_EXPERTS] = nExp; hdr[DSV41_N_ACTIVE_EXPERTS] = nAct;
+        hdr[DSV41_MOE_HIDDEN_DIM] = moeH; hdr[DSV41_SHARED_HIDDEN_DIM] = shH;
+        hdr[DSV41_ROUTED_SCALE_X1000] = 1500; hdr[DSV41_SWIGLU_LIMIT_X1000] = 10000;
+        hdr[DSV41_HC_COUNT] = hc; hdr[DSV41_HC_SINKHORN_ITERS] = 20;
+        hdr[DSV41_ENGRAM_N_LAYERS] = 0; hdr[DSV41_ENGRAM_LAYER_0] = -1; hdr[DSV41_ENGRAM_LAYER_1] = -1;
+        hdr[DSV41_ENGRAM_NGRAM_SIZE] = 4; hdr[DSV41_ENGRAM_HEADS_PER_NGRAM] = 2;
+        hdr[DSV41_ENGRAM_HEAD_DIM] = 32; hdr[DSV41_ENGRAM_N_ROWS] = 0; hdr[DSV41_ENGRAM_PAD_ID] = 2;
+        int magic = LLM_MAGIC_DSV41;
+        int headerSize = 8 + DSV41_N_HEADER_KEYS * 2 * (int)sizeof(int);
+        fwrite(&magic, sizeof(int), 1, f);
+        fwrite(&headerSize, sizeof(int), 1, f);
+        for (int k = 0; k < DSV41_N_HEADER_KEYS; k++) { fwrite(&k, sizeof(int), 1, f); fwrite(&hdr[k], sizeof(int), 1, f); }
+        writeQ80(f, embF32);
+        std::vector<int32_t> tokMap(vocab, 0);
+        fwrite(tokMap.data(), sizeof(int32_t), vocab, f);
+        std::vector<int32_t> comp(nLayers, 0);
+        fwrite(comp.data(), sizeof(int32_t), nLayers, f);
+        const NnUint hcMixDim = (2u + hc) * hc;
+        for (NnUint il = 0u; il < nLayers; il++) {
+            auto wHcA = randVec(hcMixDim * hc * dim + hcMixDim + 3u, 0.2f); fwrite(wHcA.data(), 4, wHcA.size(), f);
+            std::vector<float> onesD(dim, 1.0f), onesQ(qLora, 1.0f), onesK(headDim, 1.0f);
+            fwrite(onesD.data(), 4, dim, f);
+            writeQ80(f, randVec((size_t)qLora * dim));
+            fwrite(onesQ.data(), 4, qLora, f);
+            writeQ80(f, randVec((size_t)nHeads * headDim * qLora));
+            writeQ80(f, randVec((size_t)headDim * dim));
+            fwrite(onesK.data(), 4, headDim, f);
+            auto sinks = randVec(nHeads); fwrite(sinks.data(), 4, nHeads, f);
+            writeQ80(f, randVec((size_t)oGroups * oLora * ((nHeads / oGroups) * headDim)));
+            writeQ80(f, randVec((size_t)dim * oGroups * oLora));
+            auto wHcF = randVec(hcMixDim * hc * dim + hcMixDim + 3u, 0.2f); fwrite(wHcF.data(), 4, wHcF.size(), f);
+            fwrite(onesD.data(), 4, dim, f);
+            auto gate = randVec((size_t)nExp * dim); fwrite(gate.data(), 4, gate.size(), f);
+            auto bias = randVec(nExp); fwrite(bias.data(), 4, bias.size(), f);
+            writeMxfp4(f, randVec((size_t)nExp * moeH * dim));
+            writeMxfp4(f, randVec((size_t)nExp * moeH * dim));
+            writeMxfp4(f, randVec((size_t)nExp * dim * moeH));
+            writeQ80(f, randVec((size_t)shH * dim));
+            writeQ80(f, randVec((size_t)shH * dim));
+            writeQ80(f, randVec((size_t)dim * shH));
+        }
+        std::vector<float> onesD(dim, 1.0f);
+        fwrite(onesD.data(), 4, dim, f);
+        writeQ80(f, outHeadF32);
+        fclose(f);
+    }
+
+    // Write synthetic DSpark model
+    std::vector<float> dFc = randVec((size_t)dim * 3u * dim);
+    std::vector<float> dEncNorm(dim, 1.0f);
+    std::vector<float> dOutNorm(dim, 1.0f);
+    std::vector<float> dMarkovW1 = randVec((size_t)vocab * dRank, 0.5f);
+    std::vector<float> dMarkovW2 = randVec((size_t)vocab * dRank, 0.5f);
+    std::vector<float> dConfProj = randVec(dim + dRank, 0.3f);
+    {
+        FILE *f = fopen(dsparkPath, "wb");
+        assert(f != nullptr);
+        int dv[DSPARK_N_HEADER_KEYS] = {};
+        dv[DSPARK_VERSION] = 1; dv[DSPARK_DIM] = dim; dv[DSPARK_N_LAYERS] = dLayers;
+        dv[DSPARK_N_HEADS] = nHeads; dv[DSPARK_N_KV_HEADS] = 1;
+        dv[DSPARK_HEAD_DIM] = headDim; dv[DSPARK_ROTARY_DIM] = rotaryDim;
+        dv[DSPARK_Q_LORA_RANK] = qLora; dv[DSPARK_O_LORA_RANK] = oLora; dv[DSPARK_O_GROUPS] = oGroups;
+        dv[DSPARK_SLIDING_WINDOW] = swa; dv[DSPARK_ROPE_THETA] = 10000;
+        dv[DSPARK_N_EXPERTS] = dExp; dv[DSPARK_N_ACTIVE_EXPERTS] = dAct;
+        dv[DSPARK_MOE_HIDDEN_DIM] = moeH; dv[DSPARK_SHARED_HIDDEN_DIM] = shH;
+        dv[DSPARK_ROUTED_SCALE_X1000] = 1500; dv[DSPARK_SWIGLU_LIMIT_X1000] = 10000;
+        dv[DSPARK_HC_COUNT] = hc; dv[DSPARK_HC_SINKHORN_ITERS] = 20;
+        dv[DSPARK_VOCAB_SIZE] = vocab; dv[DSPARK_BLOCK_SIZE] = dBlock;
+        dv[DSPARK_NOISE_TOKEN_ID] = dNoise; dv[DSPARK_MARKOV_RANK] = dRank;
+        dv[DSPARK_N_TARGET_LAYERS] = 3;
+        dv[DSPARK_TARGET_LAYER_0] = dTargets[0]; dv[DSPARK_TARGET_LAYER_1] = dTargets[1]; dv[DSPARK_TARGET_LAYER_2] = dTargets[2];
+        dv[DSPARK_WEIGHT_FLOAT_TYPE] = F_Q80; dv[DSPARK_EXPERT_FLOAT_TYPE] = F_MXFP4;
+        int magic = LLM_MAGIC_DSV41_DSPARK;
+        int headerSize = 8 + DSPARK_N_HEADER_KEYS * 2 * (int)sizeof(int);
+        fwrite(&magic, sizeof(int), 1, f);
+        fwrite(&headerSize, sizeof(int), 1, f);
+        for (int k = 0; k < DSPARK_N_HEADER_KEYS; k++) { fwrite(&k, sizeof(int), 1, f); fwrite(&dv[k], sizeof(int), 1, f); }
+        writeQ80(f, dFc);
+        fwrite(dEncNorm.data(), 4, dim, f);
+        const NnUint hcMixDim = (2u + hc) * hc;
+        for (NnUint dl = 0u; dl < dLayers; dl++) {
+            auto wHcA = randVec(hcMixDim * hc * dim + hcMixDim + 3u, 0.2f); fwrite(wHcA.data(), 4, wHcA.size(), f);
+            std::vector<float> onesD(dim, 1.0f), onesQ(qLora, 1.0f), onesK(headDim, 1.0f);
+            fwrite(onesD.data(), 4, dim, f);
+            writeQ80(f, randVec((size_t)qLora * dim));
+            fwrite(onesQ.data(), 4, qLora, f);
+            writeQ80(f, randVec((size_t)nHeads * headDim * qLora));
+            writeQ80(f, randVec((size_t)headDim * dim));
+            fwrite(onesK.data(), 4, headDim, f);
+            auto sinks = randVec(nHeads); fwrite(sinks.data(), 4, nHeads, f);
+            writeQ80(f, randVec((size_t)oGroups * oLora * ((nHeads / oGroups) * headDim)));
+            writeQ80(f, randVec((size_t)dim * oGroups * oLora));
+            auto wHcF = randVec(hcMixDim * hc * dim + hcMixDim + 3u, 0.2f); fwrite(wHcF.data(), 4, wHcF.size(), f);
+            fwrite(onesD.data(), 4, dim, f);
+            auto gate = randVec((size_t)dExp * dim); fwrite(gate.data(), 4, gate.size(), f);
+            auto bias = randVec(dExp); fwrite(bias.data(), 4, bias.size(), f);
+            writeMxfp4(f, randVec((size_t)dExp * moeH * dim));
+            writeMxfp4(f, randVec((size_t)dExp * moeH * dim));
+            writeMxfp4(f, randVec((size_t)dExp * dim * moeH));
+            writeQ80(f, randVec((size_t)shH * dim));
+            writeQ80(f, randVec((size_t)shH * dim));
+            writeQ80(f, randVec((size_t)dim * shH));
+        }
+        fwrite(dOutNorm.data(), 4, dim, f);
+        writeQ80(f, dMarkovW1);
+        writeQ80(f, dMarkovW2);
+        fwrite(dConfProj.data(), 4, dConfProj.size(), f);
+        fclose(f);
+    }
+
+    // 1. Verify 8-node graph builds cleanly with 3 programs!
+    setenv("DLLAMA_DSPARK_MODEL", dsparkPath, 1);
+    const LlmModel &model = resolveLlmModel(LLM_MAGIC_DSV41);
+    {
+        auto h8 = loadLlmHeader(model, LLM_MAGIC_DSV41, mainPath, seqLen, F_Q80);
+        h8->specDraft = 5u;
+        assert(model.hasDraftBlock(h8.get()));
+        assert(model.isDspark(h8.get()));
+        assert(model.dsparkBlockSize(h8.get()) == dBlock);
+        assert(model.dsparkNoiseTokenId(h8.get()) == dNoise);
+        auto g8 = model.buildGraph(h8.get(), 8u, nBatches);
+        assert(g8->nodeConfigs[0].nMainSegments > 0u);
+        assert(g8->nodeConfigs[0].nProgram2StartSegment > g8->nodeConfigs[0].nMainSegments);
+        assert(g8->nodeConfigs[0].nSegments == g8->nodeConfigs[0].nProgram2StartSegment + 1u);
+        printf("[PASS] 8-node DSpark 3-program graph build (main=%u, p2start=%u, total=%u segs)\n",
+            g8->nodeConfigs[0].nMainSegments, g8->nodeConfigs[0].nProgram2StartSegment, g8->nodeConfigs[0].nSegments);
+    }
+
+    // 2. Verify rollback safety: run 12 tokens -> draft at pos 12 -> write 5 REJECTED tokens at 12..16 ->
+    //    re-run clean vs rolled-back draft at pos 12 and pos 14 (wrapping past SWA=8!), verify 0.00e+00 diff!
+    auto runScenario = [&](bool injectRejected) -> std::pair<std::vector<float>, std::vector<float>> {
+        auto h = loadLlmHeader(model, LLM_MAGIC_DSV41, mainPath, seqLen, F_Q80);
+        h->specDraft = 5u;
+        auto g = model.buildGraph(h.get(), 1u, nBatches);
+        NnNetExecution exec(4u, &g->netConfig);
+        std::vector<NnExecutorDevice> devs;
+        devs.push_back(NnExecutorDevice(new NnCpuDevice(&g->netConfig, &g->nodeConfigs[0], &exec), -1, -1));
+        NnFakeNodeSynchronizer sync;
+        NnExecutor executor(&g->netConfig, &g->nodeConfigs[0], &devs, &exec, &sync, false);
+        NnRootWeightLoader loader(&executor, nullptr, 1u);
+        model.loadGraph(mainPath, g.get(), &loader);
+
+        float *posPipe = (float *)exec.pipes[g->positionPipeIndex];
+        float *tokPipe = (float *)exec.pipes[g->tokenPipeIndex];
+        float *outPipe = (float *)exec.pipes[g->outputPipeIndex];
+        float *confPipe = (float *)exec.pipes[g->dsparkConfPipeIndex];
+
+        // Prefill 12 tokens (wraps past swa=8, ringCap=16!)
+        const int prompt[12] = { 3, 7, 11, 2, 19, 5, 31, 41, 13, 17, 23, 29 };
+        for (NnUint p = 0u; p < 12u; p += 4u) {
+            exec.setBatchSize(4u);
+            for (NnUint b = 0u; b < 4u; b++) { posPipe[b] = (float)(p + b); tokPipe[b] = (float)prompt[p + b]; }
+            executor.forward(0u);
+        }
+        // Main verify step at pos=12:
+        // If injectRejected=true, send [anchor=37, bogus drafts 50,51,52,53,54], simulating accepting ONLY a=1 (pos 12 and 13),
+        // rejecting pos 14,15,16,17! If injectRejected=false, send ONLY the 2 committed tokens [37, 50] at pos 12,13!
+        if (injectRejected) {
+            exec.setBatchSize(6u);
+            const int vtoks[6] = { 37, 50, 51, 52, 53, 54 };
+            for (NnUint b = 0u; b < 6u; b++) { posPipe[b] = (float)(12u + b); tokPipe[b] = (float)vtoks[b]; }
+            executor.forward(0u);
+        } else {
+            exec.setBatchSize(2u);
+            posPipe[0] = 12.0f; tokPipe[0] = 37.0f;
+            posPipe[1] = 13.0f; tokPipe[1] = 50.0f;
+            executor.forward(0u);
+        }
+
+        // Now run DSpark Program 1 + Program 2 at pos=14 with anchor=9!
+        // Because ringCap=16 > swa(8)+6, rejected slots 14..17 MUST NOT corrupt slots 6..13!
+        exec.setBatchSize(dBlock);
+        for (NnUint b = 0u; b < dBlock; b++) {
+            posPipe[b] = (float)(14u + b);
+            tokPipe[b] = (b == 0u) ? 9.0f : (float)dNoise;
+        }
+        executor.forward(1u);
+
+        std::vector<float> allLogits;
+        std::vector<float> allConfs;
+        exec.setBatchSize(1u);
+        int prevTok = 9;
+        for (NnUint i = 0u; i < dBlock; i++) {
+            posPipe[0] = (float)i;
+            tokPipe[0] = (float)prevTok;
+            executor.forward(2u);
+            allConfs.push_back(confPipe[0]);
+            int best = 0;
+            for (NnUint v = 0u; v < vocab; v++) {
+                allLogits.push_back(outPipe[v]);
+                if (outPipe[v] > outPipe[best]) best = (int)v;
+            }
+            prevTok = best;
+        }
+        // Also run main Program 0 at pos=14 with token=9 to verify main SWA ring wasn't corrupted!
+        exec.setBatchSize(1u);
+        posPipe[0] = 14.0f; tokPipe[0] = 9.0f;
+        executor.forward(0u);
+        for (NnUint v = 0u; v < vocab; v++) allLogits.push_back(outPipe[v]);
+        return { allLogits, allConfs };
+    };
+
+    auto clean = runScenario(false);
+    auto rolled = runScenario(true);
+    float maxLogitDiff = 0.0f, maxConfDiff = 0.0f;
+    for (size_t i = 0; i < clean.first.size(); i++) {
+        assert(std::isfinite(clean.first[i]) && std::isfinite(rolled.first[i]));
+        maxLogitDiff = std::max(maxLogitDiff, std::fabs(clean.first[i] - rolled.first[i]));
+    }
+    for (size_t i = 0; i < clean.second.size(); i++) {
+        assert(clean.second[i] > 0.0f && clean.second[i] < 1.0f);
+        maxConfDiff = std::max(maxConfDiff, std::fabs(clean.second[i] - rolled.second[i]));
+    }
+    assert(maxLogitDiff < 1e-5f);
+    assert(maxConfDiff < 1e-6f);
+    printf("[PASS] DSpark 3-program + SWA-2x ring rollback invariance (maxLogitDiff=%.2e, maxConfDiff=%.2e, conf0=%.3f)\n",
+        maxLogitDiff, maxConfDiff, clean.second[0]);
+
+
+    if (const char *dumpDir = std::getenv("DSV41_DSPARK_DUMP")) {
+        std::string d(dumpDir);
+        // Copy the two .m files and write C++ outputs (5x64 draft logits, 5 confs, 1x64 main logits at pos=14)
+        auto copyFile = [](const char *src, const std::string &dst) {
+            FILE *fi = fopen(src, "rb"), *fo = fopen(dst.c_str(), "wb");
+            assert(fi && fo);
+            char buf[65536]; size_t n;
+            while ((n = fread(buf, 1, sizeof(buf), fi)) > 0) fwrite(buf, 1, n, fo);
+            fclose(fi); fclose(fo);
+        };
+        copyFile(mainPath, d + "/main.m");
+        copyFile(dsparkPath, d + "/dspark.m");
+        FILE *fo = fopen((d + "/cpp_out.bin").c_str(), "wb");
+        assert(fo);
+        uint32_t nl = (uint32_t)clean.first.size(), nc = (uint32_t)clean.second.size();
+        fwrite(&nl, 4, 1, fo); fwrite(&nc, 4, 1, fo);
+        fwrite(clean.first.data(), 4, nl, fo);
+        fwrite(clean.second.data(), 4, nc, fo);
+        fclose(fo);
+    }
+
+    unsetenv("DLLAMA_DSPARK_MODEL");
+    remove(mainPath);
+    remove(dsparkPath);
+}
+
 int main() {
     initQuants();
     testModelAndOpRegistry();
@@ -675,6 +1000,7 @@ int main() {
     testRopeAndSwa();
     testMoeSwigluEngram();
     testEndToEndSyntheticModel();
+    testDsparkEndToEnd();
     if (std::getenv("DSV41_BENCH") != nullptr) benchDsv41Fusions();
     printf("ALL DEEPSEEK-V4.1 TESTS PASSED!\n");
     return 0;

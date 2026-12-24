@@ -109,6 +109,7 @@ NnExecutor::NnExecutor(NnNetConfig *netConfig, NnNodeConfig *nodeConfig, std::ve
     bool useSynchronizer = netConfig->nNodes > 1;
     startEndStep = 0u;
     mainEndStep = 0u;
+    program2StartStep = 0u;
     for (NnUint segmentIndex = 0; segmentIndex < nodeConfig->nSegments; segmentIndex++) {
         NnDevice *device = nullptr;
         for (NnExecutorDevice &d : *devices) {
@@ -137,6 +138,8 @@ NnExecutor::NnExecutor(NnNetConfig *netConfig, NnNodeConfig *nodeConfig, std::ve
             startEndStep = (NnUint)steps.size();
         if (segmentIndex + 1u == nodeConfig->nMainSegments)
             mainEndStep = (NnUint)steps.size();
+        if (nodeConfig->nProgram2StartSegment > 0u && segmentIndex + 1u == nodeConfig->nProgram2StartSegment)
+            program2StartStep = (NnUint)steps.size();
     }
 
     steps.shrink_to_fit();
@@ -170,8 +173,9 @@ NnExecutor::NnExecutor(NnNetConfig *netConfig, NnNodeConfig *nodeConfig, std::ve
             s.serialLen = 1u;
             s.parallelLen = 1u;
             s.tiny = isTiny(s);
-            s.entry = i == 0u || i == startEndStep || i == mainEndStep;
-            const bool nextIsEntry = i + 1u == n || i + 1u == startEndStep || i + 1u == mainEndStep;
+            const bool hasP2 = program2StartStep > 0u;
+            s.entry = i == 0u || i == startEndStep || i == mainEndStep || (hasP2 && i == program2StartStep);
+            const bool nextIsEntry = i + 1u == n || i + 1u == startEndStep || i + 1u == mainEndStep || (hasP2 && i + 1u == program2StartStep);
             if (!fuse || nextIsEntry || s.type != STEP_EXECUTE_OP) continue;
             if (isTiny(s) && isTiny(steps[i + 1u]))
                 s.serialLen = 1u + steps[i + 1u].serialLen;
@@ -530,21 +534,38 @@ static void workerLoop(NnExecutorThread *thread) {
 
 void NnExecutor::forward(NnUint program) {
     assert(netExecution->batchSize > 0);
+    NnUint startStep = 0u;
     if (program == 0u) {
         context.stepEnd = mainEndStep;
         context.jumpFrom = UINT_MAX;
         context.jumpTo = 0u;
-    } else {
-        if (program != 1u || mainEndStep == context.nSteps)
+    } else if (program == 1u) {
+        if (mainEndStep == context.nSteps)
             throw NnExecutorException("This graph has no draft program");
+        if (program2StartStep > 0u) {
+            startStep = mainEndStep;
+            context.stepEnd = program2StartStep;
+            context.jumpFrom = UINT_MAX;
+            context.jumpTo = 0u;
+        } else {
+            context.stepEnd = context.nSteps;
+            context.jumpFrom = startEndStep;
+            context.jumpTo = mainEndStep;
+        }
+    } else if (program == 2u) {
+        if (program2StartStep == 0u || program2StartStep >= context.nSteps)
+            throw NnExecutorException("This graph has no program 2");
+        startStep = program2StartStep;
         context.stepEnd = context.nSteps;
-        context.jumpFrom = startEndStep;
-        context.jumpTo = mainEndStep;
+        context.jumpFrom = UINT_MAX;
+        context.jumpTo = 0u;
+    } else {
+        throw NnExecutorException("Unsupported program index");
     }
 
     NnUint nThreads = netExecution->nThreads;
     context.isAlive.store(true, std::memory_order_relaxed);
-    context.currentStepIndex.store(0u, std::memory_order_relaxed);
+    context.currentStepIndex.store(startStep, std::memory_order_relaxed);
     context.doneThreadCount.store(0u, std::memory_order_relaxed);
     context.batchSize = netExecution->batchSize;
     context.fuseSerial = netExecution->batchSize <= context.fuseMaxBatch;

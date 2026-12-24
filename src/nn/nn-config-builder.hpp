@@ -59,10 +59,12 @@ public:
     std::list<NnSegmentConfig> segments;
 
     NnUint nMainSegments;
+    NnUint nProgram2StartSegment;
 
     NnNodeConfigBuilder(NnUint nodeIndex) {
         this->nodeIndex = nodeIndex;
         this->nMainSegments = 0u;
+        this->nProgram2StartSegment = 0u;
     }
 
     NnUint addBuffer(const char *name, NnSize3D size, bool initZero = false) {
@@ -78,6 +80,10 @@ public:
     // The segments added so far are program 0; segment 0 and the ones added from now on are program 1.
     void endMainProgram() {
         nMainSegments = segments.size();
+    }
+
+    void startProgram2() {
+        nProgram2StartSegment = segments.size();
     }
 
     NnNodeConfig build() {
@@ -96,6 +102,7 @@ public:
         config.segments = new NnSegmentConfig[config.nSegments];
         std::copy(segments.begin(), segments.end(), config.segments);
         config.nMainSegments = nMainSegments;
+        config.nProgram2StartSegment = nProgram2StartSegment;
         return config;
     }
 };

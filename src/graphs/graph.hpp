@@ -16,6 +16,7 @@ enum LlmMagic {
     LLM_MAGIC_QWEN35 = 0xA00ABCE,
     LLM_MAGIC_QWEN4 = 0xA00ABCF,
     LLM_MAGIC_DSV41 = 0xA00ABD0,
+    LLM_MAGIC_DSV41_DSPARK = 0xA00ABD1,
 };
 
 inline float convertNormEpsilon(int value) {
@@ -48,10 +49,12 @@ public:
     NnUint positionPipeIndex;
     NnUint tokenPipeIndex;
     NnUint outputPipeIndex;
+    NnUint dsparkConfPipeIndex;
 
     LlmGraph()
         : header(nullptr), netConfig(), nodeConfigs(nullptr),
-          positionPipeIndex(UINT_MAX), tokenPipeIndex(UINT_MAX), outputPipeIndex(UINT_MAX) {}
+          positionPipeIndex(UINT_MAX), tokenPipeIndex(UINT_MAX), outputPipeIndex(UINT_MAX),
+          dsparkConfPipeIndex(UINT_MAX) {}
     virtual ~LlmGraph();
 
 private:
@@ -93,6 +96,9 @@ public:
     virtual bool hasRecurrentState() const { return false; }
     virtual NnUint maxSpecDraft() const { return UINT_MAX; }
     virtual bool hasDraftBlock(const LlmHeader *header) const { (void)header; return false; }
+    virtual bool isDspark(const LlmHeader *header) const { (void)header; return false; }
+    virtual NnUint dsparkBlockSize(const LlmHeader *header) const { (void)header; return 0u; }
+    virtual NnUint dsparkNoiseTokenId(const LlmHeader *header) const { (void)header; return 0u; }
     virtual Summary summary(const LlmHeader *header) const { (void)header; return Summary{"Unknown", 0u, 0u, 0u, 0u}; }
 };
 

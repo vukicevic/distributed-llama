@@ -47,12 +47,22 @@ public:
         const LlmModel &model = resolveLlmModel(header->magic);
         maxDraft = std::min(args->specDraft, model.maxSpecDraft());
         mtpDraft = 0u;
+        isDspark = false;
+        dsparkBlockSize = 0u;
+        dsparkNoiseToken = 0u;
         if (maxDraft > 0u && model.hasDraftBlock(header)) {
             const char *env = std::getenv("DLLAMA_MTP_DRAFT");
             mtpDraft = std::min(env != nullptr ? (NnUint)std::atoi(env) : maxDraft, maxDraft);
+            isDspark = model.isDspark(header);
+            if (isDspark) {
+                dsparkBlockSize = model.dsparkBlockSize(header);
+                dsparkNoiseToken = model.dsparkNoiseTokenId(header);
+            }
         }
         const char *margin = std::getenv("DLLAMA_MTP_MARGIN");
         mtpMinMargin = margin != nullptr ? (float)std::atof(margin) : 1.5f;
+        const char *dconf = std::getenv("DLLAMA_DSPARK_CONF");
+        dsparkMinConf = dconf != nullptr ? (float)std::atof(dconf) : 0.0f;
         nForwards = nDrafted = nAccepted = nTokens = 0u;
     }
 
@@ -71,7 +81,41 @@ public:
         draft.clear();
         const NnUint limit = std::min(std::min(maxDraft, nBatches - 1u), maxNew > 0u ? maxNew - 1u : 0u);
         lookup(limit);
-        if (mtpDraft > 0u && limit > 0u) {
+        if (isDspark && mtpDraft > 0u && limit > 0u) {
+            const std::vector<int> found(draft);
+            draft.clear();
+            const NnUint avail = (pos < header->seqLen) ? (header->seqLen - pos) : 0u;
+            const NnUint blockRun = std::min(dsparkBlockSize, std::min(nBatches, avail));
+            const NnUint nSteps = std::min(std::min(mtpDraft, limit), blockRun);
+            if (blockRun > 0u && nSteps > 0u) {
+                inference->setProgram(1u);
+                inference->setBatchSize(blockRun);
+                inference->setPosition(pos);
+                inference->setToken(0u, token);
+                for (NnUint b = 1u; b < blockRun; b++)
+                    inference->setToken(b, dsparkNoiseToken);
+                inference->forward();
+                stepDraftCalls++;
+                inference->setProgram(2u);
+                inference->setBatchSize(1u);
+                int prevTok = token;
+                for (NnUint i = 0u; i < nSteps; i++) {
+                    inference->setPosition(i);
+                    inference->setToken(0u, prevTok);
+                    inference->forward();
+                    const float conf = (inference->dsparkConfPipe != nullptr) ? inference->dsparkConfPipe[0] : 1.0f;
+                    prevTok = argmax(0u);
+                    if (i == 0u && !found.empty() && found[0] == prevTok && found.size() >= nSteps) {
+                        draft = found;
+                        break;
+                    }
+                    if (dsparkMinConf > 0.0f && conf < dsparkMinConf)
+                        break;
+                    draft.push_back(prevTok);
+                }
+                inference->setProgram(0u);
+            }
+        } else if (mtpDraft > 0u && limit > 0u) {
             // Step i runs at position pos + i: it reads the residual of the position before and token i.
             // A lookup draft is kept only if the draft block predicts the same first token.
             const std::vector<int> found(draft);
@@ -156,7 +200,11 @@ private:
     NnUint nNodes;
     NnUint maxDraft;
     NnUint mtpDraft;
+    bool isDspark;
+    NnUint dsparkBlockSize;
+    NnUint dsparkNoiseToken;
     float mtpMinMargin;
+    float dsparkMinConf;
     float margin; // best logit minus the runner-up, set by argmax()
     std::vector<int> draft;
 

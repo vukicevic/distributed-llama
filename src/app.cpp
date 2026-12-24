@@ -211,6 +211,7 @@ RootLlmInference::RootLlmInference(LlmGraph *graph, NnNetExecution *execution, N
     this->tokenPipe = (float *)execution->pipes[graph->tokenPipeIndex];
     this->positionPipe = (float *)execution->pipes[graph->positionPipeIndex];
     this->outputPipe = (float *)execution->pipes[graph->outputPipeIndex];
+    this->dsparkConfPipe = (graph->dsparkConfPipeIndex != UINT_MAX) ? (float *)execution->pipes[graph->dsparkConfPipeIndex] : nullptr;
     this->execution = execution;
     this->executor = executor;
     this->network = network; // May be nullptr!
@@ -238,6 +239,8 @@ void RootLlmInference::setPosition(NnUint position) {
 void RootLlmInference::setToken(NnUint batchIndex, NnUint token) {
     assert(batchIndex >= 0 && batchIndex < execution->batchSize);
     tokenPipe[batchIndex] = (float)token;
+    if (batchIndex == 0u)
+        controlPacket.token0 = token;
 }
 
 void RootLlmInference::forward() {
@@ -259,6 +262,7 @@ WorkerLlmInference::WorkerLlmInference(NnNetExecution *execution, NnNetwork *net
     this->execution = execution;
     this->network = network;
     this->positionPipe = (float *)execution->pipes[0];
+    this->tokenPipe = (execution->nPipes > 1u) ? (float *)execution->pipes[1] : nullptr;
 }
 
 bool WorkerLlmInference::tryReadControlPacket() {
@@ -272,6 +276,8 @@ bool WorkerLlmInference::tryReadControlPacket() {
     }
     for (NnUint i = 0; i < controlPacket.batchSize; i++)
         positionPipe[i] = (float)(controlPacket.position + i);
+    if (controlPacket.program == 2u && tokenPipe != nullptr)
+        tokenPipe[0] = (float)controlPacket.token0;
     execution->setBatchSize(controlPacket.batchSize);
     program = controlPacket.program;
     return true;

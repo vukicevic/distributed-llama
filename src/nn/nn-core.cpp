@@ -130,6 +130,10 @@ const char *opCodeToString(NnOpCode code) {
     if (code == OP_DSV4_ENGRAM_GATE) return "DSV4_ENGRAM_GATE";
     if (code == OP_DSV4_HC_MIXES) return "DSV4_HC_MIXES";
     if (code == OP_DSV4_HC_PRE_NORM_CAST) return "DSV4_HC_PRE_NORM_CAST";
+    if (code == OP_DSV4_DSPARK_FEAT) return "DSV4_DSPARK_FEAT";
+    if (code == OP_DSV4_DSPARK_ATT) return "DSV4_DSPARK_ATT";
+    if (code == OP_DSV4_DSPARK_MARKOV_EMBED) return "DSV4_DSPARK_MARKOV_EMBED";
+    if (code == OP_DSV4_DSPARK_ADD_CONF) return "DSV4_DSPARK_ADD_CONF";
     throw std::invalid_argument("Unknown op code: " + std::to_string(code));
 }
 

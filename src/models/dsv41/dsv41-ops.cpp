@@ -407,19 +407,21 @@ static void dsv4RopeForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnUint 
 
 static void initDsv4KvWriteForward(NnCpuOpContext *context) {
     const NnDsv4KvWriteOpConfig *cfg = (const NnDsv4KvWriteOpConfig *)context->opConfig;
-    ASSERT_EQ((NnUint)context->outputSize.length, cfg->windowSize * context->inputSize.x);
+    const NnUint cap = cfg->ringCapacity ? cfg->ringCapacity : cfg->windowSize;
+    ASSERT_EQ((NnUint)context->outputSize.length, cap * context->inputSize.x);
 }
 
 static void dsv4KvWriteForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
     const NnDsv4KvWriteOpConfig *cfg = (const NnDsv4KvWriteOpConfig *)context->opConfig;
     const float *positions = (const float *)context->pipes[cfg->positionPipeIndex];
     const NnUint headDim = context->inputSize.x;
+    const NnUint cap = cfg->ringCapacity ? cfg->ringCapacity : cfg->windowSize;
     float *cache = (float *)context->output[0];
     SPLIT_THREADS(start, end, headDim, nThreads, threadIndex);
     if (start >= end) return;
     for (NnUint b = 0u; b < batchSize; b++) {
         const NnUint pos = (NnUint)positions[b];
-        const NnUint slot = pos % cfg->windowSize;
+        const NnUint slot = pos % cap;
         const float *src = (const float *)context->input[b];
         std::memcpy(cache + (NnSize)slot * headDim + start, src + start, (NnSize)(end - start) * sizeof(float));
     }
@@ -439,6 +441,7 @@ static void dsv4SwaAttForward_F32_F32_F32(NnUint nThreads, NnUint threadIndex, N
     const float *sinks = (const float *)context->weight;
     const NnUint headDim = cfg->headDim;
     const NnUint win = cfg->windowSize;
+    const NnUint cap = cfg->ringCapacity ? cfg->ringCapacity : win;
     const NnUint total = batchSize * cfg->localHeads;
     SPLIT_THREADS(start, end, total, nThreads, threadIndex);
 
@@ -454,7 +457,7 @@ static void dsv4SwaAttForward_F32_F32_F32(NnUint nThreads, NnUint threadIndex, N
 
         float maxScore = sinks[h];
         for (NnUint t = 0u; t < nAttend; t++) {
-            const float *k = kvCache + (NnSize)((startPos + t) % win) * headDim;
+            const float *k = kvCache + (NnSize)((startPos + t) % cap) * headDim;
             float dot = 0.0f;
 #if defined(__AVX2__)
             __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
@@ -481,7 +484,7 @@ static void dsv4SwaAttForward_F32_F32_F32(NnUint nThreads, NnUint threadIndex, N
         std::memset(out, 0, (NnSize)headDim * sizeof(float));
         for (NnUint t = 0u; t < nAttend; t++) {
             const float w = scores[t] * invDenom;
-            const float *v = kvCache + (NnSize)((startPos + t) % win) * headDim;
+            const float *v = kvCache + (NnSize)((startPos + t) % cap) * headDim;
 #if defined(__AVX2__)
             const __m256 vw = _mm256_set1_ps(w);
             NnUint d = 0u;
@@ -1283,6 +1286,7 @@ static void dsv4SwaAttForward_F32_F32_Q80(NnUint nThreads, NnUint threadIndex, N
     const NnUint headDim = cfg->headDim;
     const NnUint nbHead = headDim / Q80_BLOCK_SIZE;
     const NnUint win = cfg->windowSize;
+    const NnUint cap = cfg->ringCapacity ? cfg->ringCapacity : win;
     const NnUint total = batchSize * cfg->localHeads;
     SPLIT_THREADS(start, end, total, nThreads, threadIndex);
 
@@ -1299,7 +1303,7 @@ static void dsv4SwaAttForward_F32_F32_Q80(NnUint nThreads, NnUint threadIndex, N
 
         float maxScore = sinks[h];
         for (NnUint t = 0u; t < nAttend; t++) {
-            const float *k = kvCache + (NnSize)((startPos + t) % win) * headDim;
+            const float *k = kvCache + (NnSize)((startPos + t) % cap) * headDim;
             float dot = 0.0f;
 #if defined(__AVX2__)
             __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
@@ -1326,7 +1330,7 @@ static void dsv4SwaAttForward_F32_F32_Q80(NnUint nThreads, NnUint threadIndex, N
         std::memset(out, 0, (NnSize)headDim * sizeof(float));
         for (NnUint t = 0u; t < nAttend; t++) {
             const float w = scores[t] * invDenom;
-            const float *v = kvCache + (NnSize)((startPos + t) % win) * headDim;
+            const float *v = kvCache + (NnSize)((startPos + t) % cap) * headDim;
 #if defined(__AVX2__)
             const __m256 vw = _mm256_set1_ps(w);
             NnUint d = 0u;
@@ -1485,6 +1489,328 @@ static bool dsv4FusedW13ClampQ80(NnCpuOpContext *contexts, NnUint nThreads, NnUi
 #endif
 }
 
+
+// ============================================================================
+// DeepSeek-V4.1 DSpark Speculative Decoding Ops
+// ============================================================================
+
+static void initDsv4DsparkFeatForward(NnCpuOpContext *context) {
+    const NnDsv4DsparkFeatOpConfig *cfg = (const NnDsv4DsparkFeatOpConfig *)context->opConfig;
+    ASSERT_EQ(context->inputSize.x % cfg->hcCount, 0u);
+    const NnUint dim = context->inputSize.x / cfg->hcCount;
+    ASSERT_EQ(context->outputSize.x, dim * cfg->nTargetLayers);
+    assert(cfg->slotIndex < cfg->nTargetLayers);
+}
+
+static void dsv4DsparkFeatForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
+    const NnDsv4DsparkFeatOpConfig *cfg = (const NnDsv4DsparkFeatOpConfig *)context->opConfig;
+    const NnUint hc = cfg->hcCount;
+    const NnUint dim = context->inputSize.x / hc;
+    const NnUint outOff = cfg->slotIndex * dim;
+    const float invHc = 1.0f / (float)hc;
+    SPLIT_THREADS(start, end, dim, nThreads, threadIndex);
+    if (start >= end) return;
+
+    for (NnUint b = 0u; b < batchSize; b++) {
+        const float *in = (const float *)context->input[b];
+        float *out = (float *)context->output[b] + outOff;
+        if (hc == 4u) {
+            const float *s0 = in;
+            const float *s1 = in + dim;
+            const float *s2 = in + 2u * dim;
+            const float *s3 = in + 3u * dim;
+            NnUint i = start;
+#if defined(__AVX2__)
+            const __m256 vinv = _mm256_set1_ps(0.25f);
+            for (; i + 7u < end; i += 8u) {
+                __m256 sum = _mm256_add_ps(_mm256_loadu_ps(s0 + i), _mm256_loadu_ps(s1 + i));
+                sum = _mm256_add_ps(sum, _mm256_add_ps(_mm256_loadu_ps(s2 + i), _mm256_loadu_ps(s3 + i)));
+                _mm256_storeu_ps(out + i, _mm256_mul_ps(sum, vinv));
+            }
+#endif
+            for (; i < end; i++)
+                out[i] = 0.25f * (s0[i] + s1[i] + s2[i] + s3[i]);
+        } else {
+            for (NnUint i = start; i < end; i++) {
+                float acc = 0.0f;
+                for (NnUint k = 0u; k < hc; k++) acc += in[k * dim + i];
+                out[i] = acc * invHc;
+            }
+        }
+    }
+}
+
+static void initDsv4DsparkAttForward(NnCpuOpContext *context) {
+    const NnDsv4DsparkAttOpConfig *cfg = (const NnDsv4DsparkAttOpConfig *)context->opConfig;
+    ASSERT_EQ(context->inputSize.x, cfg->localHeads * cfg->headDim);
+    ASSERT_EQ(context->outputSize.x, cfg->localHeads * cfg->headDim);
+    ASSERT_EQ(context->weightSize.x, cfg->localHeads);
+}
+
+static inline void dsv4DsparkAttHeadCore(
+    const float *q, const float *kvCache, const float *blockKv,
+    NnUint startPos, NnUint nHist, NnUint cap, NnUint batchSize,
+    NnUint headDim, float kqScale, float sinkVal,
+    float *scores, float *out
+) {
+    const NnUint nTotal = nHist + batchSize;
+    float maxScore = sinkVal;
+    for (NnUint t = 0u; t < nTotal; t++) {
+        const float *k = (t < nHist)
+            ? (kvCache + (NnSize)((startPos + t) % cap) * headDim)
+            : (blockKv + (NnSize)(t - nHist) * headDim);
+        float dot = 0.0f;
+#if defined(__AVX2__)
+        __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+        NnUint d = 0u;
+        for (; d + 15u < headDim; d += 16u) {
+            acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(q + d), _mm256_loadu_ps(k + d), acc0);
+            acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(q + d + 8u), _mm256_loadu_ps(k + d + 8u), acc1);
+        }
+        dot = horizontalSum_avx2(_mm256_add_ps(acc0, acc1));
+        for (; d < headDim; d++) dot += q[d] * k[d];
+#else
+        for (NnUint d = 0u; d < headDim; d++) dot += q[d] * k[d];
+#endif
+        const float sc = dot * kqScale;
+        scores[t] = sc;
+        if (sc > maxScore) maxScore = sc;
+    }
+    float denom = std::exp(sinkVal - maxScore);
+    for (NnUint t = 0u; t < nTotal; t++) {
+        scores[t] = std::exp(scores[t] - maxScore);
+        denom += scores[t];
+    }
+    const float invDenom = 1.0f / denom;
+    std::memset(out, 0, (NnSize)headDim * sizeof(float));
+    for (NnUint t = 0u; t < nTotal; t++) {
+        const float w = scores[t] * invDenom;
+        const float *v = (t < nHist)
+            ? (kvCache + (NnSize)((startPos + t) % cap) * headDim)
+            : (blockKv + (NnSize)(t - nHist) * headDim);
+#if defined(__AVX2__)
+        const __m256 vw = _mm256_set1_ps(w);
+        NnUint d = 0u;
+        for (; d + 7u < headDim; d += 8u)
+            _mm256_storeu_ps(out + d, _mm256_fmadd_ps(vw, _mm256_loadu_ps(v + d), _mm256_loadu_ps(out + d)));
+        for (; d < headDim; d++) out[d] += w * v[d];
+#else
+        for (NnUint d = 0u; d < headDim; d++) out[d] += w * v[d];
+#endif
+    }
+}
+
+static void dsv4DsparkAttForward_F32_F32_F32(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
+    const NnDsv4DsparkAttOpConfig *cfg = (const NnDsv4DsparkAttOpConfig *)context->opConfig;
+    const float *positions = (const float *)context->pipes[cfg->positionPipeIndex];
+    const float *kvCache = (const float *)context->buffers[cfg->kvCacheBufferIndex];
+    const float *blockKv = (const float *)context->buffers[cfg->blockKvBufferIndex];
+    const float *ropeCache = (cfg->ropeCacheBufferIndex != ~0u) ? (const float *)context->buffers[cfg->ropeCacheBufferIndex] : nullptr;
+    const float *sinks = (const float *)context->weight;
+    const NnUint headDim = cfg->headDim;
+    const NnUint win = cfg->windowSize;
+    const NnUint cap = cfg->ringCapacity ? cfg->ringCapacity : win;
+    const NnUint basePos = (NnUint)positions[0];
+    const NnUint startPos = (basePos > win) ? (basePos - win) : 0u;
+    const NnUint nHist = basePos - startPos;
+    const NnUint total = batchSize * cfg->localHeads;
+    SPLIT_THREADS(start, end, total, nThreads, threadIndex);
+
+    std::vector<float> scores(nHist + batchSize);
+    for (NnUint idx = start; idx < end; idx++) {
+        const NnUint b = idx / cfg->localHeads;
+        const NnUint h = idx % cfg->localHeads;
+        const NnUint pos = (NnUint)positions[b];
+        const float *q = (const float *)context->input[b] + (NnSize)h * headDim;
+        float *out = (float *)context->output[b] + (NnSize)h * headDim;
+        dsv4DsparkAttHeadCore(q, kvCache, blockKv, startPos, nHist, cap, batchSize, headDim, cfg->kqScale, sinks[h], scores.data(), out);
+        if (ropeCache != nullptr && cfg->rotaryDim > 0u) {
+            assert(pos < cfg->seqLen);
+            const float *cs = ropeCache + (NnSize)pos * cfg->rotaryDim;
+            float *outR = out + cfg->rotaryOffset;
+            const NnUint half = cfg->rotaryDim / 2u;
+            for (NnUint i = 0u; i < half; i++) {
+                const float x0 = outR[2u * i], x1 = outR[2u * i + 1u];
+                const float c = cs[2u * i], s = cs[2u * i + 1u];
+                outR[2u * i] = x0 * c + x1 * s;
+                outR[2u * i + 1u] = -x0 * s + x1 * c;
+            }
+        }
+    }
+}
+
+static void dsv4DsparkAttForward_F32_F32_Q80(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
+    const NnDsv4DsparkAttOpConfig *cfg = (const NnDsv4DsparkAttOpConfig *)context->opConfig;
+    const float *positions = (const float *)context->pipes[cfg->positionPipeIndex];
+    const float *kvCache = (const float *)context->buffers[cfg->kvCacheBufferIndex];
+    const float *blockKv = (const float *)context->buffers[cfg->blockKvBufferIndex];
+    const float *ropeCache = (cfg->ropeCacheBufferIndex != ~0u) ? (const float *)context->buffers[cfg->ropeCacheBufferIndex] : nullptr;
+    const float *sinks = (const float *)context->weight;
+    const NnUint headDim = cfg->headDim;
+    const NnUint win = cfg->windowSize;
+    const NnUint cap = cfg->ringCapacity ? cfg->ringCapacity : win;
+    const NnUint nbHead = headDim / Q80_BLOCK_SIZE;
+    const NnUint basePos = (NnUint)positions[0];
+    const NnUint startPos = (basePos > win) ? (basePos - win) : 0u;
+    const NnUint nHist = basePos - startPos;
+    const NnUint total = batchSize * cfg->localHeads;
+    SPLIT_THREADS(start, end, total, nThreads, threadIndex);
+
+    float scoresStack[256];
+    std::vector<float> scoresHeap;
+    float *scores = scoresStack;
+    if (nHist + batchSize > 256u) {
+        scoresHeap.resize(nHist + batchSize);
+        scores = scoresHeap.data();
+    }
+    alignas(32) float outBuf[512];
+    std::vector<float> outHeap;
+    float *out = outBuf;
+    if (headDim > 512u) {
+        outHeap.resize(headDim);
+        out = outHeap.data();
+    }
+
+    for (NnUint idx = start; idx < end; idx++) {
+        const NnUint b = idx / cfg->localHeads;
+        const NnUint h = idx % cfg->localHeads;
+        const NnUint pos = (NnUint)positions[b];
+        const float *q = (const float *)context->input[b] + (NnSize)h * headDim;
+        dsv4DsparkAttHeadCore(q, kvCache, blockKv, startPos, nHist, cap, batchSize, headDim, cfg->kqScale, sinks[h], scores, out);
+        if (ropeCache != nullptr && cfg->rotaryDim > 0u) {
+            assert(pos < cfg->seqLen);
+            const float *cs = ropeCache + (NnSize)pos * cfg->rotaryDim;
+            float *outR = out + cfg->rotaryOffset;
+            const NnUint half = cfg->rotaryDim / 2u;
+            for (NnUint i = 0u; i < half; i++) {
+                const float x0 = outR[2u * i], x1 = outR[2u * i + 1u];
+                const float c = cs[2u * i], s = cs[2u * i + 1u];
+                outR[2u * i] = x0 * c + x1 * s;
+                outR[2u * i + 1u] = -x0 * s + x1 * c;
+            }
+        }
+        NnBlockQ80 *outQ = (NnBlockQ80 *)context->output[b] + (NnSize)h * nbHead;
+        for (NnUint j = 0u; j < nbHead; j++)
+            dsv4QuantizeBlock32_avx2(out + j * 32u, &outQ[j]);
+    }
+}
+
+static void initDsv4DsparkMarkovEmbedForward(NnCpuOpContext *context) {
+    const NnDsv4DsparkMarkovEmbedOpConfig *cfg = (const NnDsv4DsparkMarkovEmbedOpConfig *)context->opConfig;
+    ASSERT_EQ(context->outputSize.x, cfg->markovRank);
+    ASSERT_EQ(context->weightSize.x, cfg->markovRank);
+    ASSERT_EQ(context->weightSize.y, cfg->vocabSize);
+}
+
+static void dsv4DsparkMarkovEmbedForward_F32_Q80_F32(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
+    (void)nThreads;
+    if (threadIndex != 0u) return;
+    const NnDsv4DsparkMarkovEmbedOpConfig *cfg = (const NnDsv4DsparkMarkovEmbedOpConfig *)context->opConfig;
+    const NnUint rank = cfg->markovRank;
+    const NnUint nb = rank / Q80_BLOCK_SIZE;
+    const NnBlockQ80 *table = (const NnBlockQ80 *)context->weight;
+    NnBlockQ80 *q80OutBase = (cfg->q80BufferIndex != ~0u) ? (NnBlockQ80 *)context->buffers[cfg->q80BufferIndex] : nullptr;
+
+    for (NnUint b = 0u; b < batchSize; b++) {
+        const NnUint tok = (NnUint)(*((const float *)context->input[b]));
+        assert(tok < cfg->vocabSize);
+        const NnBlockQ80 *srcRow = table + (NnSize)tok * nb;
+        float *dstF32 = (float *)context->output[b];
+        for (NnUint j = 0u; j < nb; j++) {
+            const float d = CONVERT_F16_TO_F32(srcRow[j].d);
+            for (NnUint k = 0u; k < Q80_BLOCK_SIZE; k++)
+                dstF32[j * Q80_BLOCK_SIZE + k] = d * (float)srcRow[j].qs[k];
+        }
+        if (q80OutBase != nullptr)
+            std::memcpy(q80OutBase + (NnSize)b * nb, srcRow, (NnSize)nb * sizeof(NnBlockQ80));
+    }
+}
+
+static void dsv4DsparkMarkovEmbedForward_F32_F32_F32(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
+    (void)nThreads;
+    if (threadIndex != 0u) return;
+    const NnDsv4DsparkMarkovEmbedOpConfig *cfg = (const NnDsv4DsparkMarkovEmbedOpConfig *)context->opConfig;
+    const NnUint rank = cfg->markovRank;
+    const NnUint nb = rank / Q80_BLOCK_SIZE;
+    const float *table = (const float *)context->weight;
+    NnBlockQ80 *q80OutBase = (cfg->q80BufferIndex != ~0u) ? (NnBlockQ80 *)context->buffers[cfg->q80BufferIndex] : nullptr;
+
+    for (NnUint b = 0u; b < batchSize; b++) {
+        const NnUint tok = (NnUint)(*((const float *)context->input[b]));
+        assert(tok < cfg->vocabSize);
+        const float *srcRow = table + (NnSize)tok * rank;
+        float *dstF32 = (float *)context->output[b];
+        std::memcpy(dstF32, srcRow, (NnSize)rank * sizeof(float));
+        if (q80OutBase != nullptr) {
+            NnBlockQ80 *qRow = q80OutBase + (NnSize)b * nb;
+            for (NnUint j = 0u; j < nb; j++)
+                dsv4QuantizeBlock32_avx2(srcRow + j * Q80_BLOCK_SIZE, &qRow[j]);
+        }
+    }
+}
+
+static void initDsv4DsparkAddConfForward(NnCpuOpContext *context) {
+    const NnDsv4DsparkAddConfOpConfig *cfg = (const NnDsv4DsparkAddConfOpConfig *)context->opConfig;
+    ASSERT_EQ(context->inputSize.x, context->outputSize.x);
+    ASSERT_EQ(context->weightSize.x, cfg->dim + cfg->markovRank);
+}
+
+static void dsv4DsparkAddConfForward_F32_F32_F32(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
+    const NnDsv4DsparkAddConfOpConfig *cfg = (const NnDsv4DsparkAddConfOpConfig *)context->opConfig;
+    const float *positions = (const float *)context->pipes[cfg->positionPipeIndex];
+    const float *baseLogitsAll = (const float *)context->buffers[cfg->baseLogitsBufferIndex];
+    const NnUint localVocab = context->inputSize.x;
+
+    SPLIT_THREADS(start, end, localVocab, nThreads, threadIndex);
+    if (start < end) {
+        for (NnUint b = 0u; b < batchSize; b++) {
+            const NnUint stepIdx = (NnUint)positions[b];
+            const float *baseRow = baseLogitsAll + (NnSize)stepIdx * localVocab;
+            const float *biasRow = (const float *)context->input[b];
+            float *outRow = (float *)context->output[b];
+            NnUint j = start;
+#if defined(__AVX2__)
+            for (; j + 7u < end; j += 8u)
+                _mm256_storeu_ps(outRow + j, _mm256_add_ps(_mm256_loadu_ps(baseRow + j), _mm256_loadu_ps(biasRow + j)));
+#endif
+            for (; j < end; j++)
+                outRow[j] = baseRow[j] + biasRow[j];
+        }
+    }
+
+    if (cfg->computeConf && threadIndex == 0u && cfg->confPipeIndex != ~0u) {
+        const float *xPreAll = (const float *)context->buffers[cfg->xPreBufferIndex];
+        const float *mEmbAll = (const float *)context->buffers[cfg->markovEmbBufferIndex];
+        const float *w = (const float *)context->weight;
+        float *confOut = (float *)context->pipes[cfg->confPipeIndex];
+        for (NnUint b = 0u; b < batchSize; b++) {
+            const NnUint stepIdx = (NnUint)positions[b];
+            const float *xPre = xPreAll + (NnSize)stepIdx * cfg->dim;
+            const float *mEmb = mEmbAll + (NnSize)b * cfg->markovRank;
+            float dot = 0.0f;
+#if defined(__AVX2__)
+            __m256 acc = _mm256_setzero_ps();
+            NnUint i = 0u;
+            for (; i + 7u < cfg->dim; i += 8u)
+                acc = _mm256_fmadd_ps(_mm256_loadu_ps(w + i), _mm256_loadu_ps(xPre + i), acc);
+            dot += horizontalSum_avx2(acc);
+            for (; i < cfg->dim; i++) dot += w[i] * xPre[i];
+            __m256 acc2 = _mm256_setzero_ps();
+            const float *w2 = w + cfg->dim;
+            NnUint j = 0u;
+            for (; j + 7u < cfg->markovRank; j += 8u)
+                acc2 = _mm256_fmadd_ps(_mm256_loadu_ps(w2 + j), _mm256_loadu_ps(mEmb + j), acc2);
+            dot += horizontalSum_avx2(acc2);
+            for (; j < cfg->markovRank; j++) dot += w2[j] * mEmb[j];
+#else
+            for (NnUint i = 0u; i < cfg->dim; i++) dot += w[i] * xPre[i];
+            for (NnUint j = 0u; j < cfg->markovRank; j++) dot += w[cfg->dim + j] * mEmb[j];
+#endif
+            confOut[b] = 1.0f / (1.0f + std::exp(-dot));
+        }
+    }
+}
+
 namespace {
 struct Dsv41OpsRegistrar {
     Dsv41OpsRegistrar() {
@@ -1506,6 +1832,12 @@ struct Dsv41OpsRegistrar {
         registerCpuOp(OP_DSV4_ENGRAM_GATE, F32_F32_F32, initDsv4EngramGateForward, dsv4EngramGateForward_F32_F32_F32);
         registerCpuOp(OP_DSV4_HC_MIXES, F32_F32_F32, initDsv4HcMixesForward, dsv4HcMixesForward_F32_F32_F32);
         registerCpuOp(OP_DSV4_HC_PRE_NORM_CAST, F32_F32_Q80, initDsv4HcPreNormCastForward, dsv4HcPreNormCastForward_F32_F32_Q80);
+        registerCpuOp(OP_DSV4_DSPARK_FEAT, F32_F32_F32, initDsv4DsparkFeatForward, dsv4DsparkFeatForward_F32_F32);
+        registerCpuOp(OP_DSV4_DSPARK_ATT, F32_F32_F32, initDsv4DsparkAttForward, dsv4DsparkAttForward_F32_F32_F32);
+        registerCpuOp(OP_DSV4_DSPARK_ATT, F32_F32_Q80, initDsv4DsparkAttForward, dsv4DsparkAttForward_F32_F32_Q80);
+        registerCpuOp(OP_DSV4_DSPARK_MARKOV_EMBED, F32_Q80_F32, initDsv4DsparkMarkovEmbedForward, dsv4DsparkMarkovEmbedForward_F32_Q80_F32);
+        registerCpuOp(OP_DSV4_DSPARK_MARKOV_EMBED, F32_F32_F32, initDsv4DsparkMarkovEmbedForward, dsv4DsparkMarkovEmbedForward_F32_F32_F32);
+        registerCpuOp(OP_DSV4_DSPARK_ADD_CONF, F32_F32_F32, initDsv4DsparkAddConfForward, dsv4DsparkAddConfForward_F32_F32_F32);
         registerCpuFusionDsv4W13ClampQ80(dsv4FusedW13ClampQ80);
         registerCpuDsv4EngramPreload(dsv4EngramPreloadRam);
     }

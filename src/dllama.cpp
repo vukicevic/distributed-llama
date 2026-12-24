@@ -107,11 +107,19 @@ static void inference(AppInferenceContext *context) {
         NnUint nForwards = 0u, nDrafted = 0u, nAccepted = 0u;
         // the model's own draft block (Qwen4 MTP), used when the prompt lookup finds nothing
         NnUint mtpDraft = 0u, nMtpDrafted = 0u, nMtpAccepted = 0u;
+        bool isDspark = false;
+        NnUint dsparkBlockSize = 0u, dsparkNoiseToken = 0u;
         if (model.hasDraftBlock(context->header)) {
             const char *env = std::getenv("DLLAMA_MTP_DRAFT");
             mtpDraft = env != nullptr ? (NnUint)std::atoi(env) : context->args->specDraft;
             mtpDraft = std::min(mtpDraft, context->args->specDraft);
+            isDspark = model.isDspark(context->header);
+            if (isDspark) {
+                dsparkBlockSize = model.dsparkBlockSize(context->header);
+                dsparkNoiseToken = model.dsparkNoiseTokenId(context->header);
+            }
         }
+        const float dsparkMinConf = std::getenv("DLLAMA_DSPARK_CONF") ? (float)std::atof(std::getenv("DLLAMA_DSPARK_CONF")) : 0.0f;
         std::vector<int> draft;
         const bool compactLogits = (logitsArgmaxEnabled() || logitsTopKCount() > 0u) && context->network != nullptr;
         const NnUint topKLogits = (!logitsArgmaxEnabled() && context->network != nullptr) ? logitsTopKCount() : 0u;
@@ -204,7 +212,48 @@ static void inference(AppInferenceContext *context) {
             NnUint draftExecTime = 0u, draftSyncTime = 0u;
             bool fromMtp = false;
             draftMargins.clear();
-            if (mtpDraft > 0u && maxDraft > 0u) {
+            if (isDspark && mtpDraft > 0u && maxDraft > 0u) {
+                const std::vector<int> lookup(draft);
+                draft.clear();
+                const NnUint avail = (pos < context->header->seqLen) ? (context->header->seqLen - pos) : 0u;
+                const NnUint blockRun = std::min(dsparkBlockSize, std::min(context->args->nBatches, avail));
+                const NnUint nSteps = std::min(std::min(mtpDraft, maxDraft), blockRun);
+                if (blockRun > 0u && nSteps > 0u) {
+                    context->inference->setProgram(1u);
+                    context->inference->setBatchSize(blockRun);
+                    context->inference->setPosition(pos);
+                    context->inference->setToken(0u, token);
+                    for (NnUint b = 1u; b < blockRun; b++)
+                        context->inference->setToken(b, dsparkNoiseToken);
+                    context->inference->forward();
+                    draftExecTime += context->executor->getTotalTime(STEP_EXECUTE_OP);
+                    draftSyncTime += context->executor->getTotalTime(STEP_SYNC_NODES);
+                    nDraftSteps++;
+                    context->inference->setProgram(2u);
+                    context->inference->setBatchSize(1u);
+                    int prevTok = token;
+                    for (NnUint i = 0u; i < nSteps; i++) {
+                        context->inference->setPosition(i);
+                        context->inference->setToken(0u, prevTok);
+                        context->inference->forward();
+                        draftExecTime += context->executor->getTotalTime(STEP_EXECUTE_OP);
+                        draftSyncTime += context->executor->getTotalTime(STEP_SYNC_NODES);
+                        const float conf = (context->inference->dsparkConfPipe != nullptr) ? context->inference->dsparkConfPipe[0] : 1.0f;
+                        prevTok = argmax(0u);
+                        if (i == 0u && !lookup.empty() && lookup[0] == prevTok && lookup.size() >= nSteps) {
+                            draft = lookup;
+                            break;
+                        }
+                        if (dsparkMinConf > 0.0f && conf < dsparkMinConf)
+                            break;
+                        draft.push_back(prevTok);
+                        draftMargins.push_back(conf);
+                    }
+                    context->inference->setProgram(0u);
+                    fromMtp = draft.size() == draftMargins.size();
+                    if (fromMtp) nMtpDrafted += draft.size();
+                }
+            } else if (mtpDraft > 0u && maxDraft > 0u) {
                 // Step i runs at position pos + i: it reads the residual of the position before and token i.
                 // A lookup draft is kept only if the draft block predicts the same first token.
                 const std::vector<int> lookup(draft);

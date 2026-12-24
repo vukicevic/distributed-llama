@@ -185,6 +185,90 @@ std::unique_ptr<LlmHeader> Dsv41LlmModel::loadHeader(
         fseeko(file, pos, SEEK_SET) != 0)
         throw std::runtime_error("Cannot read DeepSeek-V4.1 compress ratios");
 
+    h->hasDspark = false;
+    h->dsparkHeaderSize = 0u;
+    h->dsparkFileSize = 0u;
+    h->dsparkNLayers = 0u;
+    h->dsparkBlockSize = 0u;
+    h->dsparkNoiseTokenId = 0u;
+    h->dsparkMarkovRank = 0u;
+    h->dsparkNTargetLayers = 0u;
+    std::memset(h->dsparkTargetLayers, 0, sizeof(h->dsparkTargetLayers));
+    const char *dsparkEnv = std::getenv("DLLAMA_DSPARK_MODEL");
+    if (dsparkEnv != nullptr && dsparkEnv[0] != 0) {
+        FILE *df = fopen(dsparkEnv, "rb");
+        if (df == nullptr)
+            throw std::runtime_error("Cannot open DLLAMA_DSPARK_MODEL: " + std::string(dsparkEnv));
+        int dMagic = 0, dHeaderSize = 0;
+        if (fread(&dMagic, sizeof(int), 1, df) != 1 || dMagic != LLM_MAGIC_DSV41_DSPARK ||
+            fread(&dHeaderSize, sizeof(int), 1, df) != 1 || dHeaderSize < 8 ||
+            (dHeaderSize - 8) % (int)(2 * sizeof(int)) != 0) {
+            fclose(df);
+            throw std::runtime_error("Invalid DSpark model header: " + std::string(dsparkEnv));
+        }
+        const int dnInts = (dHeaderSize - 8) / (int)sizeof(int);
+        std::vector<int> dbuf(dnInts);
+        if (fread(dbuf.data(), sizeof(int), dnInts, df) != (size_t)dnInts) {
+            fclose(df);
+            throw std::runtime_error("Truncated DSpark model header");
+        }
+        fseeko(df, 0, SEEK_END);
+        const NnSize dFileSize = (NnSize)ftello(df);
+        fclose(df);
+        int dv[DSPARK_N_HEADER_KEYS] = {};
+        for (size_t i = 0; i < dbuf.size(); i += 2) {
+            if (dbuf[i] >= 0 && dbuf[i] < DSPARK_N_HEADER_KEYS)
+                dv[dbuf[i]] = dbuf[i + 1];
+        }
+        if ((NnUint)dv[DSPARK_DIM] != h->dim || (NnUint)dv[DSPARK_N_HEADS] != h->nHeads ||
+            (NnUint)dv[DSPARK_HEAD_DIM] != h->headDim || (NnUint)dv[DSPARK_ROTARY_DIM] != h->rotaryDim ||
+            (NnUint)dv[DSPARK_Q_LORA_RANK] != h->qLoraRank || (NnUint)dv[DSPARK_O_LORA_RANK] != h->oLoraRank ||
+            (NnUint)dv[DSPARK_O_GROUPS] != h->oGroups || (NnUint)dv[DSPARK_VOCAB_SIZE] != h->vocabSize ||
+            (NnUint)dv[DSPARK_HC_COUNT] != h->hcCount)
+            throw std::runtime_error("DSpark model dimensions do not match main DeepSeek-V4.1 model");
+        h->hasDspark = true;
+        h->dsparkPath = dsparkEnv;
+        h->dsparkHeaderSize = (NnSize)dHeaderSize;
+        h->dsparkFileSize = dFileSize;
+        h->dsparkNLayers = (NnUint)dv[DSPARK_N_LAYERS];
+        h->dsparkSlidingWindow = (NnUint)dv[DSPARK_SLIDING_WINDOW];
+        h->dsparkRopeTheta = (float)dv[DSPARK_ROPE_THETA];
+        h->dsparkNExperts = (NnUint)dv[DSPARK_N_EXPERTS];
+        h->dsparkNActiveExperts = (NnUint)dv[DSPARK_N_ACTIVE_EXPERTS];
+        h->dsparkMoeHiddenDim = (NnUint)dv[DSPARK_MOE_HIDDEN_DIM];
+        h->dsparkSharedHiddenDim = (NnUint)dv[DSPARK_SHARED_HIDDEN_DIM];
+        h->dsparkRoutedScale = (float)dv[DSPARK_ROUTED_SCALE_X1000] / 1000.0f;
+        h->dsparkSwigluLimit = (float)dv[DSPARK_SWIGLU_LIMIT_X1000] / 1000.0f;
+        h->dsparkBlockSize = (NnUint)dv[DSPARK_BLOCK_SIZE];
+        h->dsparkNoiseTokenId = (NnUint)dv[DSPARK_NOISE_TOKEN_ID];
+        h->dsparkMarkovRank = (NnUint)dv[DSPARK_MARKOV_RANK];
+        h->dsparkNTargetLayers = (NnUint)dv[DSPARK_N_TARGET_LAYERS];
+        h->dsparkTargetLayers[0] = (NnUint)dv[DSPARK_TARGET_LAYER_0];
+        h->dsparkTargetLayers[1] = (NnUint)dv[DSPARK_TARGET_LAYER_1];
+        h->dsparkTargetLayers[2] = (NnUint)dv[DSPARK_TARGET_LAYER_2];
+        h->dsparkWeightType = (NnFloatType)dv[DSPARK_WEIGHT_FLOAT_TYPE];
+        h->dsparkExpertType = (NnFloatType)dv[DSPARK_EXPERT_FLOAT_TYPE];
+        if (const char *tgtEnv = std::getenv("DLLAMA_DSPARK_TARGET_LAYERS")) {
+            if (tgtEnv[0] != 0) {
+                NnUint idx = 0u;
+                const char *p = tgtEnv;
+                while (*p && idx < DSV41_DSPARK_MAX_TARGETS) {
+                    while (*p == ',' || *p == ' ') p++;
+                    if (!*p) break;
+                    char *end = nullptr;
+                    h->dsparkTargetLayers[idx++] = (NnUint)std::strtoul(p, &end, 10);
+                    if (end == p) break;
+                    p = end;
+                }
+            }
+        }
+        for (NnUint t = 0u; t < h->dsparkNTargetLayers; t++) {
+            if (h->dsparkTargetLayers[t] >= h->nLayers)
+                throw std::runtime_error("DSpark target layer " + std::to_string(h->dsparkTargetLayers[t]) +
+                    " >= main nLayers " + std::to_string(h->nLayers));
+        }
+    }
+
     return std::unique_ptr<LlmHeader>(header.release());
 }
 
@@ -205,6 +289,12 @@ void Dsv41LlmModel::printHeader(const LlmHeader *baseHeader) const {
         h->engramNLayers, h->engramLayers[0], h->engramLayers[1],
         h->engramNgramSize, h->engramNHeads, h->engramHeadDim, h->engramNRows);
     printf("💡 SeqLen: %u (orig %u)\n", h->seqLen, h->origSeqLen);
+    if (h->hasDspark) {
+        printf("💡 DSpark: %u layers, block=%u, noise=%u, markovRank=%u, targets=[%u,%u,%u], MoE=%u/%u (%s)\n",
+            h->dsparkNLayers, h->dsparkBlockSize, h->dsparkNoiseTokenId, h->dsparkMarkovRank,
+            h->dsparkTargetLayers[0], h->dsparkTargetLayers[1], h->dsparkTargetLayers[2],
+            h->dsparkNActiveExperts, h->dsparkNExperts, floatTypeToString(h->dsparkExpertType));
+    }
 }
 
 std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
@@ -221,6 +311,14 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
     for (NnUint e = 0u; e < DSV41_MAX_ENGRAM_LAYERS; e++) {
         g.engramPipeIndices[e] = UINT_MAX;
         g.engramOpConfigs[e] = nullptr;
+    }
+    const bool useDspark = hasDraftBlock(h);
+    g.useDspark = useDspark;
+    if (useDspark) {
+        if (nBatches < h->dsparkBlockSize)
+            throw std::runtime_error("DeepSeek-V4.1 DSpark requires --batches >= " + std::to_string(h->dsparkBlockSize));
+        if (h->dsparkMoeHiddenDim % nNodes != 0u || h->dsparkSharedHiddenDim % nNodes != 0u || h->dim % nNodes != 0u)
+            throw std::runtime_error("DSpark requires nNodes to divide dim and hidden dims");
     }
 
     const NnFloatType wt = h->weightType;
@@ -261,6 +359,22 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
     g.shW3Slice = sliceRowMatmul(wt, nNodes, h->dim, h->sharedHiddenDim);
     g.shW2Slice = sliceColMatmul(wt, nNodes, h->sharedHiddenDim, h->dim);
     g.wclsSlice = sliceRowMatmul(wt, nNodes, h->dim, h->vocabSize);
+    if (useDspark) {
+        const NnFloatType dwt = h->dsparkWeightType;
+        const NnFloatType det = h->dsparkExpertType;
+        g.dsparkFcSlice = sliceRowMatmul(dwt, nNodes, h->dsparkNTargetLayers * h->dim, h->dim);
+        g.dsparkMoeGateSize = size2D(F_32, h->dim, h->dsparkNExperts);
+        g.dsparkMoeBiasSize = size1D(F_32, h->dsparkNExperts);
+        g.dsparkMoeW1Slice = sliceRowMatmul(det, nNodes, h->dim, h->dsparkMoeHiddenDim);
+        g.dsparkMoeW3Slice = sliceRowMatmul(det, nNodes, h->dim, h->dsparkMoeHiddenDim);
+        g.dsparkMoeW2Slice = sliceColMatmul(det, nNodes, h->dsparkMoeHiddenDim, h->dim);
+        g.dsparkShW1Slice = sliceRowMatmul(dwt, nNodes, h->dim, h->dsparkSharedHiddenDim);
+        g.dsparkShW3Slice = sliceRowMatmul(dwt, nNodes, h->dim, h->dsparkSharedHiddenDim);
+        g.dsparkShW2Slice = sliceColMatmul(dwt, nNodes, h->dsparkSharedHiddenDim, h->dim);
+        g.dsparkMarkovW1Size = size2D(dwt, h->vocabSize, h->dsparkMarkovRank);
+        g.dsparkMarkovW2Slice = sliceRowMatmul(dwt, nNodes, h->dsparkMarkovRank, h->vocabSize);
+        g.dsparkConfProjSize = size1D(F_32, h->dim + h->dsparkMarkovRank);
+    }
 
     NnNetConfigBuilder netBuilder(nNodes, nBatches);
     g.positionPipeIndex = netBuilder.addPipe("POS", size2D(F_32, nBatches, 1u));
@@ -272,6 +386,8 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
         g.engramPipeIndices[e] = netBuilder.addPipe("ENGRAM_IN", size2D(F_Q80, nBatches, h->engramDim));
     }
     g.outputPipeIndex = netBuilder.addPipe("LOGITS", size2D(F_32, nBatches, h->vocabSize));
+    const NnUint dsparkMainXPipeIndex = useDspark ? netBuilder.addPipe("DSPARK_MAIN_X", size2D(F_32, nBatches, h->dim)) : UINT_MAX;
+    g.dsparkConfPipeIndex = useDspark ? netBuilder.addPipe("DSPARK_CONF", size2D(F_32, nBatches, 1u)) : UINT_MAX;
     netBuilder.addPreSync(g.positionPipeIndex);
     if (useRamEngram)
         netBuilder.addPreSync(g.tokenPipeIndex);
@@ -322,6 +438,41 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
 
         const NnUint engramKvSliceBuf = nodeBuilder.addBuffer("engram_kv_slice", size2D(F_32, nBatches, g.engramKvSlice.d0));
         const NnUint logitsSliceBuf = nodeBuilder.addBuffer("logits_slice", size2D(F_32, nBatches, g.wclsSlice.d0));
+        const NnUint mainRingCap = (h->slidingWindow > 0u) ? (h->slidingWindow * 2u) : 256u;
+
+        // DSpark buffers (only allocated when DSpark draft model is active)
+        NnUint dsparkFeatBuf = UINT_MAX, dsparkFeatQBuf = UINT_MAX, dsparkFcSliceBuf = UINT_MAX;
+        NnUint dsparkXPreBuf = UINT_MAX, dsparkBaseLogitsBuf = UINT_MAX;
+        NnUint dsparkMarkovEmbBuf = UINT_MAX, dsparkMarkovEmbQBuf = UINT_MAX, dsparkMarkovBiasBuf = UINT_MAX;
+        NnUint dsparkMoeLogitsBuf = UINT_MAX, dsparkMoeIdxBuf = UINT_MAX, dsparkMoeWeightBuf = UINT_MAX;
+        NnUint dsparkMoeDBuf = UINT_MAX, dsparkMoeLBuf = UINT_MAX, dsparkMoeDQBuf = UINT_MAX, dsparkMoeOutBuf = UINT_MAX;
+        NnUint dsparkShDBuf = UINT_MAX, dsparkShLBuf = UINT_MAX, dsparkShDQBuf = UINT_MAX, dsparkShOutBuf = UINT_MAX;
+        std::vector<NnUint> dsparkKvCacheBufs;
+        const NnUint dsparkRingCap = (useDspark && h->dsparkSlidingWindow > 0u) ? (h->dsparkSlidingWindow * 2u) : 256u;
+        if (useDspark) {
+            dsparkFeatBuf = nodeBuilder.addBuffer("dspark_feat", size2D(F_32, nBatches, h->dsparkNTargetLayers * h->dim));
+            dsparkFeatQBuf = nodeBuilder.addBuffer("dspark_feat_q", size2D(F_Q80, nBatches, h->dsparkNTargetLayers * h->dim));
+            dsparkFcSliceBuf = nodeBuilder.addBuffer("dspark_fc_slice", size2D(F_32, nBatches, g.dsparkFcSlice.d0));
+            dsparkXPreBuf = nodeBuilder.addBuffer("dspark_x_pre", size2D(F_32, nBatches, h->dim));
+            dsparkBaseLogitsBuf = nodeBuilder.addBuffer("dspark_base_logits", size2D(F_32, nBatches, g.wclsSlice.d0));
+            dsparkMarkovEmbBuf = nodeBuilder.addBuffer("dspark_markov_emb", size2D(F_32, nBatches, h->dsparkMarkovRank));
+            dsparkMarkovEmbQBuf = nodeBuilder.addBuffer("dspark_markov_emb_q", size2D(F_Q80, nBatches, h->dsparkMarkovRank));
+            dsparkMarkovBiasBuf = nodeBuilder.addBuffer("dspark_markov_bias", size2D(F_32, nBatches, g.dsparkMarkovW2Slice.d0));
+            dsparkMoeLogitsBuf = nodeBuilder.addBuffer("dspark_moe_logits", size2D(F_32, nBatches, h->dsparkNExperts));
+            dsparkMoeIdxBuf = nodeBuilder.addBuffer("dspark_moe_idx", size2D(F_32, nBatches, h->dsparkNActiveExperts));
+            dsparkMoeWeightBuf = nodeBuilder.addBuffer("dspark_moe_w", size3D(F_32, h->dsparkNActiveExperts, nBatches, 1u));
+            dsparkMoeDBuf = nodeBuilder.addBuffer("dspark_moe_d", size3D(F_32, h->dsparkNActiveExperts, nBatches, g.dsparkMoeW1Slice.d0));
+            dsparkMoeLBuf = nodeBuilder.addBuffer("dspark_moe_l", size3D(F_32, h->dsparkNActiveExperts, nBatches, g.dsparkMoeW3Slice.d0));
+            dsparkMoeDQBuf = nodeBuilder.addBuffer("dspark_moe_d_q", size3D(F_Q80, h->dsparkNActiveExperts, nBatches, g.dsparkMoeW1Slice.d0));
+            dsparkMoeOutBuf = nodeBuilder.addBuffer("dspark_moe_out", size3D(F_32, h->dsparkNActiveExperts, nBatches, h->dim));
+            dsparkShDBuf = nodeBuilder.addBuffer("dspark_sh_d", size2D(F_32, nBatches, g.dsparkShW1Slice.d0));
+            dsparkShLBuf = nodeBuilder.addBuffer("dspark_sh_l", size2D(F_32, nBatches, g.dsparkShW3Slice.d0));
+            dsparkShDQBuf = nodeBuilder.addBuffer("dspark_sh_d_q", size2D(F_Q80, nBatches, g.dsparkShW1Slice.d0));
+            dsparkShOutBuf = nodeBuilder.addBuffer("dspark_sh_out", size2D(F_32, nBatches, h->dim));
+            dsparkKvCacheBufs.resize(h->dsparkNLayers);
+            for (NnUint dl = 0u; dl < h->dsparkNLayers; dl++)
+                dsparkKvCacheBufs[dl] = nodeBuilder.addBuffer("dspark_kv_cache", size2D(F_32, dsparkRingCap, h->headDim));
+        }
 
         // Segment 0: Embedding + Engram lookup (root-only disk pread OR split in-RAM across owner nodes)
         NnSegmentConfigBuilder start;
@@ -437,6 +588,15 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
                     size0(), NnDsv4HcPostOpConfig{ hcResBuf, ffnMixBuf, hc });
             }
 
+            if (useDspark) {
+                for (NnUint t = 0u; t < h->dsparkNTargetLayers; t++) {
+                    if (h->dsparkTargetLayers[t] == il) {
+                        att.addOp(OP_DSV4_DSPARK_FEAT, "dspark_feat", t, BUF(hcResBuf), BUF(dsparkFeatBuf),
+                            size0(), NnDsv4DsparkFeatOpConfig{ hc, t, h->dsparkNTargetLayers });
+                    }
+                }
+            }
+
             // Fused Attention mHC mixes (flat RMSNorm + Q80x8/F32 hc_fn + Sinkhorn-20)
             att.addOp(OP_DSV4_HC_MIXES, "block_hc_attn_mixes", il, BUF(hcResBuf), BUF(attnMixBuf),
                 g.hcMixesWeightSize, NnDsv4HcMixesOpConfig{ hc, h->hcSinkhornIters, h->normEpsilon, h->hcEpsilon });
@@ -465,8 +625,8 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
                 NnDsv4RopeOpConfig{ g.positionPipeIndex, ropeCache, localHeads, h->headDim, h->rotaryDim, rotaryOff,
                     h->seqLen, ropeTheta, ropeOrig, h->ropeYarnFactor, h->ropeYarnBetaFast, h->ropeYarnBetaSlow, 0u });
 
-            // KV MQA: wkv -> norm -> RoPE -> ring write
-            const NnUint kvCacheBuf = nodeBuilder.addBuffer("swa_kv_cache", size2D(F_32, h->slidingWindow, h->headDim));
+            // KV MQA: wkv -> norm -> RoPE -> rollback-safe 2x ring write
+            const NnUint kvCacheBuf = nodeBuilder.addBuffer("swa_kv_cache", size2D(F_32, mainRingCap, h->headDim));
             att.addOp(OP_MATMUL, "block_wkv", il, BUF(curQBuf), BUF(kvBuf), g.wkvSize, plainMatmul);
             att.addOp(OP_INV_RMS, "block_kv_inv_rms", il, BUF(kvBuf), BUF(invRmsBuf),
                 size0(), NnInvRmsOpConfig{ h->normEpsilon, 1u });
@@ -476,13 +636,13 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
                 NnDsv4RopeOpConfig{ g.positionPipeIndex, ropeCache, 1u, h->headDim, h->rotaryDim, rotaryOff,
                     h->seqLen, ropeTheta, ropeOrig, h->ropeYarnFactor, h->ropeYarnBetaFast, h->ropeYarnBetaSlow, 0u });
             att.addOp(OP_DSV4_KV_WRITE, "block_kv_write", il, BUF(kvBuf), pointerRawConfig(SRC_BUFFER, kvCacheBuf),
-                size0(), NnDsv4KvWriteOpConfig{ g.positionPipeIndex, h->slidingWindow });
+                size0(), NnDsv4KvWriteOpConfig{ g.positionPipeIndex, h->slidingWindow, mainRingCap });
 
             // Fused SWA-128 attention + learned sinks + inline inverse RoPE + Q80 cast directly in L1D!
             att.addOp(OP_DSV4_SWA_ATT, "block_attn_sinks", il, BUF(qBuf), BUF(attOutQBuf),
                 size1D(F_32, localHeads),
                 NnDsv4SwaAttOpConfig{ g.positionPipeIndex, kvCacheBuf, localHeads, h->headDim, h->slidingWindow, kqScale,
-                    ropeCache, h->rotaryDim, rotaryOff, h->seqLen });
+                    ropeCache, h->rotaryDim, rotaryOff, h->seqLen, mainRingCap });
             att.addOp(OP_DSV4_GROUP_MATMUL, "block_wo_a", il, BUF(attOutQBuf), BUF(oaBuf),
                 size3D(wt, g.localGroups, g.groupIn, h->oLoraRank),
                 NnDsv4GroupMatmulOpConfig{ g.localGroups, g.groupIn, h->oLoraRank });
@@ -545,8 +705,44 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
             nodeBuilder.addSegment(ff.build());
         }
 
-        // Final segment: last FFN post-update -> fused pre-collapse + output_norm + Q80 cast -> logits
+        // DSpark Program 0 tail: project captured target features -> main_x (allgather across nodes)
+        if (useDspark) {
+            const NnFloatType dwt = h->dsparkWeightType;
+            NnSegmentConfigBuilder fcSeg;
+            fcSeg.addOp(OP_CAST, "dspark_feat_cast", 0u, BUF(dsparkFeatBuf), BUF(dsparkFeatQBuf), size0(), NnCastOpCodeConfig{});
+            fcSeg.addOp(OP_MATMUL, "dspark_fc", 0u, BUF(dsparkFeatQBuf), BUF(dsparkFcSliceBuf),
+                size2D(dwt, g.dsparkFcSlice.n, g.dsparkFcSlice.d0), plainMatmul);
+            fcSeg.addOp(OP_CAST, "dspark_fc_sync_cast", 0u, BUF(dsparkFcSliceBuf),
+                pointerBatchedSliceConfig(SRC_PIPE, dsparkMainXPipeIndex), size0(), NnCastOpCodeConfig{});
+            fcSeg.addSync(dsparkMainXPipeIndex, SYNC_NODE_SLICES);
+            nodeBuilder.addSegment(fcSeg.build());
+        }
+
+        // Final segment of Program 0: DSpark main KV inject (if enabled) + main final logits
         NnSegmentConfigBuilder end;
+        if (useDspark) {
+            const NnFloatType dwt = h->dsparkWeightType;
+            const NnUint rotaryOff = h->headDim - h->rotaryDim;
+            end.addOp(OP_INV_RMS, "dspark_enc_inv_rms", 0u, PIPE(dsparkMainXPipeIndex), BUF(invRmsBuf),
+                size0(), NnInvRmsOpConfig{ h->normEpsilon, 1u });
+            end.addOp(OP_RMS_NORM, "dspark_enc_norm", 0u, PIPE(dsparkMainXPipeIndex), BUF(curBuf),
+                g.rmsNormSize, NnRmsNormOpConfig{ invRmsBuf, 1u });
+            end.addOp(OP_CAST, "dspark_enc_cast", 0u, BUF(curBuf), BUF(curQBuf), size0(), NnCastOpCodeConfig{});
+            for (NnUint dl = 0u; dl < h->dsparkNLayers; dl++) {
+                end.addOp(OP_MATMUL, "dspark_wkv", dl, BUF(curQBuf), BUF(kvBuf),
+                    size2D(dwt, h->dim, h->headDim), plainMatmul);
+                end.addOp(OP_INV_RMS, "dspark_main_kv_inv_rms", dl, BUF(kvBuf), BUF(invRmsBuf),
+                    size0(), NnInvRmsOpConfig{ h->normEpsilon, 1u });
+                end.addOp(OP_RMS_NORM, "dspark_attn_kv_norm", dl, BUF(kvBuf), BUF(kvBuf),
+                    g.kvNormSize, NnRmsNormOpConfig{ invRmsBuf, 1u });
+                end.addOp(OP_DSV4_ROPE, "dspark_main_kv_rope", dl, BUF(kvBuf), BUF(kvBuf), size0(),
+                    NnDsv4RopeOpConfig{ g.positionPipeIndex, plainRopeCacheBuf, 1u, h->headDim, h->rotaryDim, rotaryOff,
+                        h->seqLen, h->dsparkRopeTheta, 0u, 1.0f, 32.0f, 1.0f, 0u });
+                end.addOp(OP_DSV4_KV_WRITE, "dspark_main_kv_write", dl, BUF(kvBuf),
+                    pointerRawConfig(SRC_BUFFER, dsparkKvCacheBufs[dl]), size0(),
+                    NnDsv4KvWriteOpConfig{ g.positionPipeIndex, h->dsparkSlidingWindow, dsparkRingCap });
+            }
+        }
         end.addOp(OP_DSV4_HC_POST, "block_hc_ffn_post", h->nLayers - 1u, PIPE(zSyncPipeIndex), BUF(hcResBuf),
             size0(), NnDsv4HcPostOpConfig{ hcResBuf, ffnMixBuf, hc });
         end.addOp(OP_DSV4_HC_PRE_NORM_CAST, "final_norm", 0u, BUF(hcResBuf), BUF(curQBuf),
@@ -557,6 +753,150 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
             pointerBatchedSliceConfig(SRC_PIPE, g.outputPipeIndex), size0(), NnCastOpCodeConfig{});
         end.addSync(g.outputPipeIndex, SYNC_NODE_SLICES_EXCEPT_ROOT);
         nodeBuilder.addSegment(end.build());
+
+        // DSpark Program 1 (3-layer parallel block forward) + Program 2 (1-step Markov + Confidence)
+        if (useDspark) {
+            const NnFloatType dwt = h->dsparkWeightType;
+            const NnFloatType det = h->dsparkExpertType;
+            const NnUint rotaryOff = h->headDim - h->rotaryDim;
+            nodeBuilder.endMainProgram();
+
+            // Program 1, Segment 0: shared token embedding for [anchor, noise, ..., noise] -> broadcast
+            NnSegmentConfigBuilder dStart;
+            if (nodeIndex == 0u) {
+                dStart.addOp(OP_EMBEDDING, "embedding", 0u, PIPE(g.tokenPipeIndex), PIPE(g.xPipeIndex),
+                    g.tokenEmbeddingSize, NnEmbeddingOpConfig{});
+            }
+            dStart.addSync(g.xPipeIndex, SYNC_WITH_ROOT);
+            nodeBuilder.addSegment(dStart.build());
+
+            for (NnUint dl = 0u; dl < h->dsparkNLayers; dl++) {
+                NnSegmentConfigBuilder dAtt;
+                if (dl == 0u) {
+                    dAtt.addOp(OP_HC_COMBINE, "dspark_hc_init", 0u, PIPE(g.xPipeIndex), BUF(hcResBuf),
+                        size0(), NnHcCombineOpConfig{ 0u, hc, 0.0f, 1u });
+                } else {
+                    dAtt.addOp(OP_DSV4_HC_POST, "dspark_hc_ffn_post", dl - 1u, PIPE(zSyncPipeIndex), BUF(hcResBuf),
+                        size0(), NnDsv4HcPostOpConfig{ hcResBuf, ffnMixBuf, hc });
+                }
+                dAtt.addOp(OP_DSV4_HC_MIXES, "dspark_hc_attn_mixes", dl, BUF(hcResBuf), BUF(attnMixBuf),
+                    g.hcMixesWeightSize, NnDsv4HcMixesOpConfig{ hc, h->hcSinkhornIters, h->normEpsilon, h->hcEpsilon });
+                dAtt.addOp(OP_DSV4_HC_PRE_NORM_CAST, "dspark_attn_norm", dl, BUF(hcResBuf), BUF(curQBuf),
+                    g.rmsNormSize, NnDsv4HcPreNormCastOpConfig{ ffnMixBuf, ~0u, hc, (dl == 0u) ? 1u : 0u, h->normEpsilon });
+
+                dAtt.addOp(OP_MATMUL, "dspark_wq_a", dl, BUF(curQBuf), BUF(qrBuf),
+                    size2D(dwt, h->dim, h->qLoraRank), plainMatmul);
+                dAtt.addOp(OP_INV_RMS, "dspark_qa_inv_rms", dl, BUF(qrBuf), BUF(invRmsBuf),
+                    size0(), NnInvRmsOpConfig{ h->normEpsilon, 1u });
+                dAtt.addOp(OP_RMS_NORM, "dspark_attn_q_a_norm", dl, BUF(qrBuf), BUF(qrBuf),
+                    g.qANormSize, NnRmsNormOpConfig{ invRmsBuf, 1u });
+                dAtt.addOp(OP_CAST, "dspark_qa_cast", dl, BUF(qrBuf), BUF(qrQBuf), size0(), NnCastOpCodeConfig{});
+                dAtt.addOp(OP_MATMUL, "dspark_wq_b", dl, BUF(qrQBuf), BUF(qBuf),
+                    size2D(dwt, g.wqbSlice.n, g.wqbSlice.d0), plainMatmul);
+                dAtt.addOp(OP_DSV4_ROPE, "dspark_q_rope", dl, BUF(qBuf), BUF(qBuf), size0(),
+                    NnDsv4RopeOpConfig{ g.positionPipeIndex, plainRopeCacheBuf, localHeads, h->headDim, h->rotaryDim, rotaryOff,
+                        h->seqLen, h->dsparkRopeTheta, 0u, 1.0f, 32.0f, 1.0f, 0u });
+
+                // Temporary draft block KV (stays in kvBuf, NOT written to persistent dsparkKvCacheBufs[dl])
+                dAtt.addOp(OP_MATMUL, "dspark_wkv", dl, BUF(curQBuf), BUF(kvBuf),
+                    size2D(dwt, h->dim, h->headDim), plainMatmul);
+                dAtt.addOp(OP_INV_RMS, "dspark_blk_kv_inv_rms", dl, BUF(kvBuf), BUF(invRmsBuf),
+                    size0(), NnInvRmsOpConfig{ h->normEpsilon, 1u });
+                dAtt.addOp(OP_RMS_NORM, "dspark_attn_kv_norm", dl, BUF(kvBuf), BUF(kvBuf),
+                    g.kvNormSize, NnRmsNormOpConfig{ invRmsBuf, 1u });
+                dAtt.addOp(OP_DSV4_ROPE, "dspark_blk_kv_rope", dl, BUF(kvBuf), BUF(kvBuf), size0(),
+                    NnDsv4RopeOpConfig{ g.positionPipeIndex, plainRopeCacheBuf, 1u, h->headDim, h->rotaryDim, rotaryOff,
+                        h->seqLen, h->dsparkRopeTheta, 0u, 1.0f, 32.0f, 1.0f, 0u });
+
+                dAtt.addOp(OP_DSV4_DSPARK_ATT, "dspark_attn_sinks", dl, BUF(qBuf), BUF(attOutQBuf),
+                    size1D(F_32, localHeads),
+                    NnDsv4DsparkAttOpConfig{ g.positionPipeIndex, dsparkKvCacheBufs[dl], kvBuf, localHeads, h->headDim,
+                        h->dsparkSlidingWindow, dsparkRingCap, kqScale, plainRopeCacheBuf, h->rotaryDim, rotaryOff, h->seqLen });
+                dAtt.addOp(OP_DSV4_GROUP_MATMUL, "dspark_wo_a", dl, BUF(attOutQBuf), BUF(oaBuf),
+                    size3D(dwt, g.localGroups, g.groupIn, h->oLoraRank),
+                    NnDsv4GroupMatmulOpConfig{ g.localGroups, g.groupIn, h->oLoraRank });
+                dAtt.addOp(OP_CAST, "dspark_oa_cast", dl, BUF(oaBuf), BUF(oaQBuf), size0(), NnCastOpCodeConfig{});
+                dAtt.addOp(OP_MATMUL, "dspark_wo_b", dl, BUF(oaQBuf), BUF(outSliceBuf),
+                    size2D(dwt, g.wobSlice.n0, g.wobSlice.d), plainMatmul);
+                dAtt.addOp(OP_CAST, "dspark_att_sync_cast", dl, BUF(outSliceBuf),
+                    pointerBatchedSliceConfig(SRC_PIPE, zSyncPipeIndex), size0(), NnCastOpCodeConfig{});
+                dAtt.addSync(zSyncPipeIndex, SYNC_NODE_SLICES_REDUCE);
+                nodeBuilder.addSegment(dAtt.build());
+
+                NnSegmentConfigBuilder dFf;
+                dFf.addOp(OP_DSV4_HC_POST, "dspark_hc_attn_post", dl, PIPE(zSyncPipeIndex), BUF(hcResBuf),
+                    size0(), NnDsv4HcPostOpConfig{ hcResBuf, attnMixBuf, hc });
+                dFf.addOp(OP_DSV4_HC_MIXES, "dspark_hc_ffn_mixes", dl, BUF(hcResBuf), BUF(ffnMixBuf),
+                    g.hcMixesWeightSize, NnDsv4HcMixesOpConfig{ hc, h->hcSinkhornIters, h->normEpsilon, h->hcEpsilon });
+                dFf.addOp(OP_DSV4_HC_PRE_NORM_CAST, "dspark_ffn_norm", dl, BUF(hcResBuf), BUF(curQBuf),
+                    g.rmsNormSize, NnDsv4HcPreNormCastOpConfig{ attnMixBuf, curBuf, hc, 0u, h->normEpsilon });
+
+                dFf.addOp(OP_MATMUL, "dspark_moe_gate", dl, BUF(curBuf), BUF(dsparkMoeLogitsBuf), g.dsparkMoeGateSize, plainMatmul);
+                dFf.addOp(OP_DSV4_MOE_GATE, "dspark_moe_bias", dl, BUF(dsparkMoeLogitsBuf), BUF(dsparkMoeWeightBuf),
+                    g.dsparkMoeBiasSize, NnDsv4MoeGateOpConfig{ h->dsparkNActiveExperts, dsparkMoeIdxBuf, 1u, h->dsparkRoutedScale, h->normEpsilon });
+
+                const NnMatmulOpConfig dMoeMatmul{ h->dsparkNExperts, h->dsparkNActiveExperts, dsparkMoeIdxBuf, BATCH_MODE_ALL };
+                dFf.addOp(OP_MATMUL, "dspark_moe_w1", dl, BUF(curQBuf), BUF(dsparkMoeDBuf),
+                    size3D(det, h->dsparkNExperts, g.dsparkMoeW1Slice.n, g.dsparkMoeW1Slice.d0), dMoeMatmul);
+                dFf.addOp(OP_MATMUL, "dspark_moe_w3", dl, BUF(curQBuf), BUF(dsparkMoeLBuf),
+                    size3D(det, h->dsparkNExperts, g.dsparkMoeW3Slice.n, g.dsparkMoeW3Slice.d0), dMoeMatmul);
+                dFf.addOp(OP_DSV4_SWIGLU_CLAMP, "dspark_moe_act", dl, BUF(dsparkMoeDBuf), BUF(dsparkMoeDQBuf),
+                    size0(), NnDsv4SwigluClampOpConfig{ dsparkMoeLBuf, h->dsparkSwigluLimit });
+                dFf.addOp(OP_MATMUL, "dspark_moe_w2", dl, BUF(dsparkMoeDQBuf), BUF(dsparkMoeOutBuf),
+                    size3D(det, h->dsparkNExperts, g.dsparkMoeW2Slice.n0, g.dsparkMoeW2Slice.d), dMoeMatmul);
+
+                dFf.addOp(OP_MATMUL, "dspark_sh_w1", dl, BUF(curQBuf), BUF(dsparkShDBuf),
+                    size2D(dwt, g.dsparkShW1Slice.n, g.dsparkShW1Slice.d0), plainMatmul);
+                dFf.addOp(OP_MATMUL, "dspark_sh_w3", dl, BUF(curQBuf), BUF(dsparkShLBuf),
+                    size2D(dwt, g.dsparkShW3Slice.n, g.dsparkShW3Slice.d0), plainMatmul);
+                dFf.addOp(OP_DSV4_SWIGLU_CLAMP, "dspark_sh_act", dl, BUF(dsparkShDBuf), BUF(dsparkShDQBuf),
+                    size0(), NnDsv4SwigluClampOpConfig{ dsparkShLBuf, h->dsparkSwigluLimit });
+                dFf.addOp(OP_MATMUL, "dspark_sh_w2", dl, BUF(dsparkShDQBuf), BUF(dsparkShOutBuf),
+                    size2D(dwt, g.dsparkShW2Slice.n0, g.dsparkShW2Slice.d), plainMatmul);
+
+                dFf.addOp(OP_MERGE_SUM, "dspark_moe_sum", dl, BUF(dsparkMoeOutBuf), BUF(outSliceBuf),
+                    size0(), NnMergeSumOpCodeConfig{ dsparkMoeWeightBuf + 1u });
+                dFf.addOp(OP_MERGE_ADD, "dspark_sh_add", dl, BUF(dsparkShOutBuf), BUF(outSliceBuf),
+                    size0(), NnMergeAddOpCodeConfig{});
+                dFf.addOp(OP_CAST, "dspark_ffn_sync_cast", dl, BUF(outSliceBuf),
+                    pointerBatchedSliceConfig(SRC_PIPE, zSyncPipeIndex), size0(), NnCastOpCodeConfig{});
+                dFf.addSync(zSyncPipeIndex, SYNC_NODE_SLICES_REDUCE);
+                nodeBuilder.addSegment(dFf.build());
+            }
+
+            // End of Program 1: collapse hcRes -> un-normed dsparkXPreBuf -> output_norm -> local base logits (NO sync!)
+            NnSegmentConfigBuilder dHead;
+            dHead.addOp(OP_DSV4_HC_POST, "dspark_hc_ffn_post", h->dsparkNLayers - 1u, PIPE(zSyncPipeIndex), BUF(hcResBuf),
+                size0(), NnDsv4HcPostOpConfig{ hcResBuf, ffnMixBuf, hc });
+            dHead.addOp(OP_DSV4_HC_PRE, "dspark_final_hc_pre", 0u, BUF(hcResBuf), BUF(dsparkXPreBuf),
+                size0(), NnDsv4HcPreOpConfig{ ffnMixBuf, hc, 0u });
+            dHead.addOp(OP_INV_RMS, "dspark_final_inv_rms", 0u, BUF(dsparkXPreBuf), BUF(invRmsBuf),
+                size0(), NnInvRmsOpConfig{ h->normEpsilon, 1u });
+            dHead.addOp(OP_RMS_NORM, "dspark_output_norm", 0u, BUF(dsparkXPreBuf), BUF(curBuf),
+                g.rmsNormSize, NnRmsNormOpConfig{ invRmsBuf, 1u });
+            dHead.addOp(OP_CAST, "dspark_final_cast", 0u, BUF(curBuf), BUF(curQBuf), size0(), NnCastOpCodeConfig{});
+            dHead.addOp(OP_MATMUL, "final_logits", 0u, BUF(curQBuf), BUF(dsparkBaseLogitsBuf),
+                size2D(wt, g.wclsSlice.n, g.wclsSlice.d0), plainMatmul);
+            nodeBuilder.addSegment(dHead.build());
+
+            // Program 2: 1-step Markov head + Confidence head (batchSize=1, position=step_i, token0=prev_tok)
+            nodeBuilder.startProgram2();
+            NnSegmentConfigBuilder dMarkov;
+            dMarkov.addOp(OP_DSV4_DSPARK_MARKOV_EMBED, "dspark_markov_w1", 0u,
+                PIPE(g.tokenPipeIndex), BUF(dsparkMarkovEmbBuf), g.dsparkMarkovW1Size,
+                NnDsv4DsparkMarkovEmbedOpConfig{ dsparkMarkovEmbQBuf, h->vocabSize, h->dsparkMarkovRank });
+            dMarkov.addOp(OP_MATMUL, "dspark_markov_w2", 0u,
+                BUF(dsparkMarkovEmbQBuf), BUF(dsparkMarkovBiasBuf),
+                size2D(dwt, g.dsparkMarkovW2Slice.n, g.dsparkMarkovW2Slice.d0), plainMatmul);
+            dMarkov.addOp(OP_DSV4_DSPARK_ADD_CONF, "dspark_conf_proj", 0u,
+                BUF(dsparkMarkovBiasBuf), pointerBatchedSliceConfig(SRC_PIPE, g.outputPipeIndex),
+                g.dsparkConfProjSize,
+                NnDsv4DsparkAddConfOpConfig{ g.positionPipeIndex, dsparkBaseLogitsBuf, dsparkXPreBuf,
+                    dsparkMarkovEmbBuf, g.dsparkConfPipeIndex, h->dim, h->dsparkMarkovRank,
+                    (nodeIndex == 0u) ? 1u : 0u });
+            dMarkov.addSync(g.outputPipeIndex, SYNC_NODE_SLICES_EXCEPT_ROOT);
+            nodeBuilder.addSegment(dMarkov.build());
+        }
 
         g.nodeConfigs[nodeIndex] = nodeBuilder.build();
     }
@@ -715,6 +1055,74 @@ void Dsv41LlmModel::loadGraph(const char *path, LlmGraph *baseGraph, NnRootWeigh
             });
         }
         for (auto &t : threads) t.join();
+    }
+    if (g->useDspark) {
+        printf("💿 Loading DSpark 3-layer draft model (%s, %.2f GB)...\n",
+            h->dsparkPath.c_str(), (double)h->dsparkFileSize / 1e9);
+        fflush(stdout);
+        MmapFile dfile;
+        openMmapFile(&dfile, h->dsparkPath.c_str(), h->dsparkFileSize);
+#ifndef _WIN32
+        madvise(dfile.data, dfile.size, MADV_SEQUENTIAL);
+#endif
+        std::unique_ptr<MmapFile, void(*)(MmapFile *)> dfdPtr(&dfile, closeMmapFile);
+        NnSize doff = h->dsparkHeaderSize;
+        const auto dtake = [&](NnSize nBytes) -> NnByte * {
+            if (doff > h->dsparkFileSize || nBytes > h->dsparkFileSize - doff)
+                throw std::runtime_error("Truncated DSpark weight file at byte " + std::to_string(doff));
+            NnByte *w = static_cast<NnByte *>(dfile.data) + doff;
+            doff += nBytes;
+            return w;
+        };
+        const auto drow = [&](const char *name, NnUint layer, NnRowMatmulSlice &slice) {
+            loader->loadRowMatmulSlices(name, layer, 0u, &slice, dtake(slice.size.nBytes));
+        };
+        const auto dcol = [&](const char *name, NnUint layer, NnColMatmulSlice &slice) {
+            loader->loadColMatmulSlices(name, layer, 0u, &slice, dtake(slice.size.nBytes));
+        };
+        const auto dall = [&](const char *name, NnUint layer, NnSize nBytes) {
+            loader->loadAll(name, layer, nBytes, dtake(nBytes));
+        };
+        drow("dspark_fc", 0u, g->dsparkFcSlice);
+        dall("dspark_enc_norm", 0u, g->rmsNormSize.nBytes);
+        for (NnUint dl = 0u; dl < h->dsparkNLayers; dl++) {
+            dall("dspark_hc_attn_mixes", dl, g->hcMixesWeightSize.nBytes);
+            dall("dspark_attn_norm", dl, g->rmsNormSize.nBytes);
+            dall("dspark_wq_a", dl, g->wqaSize.nBytes);
+            dall("dspark_attn_q_a_norm", dl, g->qANormSize.nBytes);
+            drow("dspark_wq_b", dl, g->wqbSlice);
+            dall("dspark_wkv", dl, g->wkvSize.nBytes);
+            dall("dspark_attn_kv_norm", dl, g->kvNormSize.nBytes);
+            drow("dspark_attn_sinks", dl, g->sinksSlice);
+            const NnSize woATotalBytes = (NnSize)h->oGroups * g->woAGroupBytes;
+            NnByte *woAData = dtake(woATotalBytes);
+            const NnSize nodeBytes = (NnSize)g->localGroups * g->woAGroupBytes;
+            loader->loadRoot("dspark_wo_a", dl, nodeBytes, woAData);
+            for (NnUint nodeIndex = 1u; nodeIndex < nNodes; nodeIndex++) {
+                loader->writeWeight(nodeIndex, "dspark_wo_a", dl, 0u, nodeBytes,
+                    woAData + (NnSize)nodeIndex * nodeBytes);
+            }
+            dcol("dspark_wo_b", dl, g->wobSlice);
+            dall("dspark_hc_ffn_mixes", dl, g->hcMixesWeightSize.nBytes);
+            dall("dspark_ffn_norm", dl, g->rmsNormSize.nBytes);
+            dall("dspark_moe_gate", dl, g->dsparkMoeGateSize.nBytes);
+            dall("dspark_moe_bias", dl, g->dsparkMoeBiasSize.nBytes);
+            loader->loadRowMatmulExpertBatch("dspark_moe_w1", dl, h->dsparkNExperts, &g->dsparkMoeW1Slice,
+                dtake((NnSize)h->dsparkNExperts * g->dsparkMoeW1Slice.size.nBytes));
+            loader->loadRowMatmulExpertBatch("dspark_moe_w3", dl, h->dsparkNExperts, &g->dsparkMoeW3Slice,
+                dtake((NnSize)h->dsparkNExperts * g->dsparkMoeW3Slice.size.nBytes));
+            loader->loadColMatmulExpertBatch("dspark_moe_w2", dl, h->dsparkNExperts, &g->dsparkMoeW2Slice,
+                dtake((NnSize)h->dsparkNExperts * g->dsparkMoeW2Slice.size.nBytes));
+            drow("dspark_sh_w1", dl, g->dsparkShW1Slice);
+            drow("dspark_sh_w3", dl, g->dsparkShW3Slice);
+            dcol("dspark_sh_w2", dl, g->dsparkShW2Slice);
+        }
+        dall("dspark_output_norm", 0u, g->rmsNormSize.nBytes);
+        dall("dspark_markov_w1", 0u, g->dsparkMarkovW1Size.nBytes);
+        drow("dspark_markov_w2", 0u, g->dsparkMarkovW2Slice);
+        dall("dspark_conf_proj", 0u, g->dsparkConfProjSize.nBytes);
+        printf("💿 DSpark weights loaded (%zu of %zu bytes used)\n", (size_t)doff, (size_t)h->dsparkFileSize);
+        fflush(stdout);
     }
     loader->finish();
 }

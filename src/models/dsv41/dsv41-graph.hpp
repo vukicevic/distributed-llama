@@ -3,6 +3,7 @@
 
 #include "../../graphs/graph.hpp"
 #include <cstdint>
+#include <string>
 #include <vector>
 
 // Header keys of a DeepSeek-V4.1-Flash model file written by converter/convert-model-dsv41-gguf.py
@@ -58,6 +59,41 @@ enum Dsv41LlmHeaderKey {
 #define DSV41_DEFAULT_SEQ_LEN 4096u
 #define DSV41_MAX_ENGRAM_LAYERS 2u
 #define DSV41_MAX_LAYERS 64u
+#define DSV41_DSPARK_MAX_TARGETS 4u
+
+enum Dsv41DsparkHeaderKey {
+    DSPARK_VERSION = 0,
+    DSPARK_DIM = 1,
+    DSPARK_N_LAYERS = 2,
+    DSPARK_N_HEADS = 3,
+    DSPARK_N_KV_HEADS = 4,
+    DSPARK_HEAD_DIM = 5,
+    DSPARK_ROTARY_DIM = 6,
+    DSPARK_Q_LORA_RANK = 7,
+    DSPARK_O_LORA_RANK = 8,
+    DSPARK_O_GROUPS = 9,
+    DSPARK_SLIDING_WINDOW = 10,
+    DSPARK_ROPE_THETA = 11,
+    DSPARK_N_EXPERTS = 12,
+    DSPARK_N_ACTIVE_EXPERTS = 13,
+    DSPARK_MOE_HIDDEN_DIM = 14,
+    DSPARK_SHARED_HIDDEN_DIM = 15,
+    DSPARK_ROUTED_SCALE_X1000 = 16,
+    DSPARK_SWIGLU_LIMIT_X1000 = 17,
+    DSPARK_HC_COUNT = 18,
+    DSPARK_HC_SINKHORN_ITERS = 19,
+    DSPARK_VOCAB_SIZE = 20,
+    DSPARK_BLOCK_SIZE = 21,
+    DSPARK_NOISE_TOKEN_ID = 22,
+    DSPARK_MARKOV_RANK = 23,
+    DSPARK_N_TARGET_LAYERS = 24,
+    DSPARK_TARGET_LAYER_0 = 25,
+    DSPARK_TARGET_LAYER_1 = 26,
+    DSPARK_TARGET_LAYER_2 = 27,
+    DSPARK_WEIGHT_FLOAT_TYPE = 28,
+    DSPARK_EXPERT_FLOAT_TYPE = 29,
+    DSPARK_N_HEADER_KEYS = 30,
+};
 
 struct Dsv41LlmHeader : public LlmHeader {
     int values[DSV41_N_HEADER_KEYS];
@@ -99,6 +135,27 @@ struct Dsv41LlmHeader : public LlmHeader {
     NnUint engramHashCount;
     std::int64_t engramHash[DSV41_MAX_ENGRAM_LAYERS * (NN_NGRAM_MAX_GRAM + 2u * NN_NGRAM_MAX_HEADS)];
     std::int32_t compressRatios[DSV41_MAX_LAYERS];
+    // Optional DSpark speculative draft model (loaded when DLLAMA_DSPARK_MODEL is set)
+    bool hasDspark;
+    std::string dsparkPath;
+    NnSize dsparkHeaderSize;
+    NnSize dsparkFileSize;
+    NnUint dsparkNLayers;
+    NnUint dsparkSlidingWindow;
+    float dsparkRopeTheta;
+    NnUint dsparkNExperts;
+    NnUint dsparkNActiveExperts;
+    NnUint dsparkMoeHiddenDim;
+    NnUint dsparkSharedHiddenDim;
+    float dsparkRoutedScale;
+    float dsparkSwigluLimit;
+    NnUint dsparkBlockSize;
+    NnUint dsparkNoiseTokenId;
+    NnUint dsparkMarkovRank;
+    NnUint dsparkNTargetLayers;
+    NnUint dsparkTargetLayers[DSV41_DSPARK_MAX_TARGETS];
+    NnFloatType dsparkWeightType;
+    NnFloatType dsparkExpertType;
 };
 
 struct Dsv41LlmGraph : public LlmGraph {
@@ -133,6 +190,20 @@ struct Dsv41LlmGraph : public LlmGraph {
     NnSize woAGroupBytes;
     // Direct pointers into node 0 engram_embed op configs so loadGraph can populate external table path/offset from .m.json
     NnDsv4EngramEmbedOpConfig *engramOpConfigs[DSV41_MAX_ENGRAM_LAYERS];
+    // DSpark graph slices & sizes
+    bool useDspark;
+    NnSize3D dsparkMoeGateSize;
+    NnSize3D dsparkMoeBiasSize;
+    NnSize3D dsparkMarkovW1Size;
+    NnSize3D dsparkConfProjSize;
+    NnRowMatmulSlice dsparkFcSlice;
+    NnRowMatmulSlice dsparkMoeW1Slice;
+    NnRowMatmulSlice dsparkMoeW3Slice;
+    NnColMatmulSlice dsparkMoeW2Slice;
+    NnRowMatmulSlice dsparkShW1Slice;
+    NnRowMatmulSlice dsparkShW3Slice;
+    NnColMatmulSlice dsparkShW2Slice;
+    NnRowMatmulSlice dsparkMarkovW2Slice;
 };
 
 class Dsv41LlmModel : public LlmModel {
@@ -144,6 +215,21 @@ public:
     std::unique_ptr<LlmGraph> buildGraph(
         LlmHeader *header, NnUint nNodes, NnUint nBatches) const override;
     void loadGraph(const char *path, LlmGraph *graph, NnRootWeightLoader *loader) const override;
+    bool hasDraftBlock(const LlmHeader *header) const override {
+        const Dsv41LlmHeader *h = (const Dsv41LlmHeader *)header;
+        return h->magic == LLM_MAGIC_DSV41 && h->hasDspark && h->specDraft > 0u;
+    }
+    bool isDspark(const LlmHeader *header) const override {
+        return hasDraftBlock(header);
+    }
+    NnUint dsparkBlockSize(const LlmHeader *header) const override {
+        const Dsv41LlmHeader *h = (const Dsv41LlmHeader *)header;
+        return h->hasDspark ? h->dsparkBlockSize : 0u;
+    }
+    NnUint dsparkNoiseTokenId(const LlmHeader *header) const override {
+        const Dsv41LlmHeader *h = (const Dsv41LlmHeader *)header;
+        return h->hasDspark ? h->dsparkNoiseTokenId : 0u;
+    }
     Summary summary(const LlmHeader *header) const override {
         const Dsv41LlmHeader *h = (const Dsv41LlmHeader *)header;
         return Summary{"DeepSeek-V4.1", h->dim, h->nLayers, h->nExperts, h->nActiveExperts};

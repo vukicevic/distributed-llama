@@ -147,6 +147,7 @@ private:
     NnExecutorContext context;
     NnUint startEndStep;
     NnUint mainEndStep;
+    NnUint program2StartStep;
 public:
     NnExecutor(NnNetConfig *netConfig, NnNodeConfig *nodeConfig, std::vector<NnExecutorDevice> *device, NnNetExecution *netExecution, NnNodeSynchronizer *synchronizer, bool benchmark);
     ~NnExecutor();

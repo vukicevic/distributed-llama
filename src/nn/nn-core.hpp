@@ -120,6 +120,10 @@ enum NnOpCode {
     OP_DSV4_ENGRAM_GATE,
     OP_DSV4_HC_MIXES,
     OP_DSV4_HC_PRE_NORM_CAST,
+    OP_DSV4_DSPARK_FEAT,
+    OP_DSV4_DSPARK_ATT,
+    OP_DSV4_DSPARK_MARKOV_EMBED,
+    OP_DSV4_DSPARK_ADD_CONF,
 };
 
 enum NnOpQuantType {
@@ -136,7 +140,7 @@ enum NnOpQuantType {
     Q80_F32_F32,
 };
 
-#define N_OP_CODES (OP_DSV4_HC_PRE_NORM_CAST + 1)
+#define N_OP_CODES (OP_DSV4_DSPARK_ADD_CONF + 1)
 #define N_OP_QUANTS (Q80_F32_F32 + 1)
 
 enum NnPointerSource {
@@ -254,9 +258,12 @@ typedef struct {
     NnBufferConfig *buffers;
     NnUint nSegments;
     NnSegmentConfig *segments;
-    // 0: one program, all segments. Otherwise segments [0, nMainSegments) are program 0 and
-    // segment 0 followed by segments [nMainSegments, nSegments) are program 1.
+    // 0: one program, all segments.
+    // If nProgram2StartSegment == 0: program 0 = [0, nMainSegments), program 1 = seg 0 + [nMainSegments, nSegments).
+    // If nProgram2StartSegment > 0: program 0 = [0, nMainSegments), program 1 = [nMainSegments, nProgram2StartSegment),
+    //   program 2 = [nProgram2StartSegment, nSegments).
     NnUint nMainSegments;
+    NnUint nProgram2StartSegment;
 } NnNodeConfig;
 
 // op configs
@@ -535,11 +542,12 @@ typedef struct {
 typedef struct {
     NnUint positionPipeIndex;
     NnUint windowSize;    // 128
+    NnUint ringCapacity;  // 0 => windowSize; 256 => rollback-safe ring for speculative decoding
 } NnDsv4KvWriteOpConfig;
 
 typedef struct {
     NnUint positionPipeIndex;
-    NnUint kvCacheBufferIndex;   // persistent [windowSize, headDim] F32 ring
+    NnUint kvCacheBufferIndex;   // persistent [ringCapacity, headDim] F32 ring
     NnUint localHeads;
     NnUint headDim;              // 512
     NnUint windowSize;           // 128
@@ -548,6 +556,7 @@ typedef struct {
     NnUint rotaryDim;            // 64
     NnUint rotaryOffset;         // 448
     NnUint seqLen;
+    NnUint ringCapacity;         // 0 => windowSize; 256 => rollback-safe ring
 } NnDsv4SwaAttOpConfig;
 
 typedef struct {
@@ -609,6 +618,44 @@ typedef struct {
     NnUint dim;            // 5120
     float normEps;         // 1e-20
 } NnDsv4EngramGateOpConfig;
+
+typedef struct {
+    NnUint hcCount;        // 4
+    NnUint slotIndex;      // 0, 1, 2 for target layers
+    NnUint nTargetLayers;  // 3
+} NnDsv4DsparkFeatOpConfig;
+
+typedef struct {
+    NnUint positionPipeIndex;
+    NnUint kvCacheBufferIndex;   // persistent [ringCapacity, headDim] F32 ring (committed main KV)
+    NnUint blockKvBufferIndex;   // temporary [nBatches, headDim] F32 block KV
+    NnUint localHeads;
+    NnUint headDim;              // 512
+    NnUint windowSize;           // 128
+    NnUint ringCapacity;         // 256
+    float kqScale;               // 1 / sqrt(headDim)
+    NnUint ropeCacheBufferIndex; // plain RoPE cache (theta=10000)
+    NnUint rotaryDim;            // 64
+    NnUint rotaryOffset;         // 448
+    NnUint seqLen;
+} NnDsv4DsparkAttOpConfig;
+
+typedef struct {
+    NnUint q80BufferIndex; // UINT_MAX or [nBatches, markovRank] Q80 buffer
+    NnUint vocabSize;
+    NnUint markovRank;     // 256
+} NnDsv4DsparkMarkovEmbedOpConfig;
+
+typedef struct {
+    NnUint positionPipeIndex;    // holds step_i in [0, blockSize)
+    NnUint baseLogitsBufferIndex;// [nBatches, localVocab] F32 from Program 1
+    NnUint xPreBufferIndex;      // [nBatches, dim] F32 (un-normed hc_pre from Program 1)
+    NnUint markovEmbBufferIndex; // [nBatches, markovRank] F32 from markov_embed
+    NnUint confPipeIndex;        // [nBatches, 1] F32 pipe for confidence output on root
+    NnUint dim;                  // 5120
+    NnUint markovRank;           // 256
+    NnUint computeConf;          // 1 on root, 0 on workers
+} NnDsv4DsparkAddConfOpConfig;
 
 // utility functions
 
