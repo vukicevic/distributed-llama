@@ -587,6 +587,9 @@ void Dsv41LlmModel::loadGraph(const char *path, LlmGraph *baseGraph, NnRootWeigh
 
     MmapFile file;
     openMmapFile(&file, path, h->fileSize);
+#ifndef _WIN32
+    madvise(file.data, file.size, MADV_SEQUENTIAL);
+#endif
     std::unique_ptr<MmapFile, void(*)(MmapFile *)> fdPtr(&file, closeMmapFile);
 
     printf("💿 Loading DeepSeek-V4.1 weights...\n");

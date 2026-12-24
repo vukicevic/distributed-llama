@@ -12,6 +12,7 @@
 #include <vector>
 #if !defined(_WIN32)
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #endif
 
@@ -743,11 +744,15 @@ static void dsv4EngramPreloadRam(NnCpuOpContext *context) {
         fprintf(stderr, "⚠️ Engram RAM preload failed to open %s\n", path.c_str());
         return;
     }
-    NnByte *buf = (NnByte *)std::malloc(totalBytes);
-    if (buf == nullptr) {
+    void *mem = ::mmap(nullptr, totalBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mem == MAP_FAILED) {
         ::close(fd);
-        throw std::runtime_error("Engram RAM preload malloc failed");
+        throw std::runtime_error("Engram RAM preload mmap failed");
     }
+#if defined(MADV_HUGEPAGE)
+    ::madvise(mem, totalBytes, MADV_HUGEPAGE);
+#endif
+    NnByte *buf = (NnByte *)mem;
     const auto t0 = std::chrono::steady_clock::now();
     const NnSize chunkBytes = 64u * 1024u * 1024u;
     const std::uint64_t startOff = fileBaseOff + rowStart * (std::uint64_t)rowBytes;
@@ -756,7 +761,7 @@ static void dsv4EngramPreloadRam(NnCpuOpContext *context) {
         const NnSize want = std::min(chunkBytes, totalBytes - done);
         ssize_t got = ::pread(fd, buf + done, want, (off_t)(startOff + done));
         if (got <= 0) {
-            std::free(buf);
+            ::munmap(buf, totalBytes);
             ::close(fd);
             throw std::runtime_error("Engram RAM preload short pread");
         }
