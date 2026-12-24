@@ -8,7 +8,7 @@ endif
 ifdef DEBUG
 	CXXFLAGS += -g -fsanitize=address
 else
-	CXXFLAGS += -O3
+	CXXFLAGS += -O3 -flto=auto -fno-math-errno -fno-trapping-math
 endif
 
 ifdef WVLA

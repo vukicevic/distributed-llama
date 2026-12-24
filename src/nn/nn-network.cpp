@@ -913,6 +913,7 @@ NnNetwork::NnNetwork(std::vector<NnSocket> *sockets) {
     this->pairAddDone.store(0u);
     this->pairPhase1Ready.store(0u);
     this->pairPhase2Done.store(0u);
+    this->pairPhase3Ready.store(0u);
     this->asyncCommInited = false;
     this->asyncCommShutdown = false;
     this->asyncCommNThreads = 0u;
@@ -1669,25 +1670,40 @@ void NnNetwork::syncNodeSlicesPairedReduceSub(NnUint nodeIndex, NnUint nNodes, N
         }
     }
 
-    if (threadIndex != 0u) {
-        pairPhase2Done.fetch_add(1u, std::memory_order_release);
-        return;
-    }
-
-    while (pairPhase2Done.load(std::memory_order_acquire) < nActive - 1u)
-        shmRelax();
-    pairPhase1Ready.store(0u, std::memory_order_relaxed);
-    pairPhase2Done.store(0u, std::memory_order_relaxed);
-
     if (do4to1) {
-        // Reduce all nHosts into pairLowRecvBuf (1x msgBytes!), push 4x smaller SHM message to high socket,
-        // and write only slice 0 into pipe (zeroing .d on slices 1..nNodes-1) -> 4x faster SHM & HC_POST!
+        if (nActive > 1u) {
+            if (threadIndex != 0u) {
+                pairPhase2Done.fetch_add(1u, std::memory_order_release);
+                while (pairPhase3Ready.load(std::memory_order_acquire) == 0u)
+                    shmRelax();
+            } else {
+                while (pairPhase2Done.load(std::memory_order_acquire) < nActive - 1u)
+                    shmRelax();
+                pairPhase1Ready.store(0u, std::memory_order_relaxed);
+                pairPhase2Done.store(0u, std::memory_order_relaxed);
+                pairPhase3Ready.store(1u, std::memory_order_release);
+            }
+        }
         const NnBlockQ80 *hostPtrs[16];
-        for (NnUint b = 0u; b < batchSize; b++) {
+        for (NnUint k = kStart; k < kEnd; ) {
+            const NnUint b = k / blockCount;
+            const NnUint j = k % blockCount;
+            const NnUint run = std::min(blockCount - j, kEnd - k);
             for (NnUint h = 0u; h < nHosts; h++)
-                hostPtrs[h] = (const NnBlockQ80 *)&pairHostBuf[(NnSize)h * msgBytes + (NnSize)b * subBytes];
-            NnBlockQ80 *dst = (NnBlockQ80 *)&pairLowRecvBuf[(NnSize)b * subBytes];
-            q80AddNBlocks(dst, hostPtrs, nHosts, blockCount);
+                hostPtrs[h] = (const NnBlockQ80 *)&pairHostBuf[(NnSize)h * msgBytes + (NnSize)b * subBytes] + j;
+            NnBlockQ80 *dst = (NnBlockQ80 *)&pairLowRecvBuf[(NnSize)b * subBytes] + j;
+            q80AddNBlocks(dst, hostPtrs, nHosts, run);
+            k += run;
+        }
+        if (nActive > 1u) {
+            if (threadIndex != 0u) {
+                pairAddDone.fetch_add(1u, std::memory_order_release);
+                return;
+            }
+            while (pairAddDone.load(std::memory_order_acquire) < nActive - 1u)
+                shmRelax();
+            pairPhase3Ready.store(0u, std::memory_order_relaxed);
+            pairAddDone.store(0u, std::memory_order_relaxed);
         }
         shmWrite(localShm, pairLowRecvBuf.data(), msgBytes);
         for (NnUint b = 0u; b < batchSize; b++) {
@@ -1699,6 +1715,16 @@ void NnNetwork::syncNodeSlicesPairedReduceSub(NnUint nodeIndex, NnUint nNodes, N
         }
         return;
     }
+
+    if (threadIndex != 0u) {
+        pairPhase2Done.fetch_add(1u, std::memory_order_release);
+        return;
+    }
+
+    while (pairPhase2Done.load(std::memory_order_acquire) < nActive - 1u)
+        shmRelax();
+    pairPhase1Ready.store(0u, std::memory_order_relaxed);
+    pairPhase2Done.store(0u, std::memory_order_relaxed);
 
     // Phase 3 (exact 4-slice fallback): one-way SHM push to high socket + unpack into pipe
     shmWrite(localShm, pairHostBuf.data(), (NnSize)nHosts * msgBytes);

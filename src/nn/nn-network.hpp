@@ -102,6 +102,7 @@ public:
     std::atomic<NnUint> pairAddDone;
     std::atomic<NnUint> pairPhase1Ready;
     std::atomic<NnUint> pairPhase2Done;
+    std::atomic<NnUint> pairPhase3Ready;
     std::vector<NnByte> pairLowRecvBuf;
     std::vector<NnByte> pairHostBuf;
     // Persistent async comm pool for split-half compute-communication overlap
