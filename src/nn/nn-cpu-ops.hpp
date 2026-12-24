@@ -33,6 +33,7 @@ typedef struct {
     bool isMatmul;
     bool isIndexer;
     bool isDsv4HcMixes;
+    bool isDsv4EngramEmbed;
     bool weightF16; // F32 router/indexer weight converted to F16 in place
     bool weightQ80; // F32 router weight quantized to Q80 in place
     bool weightRepacked; // Q40 weights rearranged into 8-row interleaved blocks (llama.cpp q4_0_8x8 layout)
@@ -57,6 +58,8 @@ void registerCpuFusionHcNormCast(NnCpuFusionForward fn);
 void registerCpuFusionHcMixCast(NnCpuFusionForward fn);
 void registerCpuFusionMoeMergeAddCast(NnCpuFusionForward fn);
 void registerCpuFusionDsv4W13ClampQ80(NnCpuFusionForward fn);
+typedef void (*NnCpuOpHook)(NnCpuOpContext *context);
+void registerCpuDsv4EngramPreload(NnCpuOpHook fn);
 
 struct NnCpuOpRegistrar {
     NnCpuOpRegistrar(NnOpCode code, NnOpQuantType quantType, NnCpuOpForwardInit initFn, NnCpuOpForward fwdFn) {

@@ -183,6 +183,7 @@ NnDeviceSegment *NnCpuDevice::createSegment(NnUint segmentIndex) {
         opContext->isMatmul = opConfig->code == OP_MATMUL || opConfig->code == OP_DSV4_GROUP_MATMUL;
         opContext->isIndexer = opConfig->code == OP_QWEN4_INDEXER;
         opContext->isDsv4HcMixes = opConfig->code == OP_DSV4_HC_MIXES;
+        opContext->isDsv4EngramEmbed = opConfig->code == OP_DSV4_ENGRAM_EMBED;
         opContext->weightRepacked = false;
         opContext->weightF16 = false;
         opContext->weightQ80 = false;

@@ -1126,6 +1126,59 @@ void NnNetwork::resetStats() {
     }
 }
 
+static void syncFromNode(NnNetwork *network, NnUint me, NnUint nNodes, NnUint owner, NnByte *pipe, NnSize rowBytes, NnUint batchSize, NnUint partIndex, NnUint nParts, NnUint threadIndex) {
+    if (threadIndex != 0u) return;
+    const NnUint np = (nParts == 0u) ? 1u : nParts;
+    const NnSize partBytes = rowBytes / np;
+    const NnSize partOff = (NnSize)partIndex * partBytes;
+    const NnSize totalBytes = partBytes * batchSize;
+    std::vector<NnByte> tmp(totalBytes);
+    auto pack = [&]() {
+        for (NnUint b = 0u; b < batchSize; b++)
+            std::memcpy(tmp.data() + (NnSize)b * partBytes, pipe + (NnSize)b * rowBytes + partOff, partBytes);
+    };
+    auto unpack = [&]() {
+        for (NnUint b = 0u; b < batchSize; b++)
+            std::memcpy(pipe + (NnSize)b * rowBytes + partOff, tmp.data() + (NnSize)b * partBytes, partBytes);
+    };
+    if (owner == 0u) {
+        if (me == 0u) {
+            pack();
+            std::vector<NnSocketIo> ios(network->nSockets);
+            for (NnUint s = 0u; s < network->nSockets; s++) {
+                ios[s].socketIndex = s; ios[s].data = tmp.data(); ios[s].size = totalBytes;
+            }
+            if (network->nSockets > 0u) network->writeMany(network->nSockets, ios.data());
+        } else {
+            NnSocketIo io{ 0u, tmp.data(), totalBytes };
+            network->readMany(1u, &io);
+            unpack();
+        }
+    } else {
+        if (me == owner) {
+            pack();
+            NnSocketIo io{ 0u, tmp.data(), totalBytes };
+            network->writeMany(1u, &io);
+        } else if (me == 0u) {
+            const NnUint ownerSock = owner - 1u;
+            NnSocketIo rio{ ownerSock, tmp.data(), totalBytes };
+            network->readMany(1u, &rio);
+            unpack();
+            std::vector<NnSocketIo> ios;
+            ios.reserve(network->nSockets);
+            for (NnUint s = 0u; s < network->nSockets; s++) {
+                if (s == ownerSock) continue;
+                ios.push_back(NnSocketIo{ s, tmp.data(), totalBytes });
+            }
+            if (!ios.empty()) network->writeMany((NnUint)ios.size(), ios.data());
+        } else {
+            NnSocketIo io{ 0u, tmp.data(), totalBytes };
+            network->readMany(1u, &io);
+            unpack();
+        }
+    }
+}
+
 static void syncWithRoot(NnNetwork *network, NnByte nodeIndex, NnByte *buffer, NnSize nBytes, NnUint nThreads, NnUint threadIndex) {
     if (nodeIndex == 0) {
         // root
@@ -1590,6 +1643,14 @@ static bool syncOnBoard(NnNetwork *network, NnNetExecution *execution, NnNetConf
         offset += rowBytes * batchSize;
         if (syncConfig->syncType == SYNC_WITH_ROOT) {
             if (me == 0u) std::memcpy(shared, pipe, rowBytes * batchSize);
+        } else if (syncConfig->syncType == SYNC_FROM_NODE) {
+            if (me == syncConfig->ownerNode) {
+                const NnUint np = (syncConfig->nParts == 0u) ? 1u : syncConfig->nParts;
+                const NnSize pb = rowBytes / np;
+                const NnSize po = (NnSize)syncConfig->partIndex * pb;
+                for (NnUint b = 0u; b < batchSize; b++)
+                    std::memcpy(&shared[b * rowBytes + po], &pipe[b * rowBytes + po], pb);
+            }
         } else if (syncConfig->syncType == SYNC_NODE_SLICES || syncConfig->syncType == SYNC_NODE_SLICES_REDUCE) {
             for (NnUint b = 0; b < batchSize; b++)
                 std::memcpy(&shared[b * rowBytes + me * sliceBytes], &pipe[b * rowBytes + me * sliceBytes], sliceBytes);
@@ -1625,6 +1686,14 @@ static bool syncOnBoard(NnNetwork *network, NnNetExecution *execution, NnNetConf
         offset += rowBytes * batchSize;
         if (syncConfig->syncType == SYNC_WITH_ROOT) {
             if (me != 0u) std::memcpy(pipe, shared, rowBytes * batchSize);
+        } else if (syncConfig->syncType == SYNC_FROM_NODE) {
+            if (me != syncConfig->ownerNode) {
+                const NnUint np = (syncConfig->nParts == 0u) ? 1u : syncConfig->nParts;
+                const NnSize pb = rowBytes / np;
+                const NnSize po = (NnSize)syncConfig->partIndex * pb;
+                for (NnUint b = 0u; b < batchSize; b++)
+                    std::memcpy(&pipe[b * rowBytes + po], &shared[b * rowBytes + po], pb);
+            }
         } else if (syncConfig->syncType == SYNC_NODE_SLICES || syncConfig->syncType == SYNC_NODE_SLICES_REDUCE) {
             const NnSize before = me * sliceBytes, after = (me + 1u) * sliceBytes;
             for (NnUint b = 0; b < batchSize; b++) {
@@ -1698,6 +1767,11 @@ void NnNetworkNodeSynchronizer::sync(NnUint segmentIndex, NnUint nThreads, NnUin
         NnPipeConfig *pipeConfig = &netConfig->pipes[syncConfig->pipeIndex];
         NnSize batchBytes = getBytes(pipeConfig->size.floatType, pipeConfig->size.x);
         static const bool perRow = [] { const char *v = std::getenv("DLLAMA_SYNC_PER_ROW"); return v != nullptr && v[0] == '1'; }();
+        if (syncConfig->syncType == SYNC_FROM_NODE) {
+            syncFromNode(network, nodeConfig->nodeIndex, netConfig->nNodes, syncConfig->ownerNode,
+                pipe, batchBytes, execution->batchSize, syncConfig->partIndex, syncConfig->nParts, threadIndex);
+            continue;
+        }
         if (segmentConfig->nSyncs == 1u && syncConfig->syncType == SYNC_NODE_SLICES_REDUCE &&
             network->canPairedReduce(pipeConfig, netConfig->nNodes, execution->batchSize)) {
             network->syncNodeSlicesPairedReduce(nodeConfig->nodeIndex, netConfig->nNodes, pipe, batchBytes, execution->batchSize, nThreads, threadIndex);
@@ -1838,6 +1912,9 @@ void NnRootConfigWriter::writeNode(NnUint socketIndex, NnNodeConfig *config) {
             NnSyncConfig *syncConfig = &segmentConfig->syncs[syncIndex];
             network->write(socketIndex, &syncConfig->pipeIndex, sizeof(syncConfig->pipeIndex));
             network->write(socketIndex, &syncConfig->syncType, sizeof(syncConfig->syncType));
+            network->write(socketIndex, &syncConfig->ownerNode, sizeof(syncConfig->ownerNode));
+            network->write(socketIndex, &syncConfig->partIndex, sizeof(syncConfig->partIndex));
+            network->write(socketIndex, &syncConfig->nParts, sizeof(syncConfig->nParts));
         }
         for (NnUint opIndex = 0; opIndex < segmentConfig->nOps; opIndex++) {
             NnOpConfig *opConfig = &segmentConfig->ops[opIndex];
@@ -1942,6 +2019,9 @@ NnNodeConfig NnWorkerConfigReader::readNode() {
                 NnSyncConfig *syncConfig = &segmentConfig->syncs[syncIndex];
                 network->read(ROOT_SOCKET_INDEX, &syncConfig->pipeIndex, sizeof(syncConfig->pipeIndex));
                 network->read(ROOT_SOCKET_INDEX, &syncConfig->syncType, sizeof(syncConfig->syncType));
+                network->read(ROOT_SOCKET_INDEX, &syncConfig->ownerNode, sizeof(syncConfig->ownerNode));
+                network->read(ROOT_SOCKET_INDEX, &syncConfig->partIndex, sizeof(syncConfig->partIndex));
+                network->read(ROOT_SOCKET_INDEX, &syncConfig->nParts, sizeof(syncConfig->nParts));
             }
         }
 

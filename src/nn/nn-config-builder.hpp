@@ -124,7 +124,11 @@ public:
     };
 
     void addSync(NnUint pipeIndex, NnSyncType syncType) {
-        syncs.push_back({ pipeIndex, syncType });
+        syncs.push_back({ pipeIndex, syncType, 0u, 0u, 1u });
+    }
+
+    void addSyncFromNode(NnUint pipeIndex, NnUint ownerNode, NnUint partIndex, NnUint nParts) {
+        syncs.push_back({ pipeIndex, SYNC_FROM_NODE, ownerNode, partIndex, nParts });
     }
 
     NnSegmentConfig build() {

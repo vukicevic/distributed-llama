@@ -3,6 +3,7 @@
 
 #include "../../graphs/graph.hpp"
 #include <cstdint>
+#include <vector>
 
 // Header keys of a DeepSeek-V4.1-Flash model file written by converter/convert-model-dsv41-gguf.py
 enum Dsv41LlmHeaderKey {
@@ -105,6 +106,8 @@ struct Dsv41LlmGraph : public LlmGraph {
     NnUint engramPipeIndices[DSV41_MAX_ENGRAM_LAYERS];
     NnSize3D tokenEmbeddingSize;
     NnSize3D engramTokenMapSize;
+    NnSize3D engramTokenMapWeightSize;
+    std::vector<NnUint> engramRamNodes;
     NnSize3D engramGateSize;
     NnSize3D hcMixesWeightSize;
     NnSize3D rmsNormSize;

@@ -1895,7 +1895,13 @@ static bool envSet(const char *name) {
     return v != nullptr && v[0] == '1';
 }
 
+static NnCpuOpHook &dsv4EngramPreloadSlot();
+
 void repackWeightIfPossible(NnCpuOpContext *context) {
+    if (context->isDsv4EngramEmbed) {
+        if (NnCpuOpHook fn = dsv4EngramPreloadSlot()) fn(context);
+        return;
+    }
 #if defined(__AVX2__) && defined(__F16C__)
     if (context->isDsv4HcMixes && context->weightSize.floatType == F_32 && !envSet("DLLAMA_HC_F32")) {
         const NnDsv4HcMixesOpConfig *cfg = (const NnDsv4HcMixesOpConfig *)context->opConfig;
@@ -5077,6 +5083,8 @@ static NnCpuFusionForward &fusionHcNormCastSlot() { static NnCpuFusionForward fn
 static NnCpuFusionForward &fusionHcMixCastSlot() { static NnCpuFusionForward fn = nullptr; return fn; }
 static NnCpuFusionForward &fusionMoeMergeAddCastSlot() { static NnCpuFusionForward fn = nullptr; return fn; }
 static NnCpuFusionForward &fusionDsv4W13ClampQ80Slot() { static NnCpuFusionForward fn = nullptr; return fn; }
+static NnCpuOpHook &dsv4EngramPreloadSlot() { static NnCpuOpHook fn = nullptr; return fn; }
+void registerCpuDsv4EngramPreload(NnCpuOpHook fn) { dsv4EngramPreloadSlot() = fn; }
 
 void registerCpuOpInit(NnOpCode code, NnCpuOpForwardInit initFn) {
     if ((int)code >= 0 && (int)code < N_OP_CODES && initFn != nullptr)

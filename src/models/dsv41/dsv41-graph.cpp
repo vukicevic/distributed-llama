@@ -9,13 +9,41 @@
 #include <fstream>
 #include <memory>
 #include <stdexcept>
+#include <map>
 #include <string>
+#include <thread>
 #include <vector>
 
 #define PIPE(i) pointerBatchConfig(SRC_PIPE, i)
 #define BUF(i) pointerBatchConfig(SRC_BUFFER, i)
 
 Dsv41LlmModel::Dsv41LlmModel() : LlmModel({ LLM_MAGIC_DSV41 }) {}
+
+static std::vector<NnUint> parseEngramRamNodes(NnUint nNodes, NnUint engramNLayers, NnUint engramNHeads) {
+    std::vector<NnUint> out;
+    const char *env = std::getenv("DLLAMA_ENGRAM_RAM");
+    if (env == nullptr || env[0] == 0 || (env[0] == '0' && env[1] == 0))
+        return out;
+    const char *p = env;
+    while (*p) {
+        while (*p == ',' || *p == ' ') p++;
+        if (!*p) break;
+        char *end = nullptr;
+        unsigned long v = std::strtoul(p, &end, 10);
+        if (end == p) break;
+        if (v >= nNodes)
+            throw std::runtime_error("DLLAMA_ENGRAM_RAM node index out of range");
+        out.push_back((NnUint)v);
+        p = end;
+    }
+    if (out.empty()) return out;
+    if (engramNLayers == 0u || out.size() % engramNLayers != 0u)
+        throw std::runtime_error("DLLAMA_ENGRAM_RAM node count must be a multiple of engramNLayers");
+    const NnUint perLayer = (NnUint)(out.size() / engramNLayers);
+    if (engramNHeads % perLayer != 0u)
+        throw std::runtime_error("DLLAMA_ENGRAM_RAM nodes-per-layer must divide engramNHeads (24)");
+    return out;
+}
 
 static int findEngramIndex(const Dsv41LlmHeader *h, NnUint layer) {
     for (NnUint e = 0u; e < h->engramNLayers; e++) {
@@ -208,7 +236,10 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
     g.woAGroupBytes = size2D(wt, g.groupIn, h->oLoraRank).nBytes;
 
     g.tokenEmbeddingSize = size2D(wt, h->vocabSize, h->dim);
+    g.engramRamNodes = parseEngramRamNodes(nNodes, h->engramNLayers, h->engramNHeads);
+    const bool useRamEngram = !g.engramRamNodes.empty();
     g.engramTokenMapSize = size1D(F_32, h->vocabSize); // raw int32[vocabSize]
+    g.engramTokenMapWeightSize = useRamEngram ? size1D(F_32, h->vocabSize + 128u) : g.engramTokenMapSize;
     g.engramGateSize = size1D(F_32, hcDim);
     g.hcMixesWeightSize = size1D(F_32, hcMixDim * hcDim + hcMixDim + 3u);
     g.rmsNormSize = size1D(F_32, h->dim);
@@ -242,6 +273,8 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
     }
     g.outputPipeIndex = netBuilder.addPipe("LOGITS", size2D(F_32, nBatches, h->vocabSize));
     netBuilder.addPreSync(g.positionPipeIndex);
+    if (useRamEngram)
+        netBuilder.addPreSync(g.tokenPipeIndex);
     g.netConfig = netBuilder.build();
     g.nodeConfigs = new NnNodeConfig[nNodes];
 
@@ -290,39 +323,71 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
         const NnUint engramKvSliceBuf = nodeBuilder.addBuffer("engram_kv_slice", size2D(F_32, nBatches, g.engramKvSlice.d0));
         const NnUint logitsSliceBuf = nodeBuilder.addBuffer("logits_slice", size2D(F_32, nBatches, g.wclsSlice.d0));
 
-        // Segment 0: Embedding + root-only Engram lookup
+        // Segment 0: Embedding + Engram lookup (root-only disk pread OR split in-RAM across owner nodes)
         NnSegmentConfigBuilder start;
         if (nodeIndex == 0u) {
             start.addOp(OP_EMBEDDING, "embedding", 0u, PIPE(g.tokenPipeIndex), PIPE(g.xPipeIndex),
                 g.tokenEmbeddingSize, NnEmbeddingOpConfig{});
-            for (NnUint e = 0u; e < h->engramNLayers; e++) {
-                const NnUint histBuf = nodeBuilder.addBuffer("engram_hist", size1D(F_32, h->seqLen));
-                NnDsv4EngramEmbedOpConfig ecfg;
-                std::memset(&ecfg, 0, sizeof(ecfg));
-                ecfg.positionPipeIndex = g.positionPipeIndex;
-                ecfg.historyBufferIndex = histBuf;
-                ecfg.nGram = h->engramNgramSize;
-                ecfg.headsPerGram = h->engramHeadsPerNgram;
-                ecfg.headDim = h->engramHeadDim;
-                ecfg.padTokenId = h->engramPadId;
-                ecfg.nRows = h->engramNRows;
-                const NnUint multOff = e * h->engramNgramSize;
-                const NnUint offBase = h->engramNLayers * h->engramNgramSize + e * h->engramNHeads;
-                const NnUint primeBase = h->engramNLayers * (h->engramNgramSize + h->engramNHeads) + e * h->engramNHeads;
-                for (NnUint k = 0u; k < h->engramNgramSize; k++)
-                    ecfg.multipliers[k] = (std::uint64_t)h->engramHash[multOff + k];
-                for (NnUint k = 0u; k < h->engramNHeads; k++) {
-                    ecfg.offsets[k] = (std::uint64_t)h->engramHash[offBase + k];
-                    ecfg.vocabSizes[k] = (std::uint64_t)h->engramHash[primeBase + k];
+        }
+        const auto makeEngramCfg = [&](NnUint e, NnUint colStart, NnUint colCount, NnUint loadToRam) {
+            const NnUint histBuf = nodeBuilder.addBuffer("engram_hist", size1D(F_32, h->seqLen));
+            NnDsv4EngramEmbedOpConfig ecfg;
+            std::memset(&ecfg, 0, sizeof(ecfg));
+            ecfg.positionPipeIndex = g.positionPipeIndex;
+            ecfg.historyBufferIndex = histBuf;
+            ecfg.nGram = h->engramNgramSize;
+            ecfg.headsPerGram = h->engramHeadsPerNgram;
+            ecfg.headDim = h->engramHeadDim;
+            ecfg.padTokenId = h->engramPadId;
+            ecfg.nRows = h->engramNRows;
+            ecfg.colStart = colStart;
+            ecfg.colCount = colCount;
+            ecfg.loadToRam = loadToRam;
+            const NnUint multOff = e * h->engramNgramSize;
+            const NnUint offBase = h->engramNLayers * h->engramNgramSize + e * h->engramNHeads;
+            const NnUint primeBase = h->engramNLayers * (h->engramNgramSize + h->engramNHeads) + e * h->engramNHeads;
+            for (NnUint k = 0u; k < h->engramNgramSize; k++)
+                ecfg.multipliers[k] = (std::uint64_t)h->engramHash[multOff + k];
+            for (NnUint k = 0u; k < h->engramNHeads; k++) {
+                ecfg.offsets[k] = (std::uint64_t)h->engramHash[offBase + k];
+                ecfg.vocabSizes[k] = (std::uint64_t)h->engramHash[primeBase + k];
+            }
+            return ecfg;
+        };
+        if (!useRamEngram) {
+            if (nodeIndex == 0u) {
+                for (NnUint e = 0u; e < h->engramNLayers; e++) {
+                    start.addOp(OP_DSV4_ENGRAM_EMBED, "engram_embed", e,
+                        PIPE(g.tokenPipeIndex), PIPE(g.engramPipeIndices[e]),
+                        g.engramTokenMapWeightSize, makeEngramCfg(e, 0u, h->engramNHeads, 0u));
                 }
-                start.addOp(OP_DSV4_ENGRAM_EMBED, "engram_embed", e,
-                    PIPE(g.tokenPipeIndex), PIPE(g.engramPipeIndices[e]),
-                    g.engramTokenMapSize, ecfg);
+            }
+            start.addSync(g.xPipeIndex, SYNC_WITH_ROOT);
+            for (NnUint e = 0u; e < h->engramNLayers; e++)
+                start.addSync(g.engramPipeIndices[e], SYNC_WITH_ROOT);
+        } else {
+            const NnUint perLayer = (NnUint)(g.engramRamNodes.size() / h->engramNLayers);
+            const NnUint colsPerNode = h->engramNHeads / perLayer;
+            for (NnUint e = 0u; e < h->engramNLayers; e++) {
+                for (NnUint p = 0u; p < perLayer; p++) {
+                    const NnUint owner = g.engramRamNodes[e * perLayer + p];
+                    if (nodeIndex == owner) {
+                        const NnUint opIdx = e * perLayer + p;
+                        start.addOp(OP_DSV4_ENGRAM_EMBED, "engram_embed", opIdx,
+                            PIPE(g.tokenPipeIndex), PIPE(g.engramPipeIndices[e]),
+                            g.engramTokenMapWeightSize, makeEngramCfg(e, p * colsPerNode, colsPerNode, 1u));
+                    }
+                }
+            }
+            // All Segment 0 syncs use SYNC_FROM_NODE (serialized cleanly on thread 0 -> zero socket contention!)
+            start.addSyncFromNode(g.xPipeIndex, 0u, 0u, 1u);
+            for (NnUint e = 0u; e < h->engramNLayers; e++) {
+                for (NnUint p = 0u; p < perLayer; p++) {
+                    const NnUint owner = g.engramRamNodes[e * perLayer + p];
+                    start.addSyncFromNode(g.engramPipeIndices[e], owner, p, perLayer);
+                }
             }
         }
-        start.addSync(g.xPipeIndex, SYNC_WITH_ROOT);
-        for (NnUint e = 0u; e < h->engramNLayers; e++)
-            start.addSync(g.engramPipeIndices[e], SYNC_WITH_ROOT);
         NnSegmentConfig startSeg = start.build();
         if (nodeIndex == 0u) {
             for (NnUint oi = 0u; oi < startSeg.nOps; oi++) {
@@ -547,8 +612,17 @@ void Dsv41LlmModel::loadGraph(const char *path, LlmGraph *baseGraph, NnRootWeigh
     loader->loadRoot("embedding", 0u, g->tokenEmbeddingSize.nBytes, take(g->tokenEmbeddingSize.nBytes));
     take((NnSize)h->engramHashCount * sizeof(std::int64_t)); // already read in loadHeader
     NnByte *tokenMap = take(g->engramTokenMapSize.nBytes);
-    for (NnUint e = 0u; e < h->engramNLayers; e++)
-        loader->loadRoot("engram_embed", e, g->engramTokenMapSize.nBytes, tokenMap);
+    std::vector<NnByte> engramWeightBuf;
+    if (g->engramRamNodes.empty()) {
+        for (NnUint e = 0u; e < h->engramNLayers; e++)
+            loader->loadRoot("engram_embed", e, g->engramTokenMapSize.nBytes, tokenMap);
+    } else {
+        engramWeightBuf.resize(g->engramTokenMapWeightSize.nBytes, 0u);
+        std::memcpy(engramWeightBuf.data(), tokenMap, g->engramTokenMapSize.nBytes);
+        NnByte *meta = engramWeightBuf.data() + g->engramTokenMapSize.nBytes;
+        std::memcpy(meta, &engramOffset, sizeof(engramOffset));
+        std::strncpy((char *)(meta + sizeof(engramOffset)), engramPath.c_str(), 503u);
+    }
     take((NnSize)h->nLayers * sizeof(std::int32_t)); // compress_ratios already read in loadHeader
 
     // 2. Layers 0..nLayers-1
@@ -616,6 +690,29 @@ void Dsv41LlmModel::loadGraph(const char *path, LlmGraph *baseGraph, NnRootWeigh
     row("final_logits", 0u, g->wclsSlice);
 
     printf("💿 DeepSeek-V4.1 weights loaded (%zu of %zu bytes used)\n", (size_t)offset, (size_t)h->fileSize);
+    if (!g->engramRamNodes.empty()) {
+        printf("🧠 Preloading split Engram RAM shards across %zu sockets in parallel...\n", g->engramRamNodes.size());
+        fflush(stdout);
+        std::map<NnUint, std::vector<NnUint>> byNode;
+        for (NnUint idx = 0u; idx < (NnUint)g->engramRamNodes.size(); idx++)
+            byNode[g->engramRamNodes[idx]].push_back(idx);
+        // Send tiny 517 KB trigger weights to remote owner nodes first so they start preloading immediately,
+        // while root loads its own RAM shard(s) concurrently!
+        std::vector<std::thread> threads;
+        for (const auto &kv : byNode) {
+            const NnUint owner = kv.first;
+            const std::vector<NnUint> opIdxs = kv.second;
+            threads.emplace_back([&, owner, opIdxs]() {
+                for (NnUint opIdx : opIdxs) {
+                    if (owner == 0u)
+                        loader->loadRoot("engram_embed", opIdx, engramWeightBuf.size(), engramWeightBuf.data());
+                    else
+                        loader->writeWeight(owner, "engram_embed", opIdx, 0u, engramWeightBuf.size(), engramWeightBuf.data());
+                }
+            });
+        }
+        for (auto &t : threads) t.join();
+    }
     loader->finish();
 }
 

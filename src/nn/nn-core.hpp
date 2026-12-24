@@ -155,6 +155,7 @@ enum NnSyncType {
     SYNC_NODE_SLICES, // my slice of pipe to all nodes
     SYNC_NODE_SLICES_EXCEPT_ROOT, // only workers send slices to root, root does not send
     SYNC_NODE_SLICES_REDUCE, // my slice is summed across all nodes (enables 2-level intra-host pre-reduce)
+    SYNC_FROM_NODE, // ownerNode broadcasts partIndex/nParts of pipe to all other nodes
 };
 
 enum NnHiddenAct {
@@ -226,6 +227,9 @@ typedef struct {
 typedef struct {
     NnUint pipeIndex;
     NnSyncType syncType;
+    NnUint ownerNode;
+    NnUint partIndex;
+    NnUint nParts;
 } NnSyncConfig;
 
 typedef struct  {
@@ -594,6 +598,9 @@ typedef struct {
     std::uint64_t vocabSizes[NN_NGRAM_MAX_HEADS];
     std::uint64_t tableFileOffset; // byte offset of per_layer_token_embd.weight inside external shard
     char tableFilePath[NN_DSV4_ENGRAM_MAX_PATH]; // path to external GGUF shard 8 (optional)
+    NnUint colStart; // first head column owned by this node (0..nCols-1)
+    NnUint colCount; // number of head columns owned (0 => all nCols)
+    NnUint loadToRam; // 1 => preload owned row slice into local NUMA RAM on weight load
 } NnDsv4EngramEmbedOpConfig;
 
 typedef struct {

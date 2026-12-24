@@ -5,7 +5,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <chrono>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #if !defined(_WIN32)
 #include <fcntl.h>
@@ -698,30 +701,114 @@ static void initDsv4EngramEmbedForward(NnCpuOpContext *context) {
     ASSERT_EQ(context->outputSize.x, nHeads * cfg->headDim);
 }
 
+struct EngramRamShard {
+    std::uint64_t rowStart;
+    std::uint64_t rowEnd;
+    NnByte *data;
+};
+static std::mutex gEngramRamMu;
+static std::unordered_map<const void *, EngramRamShard> gEngramRamMap;
+
+static void dsv4EngramPreloadRam(NnCpuOpContext *context) {
+#if !defined(_WIN32)
+    const NnDsv4EngramEmbedOpConfig *cfg = (const NnDsv4EngramEmbedOpConfig *)context->opConfig;
+    if (cfg == nullptr || cfg->loadToRam == 0u || envSet("DLLAMA_ENGRAM_SKIP"))
+        return;
+    const NnUint nCols = (cfg->nGram - 1u) * cfg->headsPerGram;
+    const NnUint colStart = cfg->colStart;
+    const NnUint colCount = (cfg->colCount > 0u) ? cfg->colCount : nCols;
+    const NnSize rowBytes = (NnSize)(cfg->headDim / Q80_BLOCK_SIZE) * sizeof(NnBlockQ80);
+
+    // Read 512B trailer (uint64 tableFileOffset + char path[504]) appended to engram_embed weight
+    const NnByte *meta = context->weight + (NnSize)(context->weightSize.x - 128u) * sizeof(float);
+    std::uint64_t fileBaseOff = 0u;
+    std::memcpy(&fileBaseOff, meta, sizeof(fileBaseOff));
+    std::string path((const char *)(meta + sizeof(fileBaseOff)));
+    if (const char *envPath = std::getenv("DLLAMA_ENGRAM_FILE"))
+        if (envPath[0] != 0) path = envPath;
+    if (const char *envOff = std::getenv("DLLAMA_ENGRAM_OFFSET"))
+        if (envOff[0] != 0) fileBaseOff = std::strtoull(envOff, nullptr, 10);
+    if (path.empty()) return;
+
+    std::uint64_t rowStart = UINT64_MAX, rowEnd = 0u;
+    for (NnUint c = colStart; c < colStart + colCount; c++) {
+        if (cfg->offsets[c] < rowStart) rowStart = cfg->offsets[c];
+        const std::uint64_t e = cfg->offsets[c] + cfg->vocabSizes[c];
+        if (e > rowEnd) rowEnd = e;
+    }
+    if (rowEnd <= rowStart) return;
+    const NnSize totalBytes = (NnSize)(rowEnd - rowStart) * rowBytes;
+    int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        fprintf(stderr, "⚠️ Engram RAM preload failed to open %s\n", path.c_str());
+        return;
+    }
+    NnByte *buf = (NnByte *)std::malloc(totalBytes);
+    if (buf == nullptr) {
+        ::close(fd);
+        throw std::runtime_error("Engram RAM preload malloc failed");
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    const NnSize chunkBytes = 64u * 1024u * 1024u;
+    const std::uint64_t startOff = fileBaseOff + rowStart * (std::uint64_t)rowBytes;
+    NnSize done = 0u;
+    while (done < totalBytes) {
+        const NnSize want = std::min(chunkBytes, totalBytes - done);
+        ssize_t got = ::pread(fd, buf + done, want, (off_t)(startOff + done));
+        if (got <= 0) {
+            std::free(buf);
+            ::close(fd);
+            throw std::runtime_error("Engram RAM preload short pread");
+        }
+#if defined(__linux__)
+        ::posix_fadvise(fd, (off_t)(startOff + done), (off_t)got, POSIX_FADV_DONTNEED);
+#endif
+        done += (NnSize)got;
+    }
+    ::close(fd);
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    printf("🧠 Engram RAM [cols %u..%u]: loaded %.2f GB in %.1fs (%.0f MB/s)\n",
+        colStart, colStart + colCount - 1u, (double)totalBytes / 1e9, secs, (double)totalBytes / (secs * 1e6));
+    fflush(stdout);
+    std::lock_guard<std::mutex> lk(gEngramRamMu);
+    gEngramRamMap[context->opConfig] = EngramRamShard{ rowStart, rowEnd, buf };
+#else
+    (void)context;
+#endif
+}
+
 static NnSpinBarrier gEngramBar;
 static std::vector<std::uint64_t> gEngramRowIdxs;
 static int gEngramActiveFd = -1;
+static const EngramRamShard *gEngramActiveRam = nullptr;
 
-// Thread 0 updates token history & hashes all (batch, col) row IDs; all threads execute pread() in parallel.
+// Thread 0 updates token history & hashes owned (batch, col) row IDs; all threads copy from RAM (or pread) in parallel.
 static void dsv4EngramEmbedForward_F32_F32_Q80(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
     const NnDsv4EngramEmbedOpConfig *cfg = (const NnDsv4EngramEmbedOpConfig *)context->opConfig;
     const NnUint nGram = cfg->nGram;
     const NnUint hpg = cfg->headsPerGram;
     const NnUint nCols = (nGram - 1u) * hpg;
+    const NnUint colStart = cfg->colStart;
+    const NnUint colCount = (cfg->colCount > 0u) ? cfg->colCount : nCols;
     const NnSize rowBytes = (NnSize)(cfg->headDim / Q80_BLOCK_SIZE) * sizeof(NnBlockQ80);
-    const NnUint totalReads = batchSize * nCols;
+    const NnUint totalReads = batchSize * colCount;
 
     if (threadIndex == 0u) {
         const float *positions = (const float *)context->pipes[cfg->positionPipeIndex];
         std::int32_t *history = (std::int32_t *)context->buffers[cfg->historyBufferIndex];
         const std::int32_t *tokenMap = (const std::int32_t *)context->weight;
-        const NnUint vocabSize = context->weightSize.x;
+        const NnUint vocabSize = cfg->loadToRam ? (context->weightSize.x - 128u) : context->weightSize.x;
         const std::int64_t pad = (cfg->padTokenId < vocabSize) ? (std::int64_t)tokenMap[cfg->padTokenId] : 0;
         auto cid = [&](std::int32_t t) -> std::int64_t {
             return (t < 0 || (NnUint)t >= vocabSize) ? -1 : (std::int64_t)tokenMap[t];
         };
 
-        gEngramActiveFd = envSet("DLLAMA_ENGRAM_SKIP") ? -1 : openEngramTableFd(cfg);
+        gEngramActiveRam = nullptr;
+        if (cfg->loadToRam && !envSet("DLLAMA_ENGRAM_SKIP")) {
+            auto it = gEngramRamMap.find(context->opConfig);
+            if (it != gEngramRamMap.end()) gEngramActiveRam = &it->second;
+        }
+        gEngramActiveFd = (gEngramActiveRam != nullptr || envSet("DLLAMA_ENGRAM_SKIP")) ? -1 : openEngramTableFd(cfg);
         if (gEngramRowIdxs.size() < totalReads) gEngramRowIdxs.resize(totalReads);
 
         for (NnUint b = 0u; b < batchSize; b++) {
@@ -729,7 +816,7 @@ static void dsv4EngramEmbedForward_F32_F32_Q80(NnUint nThreads, NnUint threadInd
             const std::int32_t tok = (std::int32_t)(*((const float *)context->input[b]));
             history[pos] = tok;
 
-            if (gEngramActiveFd < 0) continue;
+            if (gEngramActiveRam == nullptr && gEngramActiveFd < 0) continue;
 
             std::uint64_t toks[NN_NGRAM_MAX_GRAM];
             std::int64_t c = cid(tok);
@@ -745,7 +832,8 @@ static void dsv4EngramEmbedForward_F32_F32_Q80(NnUint nThreads, NnUint threadInd
                 rolling ^= toks[o] * cfg->multipliers[o];
                 for (NnUint h = 0u; h < hpg; h++) {
                     const NnUint col = (o - 1u) * hpg + h;
-                    gEngramRowIdxs[b * nCols + col] = (rolling % cfg->vocabSizes[col]) + cfg->offsets[col];
+                    if (col >= colStart && col < colStart + colCount)
+                        gEngramRowIdxs[b * colCount + (col - colStart)] = (rolling % cfg->vocabSizes[col]) + cfg->offsets[col];
                 }
             }
         }
@@ -753,12 +841,21 @@ static void dsv4EngramEmbedForward_F32_F32_Q80(NnUint nThreads, NnUint threadInd
 
     gEngramBar.wait(nThreads);
 
+    const EngramRamShard *ram = gEngramActiveRam;
     const int fd = gEngramActiveFd;
     SPLIT_THREADS(rStart, rEnd, totalReads, nThreads, threadIndex);
     for (NnUint r = rStart; r < rEnd; r++) {
-        const NnUint b = r / nCols;
-        const NnUint col = r % nCols;
+        const NnUint b = r / colCount;
+        const NnUint col = colStart + (r % colCount);
         NnByte *dst = context->output[b] + (NnSize)col * rowBytes;
+        if (ram != nullptr) {
+            const std::uint64_t rowIdx = gEngramRowIdxs[r];
+            if (rowIdx >= ram->rowStart && rowIdx < ram->rowEnd)
+                std::memcpy(dst, ram->data + (NnSize)(rowIdx - ram->rowStart) * rowBytes, rowBytes);
+            else
+                std::memset(dst, 0, rowBytes);
+            continue;
+        }
         if (fd < 0) {
             std::memset(dst, 0, rowBytes);
             continue;
@@ -1405,6 +1502,7 @@ struct Dsv41OpsRegistrar {
         registerCpuOp(OP_DSV4_HC_MIXES, F32_F32_F32, initDsv4HcMixesForward, dsv4HcMixesForward_F32_F32_F32);
         registerCpuOp(OP_DSV4_HC_PRE_NORM_CAST, F32_F32_Q80, initDsv4HcPreNormCastForward, dsv4HcPreNormCastForward_F32_F32_Q80);
         registerCpuFusionDsv4W13ClampQ80(dsv4FusedW13ClampQ80);
+        registerCpuDsv4EngramPreload(dsv4EngramPreloadRam);
     }
 };
 static Dsv41OpsRegistrar sDsv41OpsRegistrar;
