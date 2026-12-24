@@ -47,11 +47,13 @@ public:
     ~AppCliArgs();
 };
 
+#define LLM_CONTROL_MAX_TOKENS 64u
+
 typedef struct {
     NnUint position;
     NnUint batchSize; // 0 = stop signal
     NnUint program;   // 0 = the model, 1 = draft block, 2 = DSpark Markov step
-    NnUint token0;    // first token (carried to workers in program 2 with zero extra sync)
+    NnUint tokens[LLM_CONTROL_MAX_TOKENS]; // exact batch tokens synced to all workers (Engram RAM + DSpark)
 } LlmControlPacket;
 
 class RootLlmInference {

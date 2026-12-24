@@ -239,8 +239,8 @@ void RootLlmInference::setPosition(NnUint position) {
 void RootLlmInference::setToken(NnUint batchIndex, NnUint token) {
     assert(batchIndex >= 0 && batchIndex < execution->batchSize);
     tokenPipe[batchIndex] = (float)token;
-    if (batchIndex == 0u)
-        controlPacket.token0 = token;
+    if (batchIndex < LLM_CONTROL_MAX_TOKENS)
+        controlPacket.tokens[batchIndex] = token;
 }
 
 void RootLlmInference::forward() {
@@ -274,10 +274,11 @@ bool WorkerLlmInference::tryReadControlPacket() {
         isFinished = true;
         return true;
     }
-    for (NnUint i = 0; i < controlPacket.batchSize; i++)
+    for (NnUint i = 0; i < controlPacket.batchSize; i++) {
         positionPipe[i] = (float)(controlPacket.position + i);
-    if (controlPacket.program == 2u && tokenPipe != nullptr)
-        tokenPipe[0] = (float)controlPacket.token0;
+        if (tokenPipe != nullptr && i < LLM_CONTROL_MAX_TOKENS)
+            tokenPipe[i] = (float)controlPacket.tokens[i];
+    }
     execution->setBatchSize(controlPacket.batchSize);
     program = controlPacket.program;
     return true;
