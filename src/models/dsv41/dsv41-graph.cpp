@@ -13,6 +13,10 @@
 #include <string>
 #include <thread>
 #include <vector>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 #define PIPE(i) pointerBatchConfig(SRC_PIPE, i)
 #define BUF(i) pointerBatchConfig(SRC_BUFFER, i)
@@ -1083,6 +1087,21 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
     return std::unique_ptr<LlmGraph>(gPtr.release());
 }
 
+#ifndef _WIN32
+static void seqPreadAll(int fd, NnByte *dst, NnSize fileOff, NnSize nBytes) {
+    const NnSize chunk = (NnSize)16u << 20;
+    NnSize done = 0u;
+    while (done < nBytes) {
+        const NnSize want = std::min(chunk, nBytes - done);
+        const ssize_t r = ::pread(fd, dst + done, want, (off_t)(fileOff + done));
+        if (r <= 0)
+            throw std::runtime_error("pread failed at byte " + std::to_string(fileOff + done));
+        done += (NnSize)r;
+    }
+    ::posix_fadvise(fd, (off_t)fileOff, (off_t)nBytes, POSIX_FADV_DONTNEED);
+}
+#endif
+
 void Dsv41LlmModel::loadGraph(const char *path, LlmGraph *baseGraph, NnRootWeightLoader *loader) const {
     Dsv41LlmGraph *g = static_cast<Dsv41LlmGraph *>(baseGraph);
     const Dsv41LlmHeader *h = static_cast<const Dsv41LlmHeader *>(g->header);
@@ -1104,15 +1123,182 @@ void Dsv41LlmModel::loadGraph(const char *path, LlmGraph *baseGraph, NnRootWeigh
         }
     }
 
-    MmapFile file;
-    openMmapFile(&file, path, h->fileSize);
-#ifndef _WIN32
-    madvise(file.data, file.size, MADV_SEQUENTIAL);
-#endif
-    std::unique_ptr<MmapFile, void(*)(MmapFile *)> fdPtr(&file, closeMmapFile);
+    const NnSize woATotalBytes = (NnSize)h->oGroups * g->woAGroupBytes;
+    const auto computeLayerBytes = [&](NnUint il) -> NnSize {
+        NnSize b = 0u;
+        if (findEngramIndex(h, il) >= 0) {
+            b += g->engramKvSlice.size.nBytes;
+            b += g->engramGateSize.nBytes;
+        }
+        b += g->hcMixesWeightSize.nBytes;
+        b += g->rmsNormSize.nBytes + g->wqaSize.nBytes + g->qANormSize.nBytes + g->wqbSlice.size.nBytes;
+        b += g->wkvSize.nBytes + g->kvNormSize.nBytes + g->sinksSlice.size.nBytes;
+        b += woATotalBytes + g->wobSlice.size.nBytes;
+        b += g->hcMixesWeightSize.nBytes;
+        b += g->rmsNormSize.nBytes + g->moeGateSize.nBytes + g->moeBiasSize.nBytes;
+        b += (NnSize)h->nExperts * g->moeW1Slice.size.nBytes;
+        b += (NnSize)h->nExperts * g->moeW3Slice.size.nBytes;
+        b += (NnSize)h->nExperts * g->moeW2Slice.size.nBytes;
+        b += g->shW1Slice.size.nBytes + g->shW3Slice.size.nBytes + g->shW2Slice.size.nBytes;
+        return b;
+    };
+
+    const auto sendWoA = [&](const char *opName, NnUint layer, NnByte *woAData) {
+        const NnSize nodeBytes = (NnSize)g->localGroups * g->woAGroupBytes;
+        if (nNodes > 1u && nodeBytes >= (512u << 10)) {
+            std::vector<std::thread> ts;
+            ts.reserve(nNodes);
+            for (NnUint nodeIndex = 0u; nodeIndex < nNodes; nodeIndex++) {
+                ts.emplace_back([&, nodeIndex]() {
+                    NnByte *src = woAData + (NnSize)nodeIndex * nodeBytes;
+                    if (nodeIndex == 0u)
+                        loader->loadRoot(opName, layer, nodeBytes, src);
+                    else
+                        loader->writeWeight(nodeIndex, opName, layer, 0u, nodeBytes, src);
+                });
+            }
+            for (auto &t : ts) t.join();
+        } else {
+            loader->loadRoot(opName, layer, nodeBytes, woAData);
+            for (NnUint nodeIndex = 1u; nodeIndex < nNodes; nodeIndex++)
+                loader->writeWeight(nodeIndex, opName, layer, 0u, nodeBytes, woAData + (NnSize)nodeIndex * nodeBytes);
+        }
+    };
 
     printf("💿 Loading DeepSeek-V4.1 weights...\n");
     NnSize offset = h->headerSize;
+    std::vector<NnByte> engramWeightBuf;
+
+#ifndef _WIN32
+    int fd = ::open(path, O_RDONLY);
+    if (fd < 0)
+        throw std::runtime_error(std::string("Cannot open DeepSeek-V4.1 weight file: ") + path);
+    ::posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+    struct FdGuard { int fd; ~FdGuard() { if (fd >= 0) ::close(fd); } } fdGuard{fd};
+
+    // 1. Embedding + Engram metadata + compress_ratios (sequential pread)
+    const NnSize headSectionBytes = g->tokenEmbeddingSize.nBytes
+        + (NnSize)h->engramHashCount * sizeof(std::int64_t)
+        + g->engramTokenMapSize.nBytes
+        + (NnSize)h->nLayers * sizeof(std::int32_t);
+    {
+        if (offset > h->fileSize || headSectionBytes > h->fileSize - offset)
+            throw std::runtime_error("Truncated DeepSeek-V4.1 weight file in header section");
+        std::vector<NnByte> headBuf(headSectionBytes);
+        seqPreadAll(fd, headBuf.data(), offset, headSectionBytes);
+        NnSize ho = 0u;
+        loader->loadRoot("embedding", 0u, g->tokenEmbeddingSize.nBytes, headBuf.data() + ho);
+        ho += g->tokenEmbeddingSize.nBytes;
+        ho += (NnSize)h->engramHashCount * sizeof(std::int64_t);
+        NnByte *tokenMap = headBuf.data() + ho;
+        ho += g->engramTokenMapSize.nBytes;
+        if (g->engramRamNodes.empty()) {
+            for (NnUint e = 0u; e < h->engramNLayers; e++)
+                loader->loadRoot("engram_embed", e, g->engramTokenMapSize.nBytes, tokenMap);
+        } else {
+            engramWeightBuf.resize(g->engramTokenMapWeightSize.nBytes, 0u);
+            std::memcpy(engramWeightBuf.data(), tokenMap, g->engramTokenMapSize.nBytes);
+            NnByte *meta = engramWeightBuf.data() + g->engramTokenMapSize.nBytes;
+            std::memcpy(meta, &engramOffset, sizeof(engramOffset));
+            std::strncpy((char *)(meta + sizeof(engramOffset)), engramPath.c_str(), 503u);
+        }
+        ho += (NnSize)h->nLayers * sizeof(std::int32_t);
+        assert(ho == headSectionBytes);
+        offset += headSectionBytes;
+    }
+
+    // 2. Layers 0..nLayers-1: double-buffered sequential 16 MB pread overlapped with 8-thread slicing/streaming!
+    std::vector<NnSize> layerOffsets(h->nLayers), layerSizes(h->nLayers);
+    for (NnUint il = 0u; il < h->nLayers; il++) {
+        layerOffsets[il] = offset;
+        layerSizes[il] = computeLayerBytes(il);
+        if (offset > h->fileSize || layerSizes[il] > h->fileSize - offset)
+            throw std::runtime_error("Truncated DeepSeek-V4.1 weight file at layer " + std::to_string(il));
+        offset += layerSizes[il];
+    }
+    std::vector<NnByte> layerBuf[2];
+    if (h->nLayers > 0u) {
+        layerBuf[0].resize(layerSizes[0]);
+        seqPreadAll(fd, layerBuf[0].data(), layerOffsets[0], layerSizes[0]);
+    }
+    for (NnUint il = 0u; il < h->nLayers; il++) {
+        std::thread prefetcher;
+        if (il + 1u < h->nLayers) {
+            const NnUint nextIl = il + 1u;
+            const NnUint nextSlot = nextIl & 1u;
+            prefetcher = std::thread([&, nextIl, nextSlot]() {
+                layerBuf[nextSlot].resize(layerSizes[nextIl]);
+                seqPreadAll(fd, layerBuf[nextSlot].data(), layerOffsets[nextIl], layerSizes[nextIl]);
+            });
+        }
+
+        NnByte *base = layerBuf[il & 1u].data();
+        NnSize lo = 0u;
+        const auto take = [&](NnSize nBytes) -> NnByte * {
+            NnByte *w = base + lo;
+            lo += nBytes;
+            return w;
+        };
+        const auto row = [&](const char *name, NnUint layer, NnRowMatmulSlice &slice) {
+            loader->loadRowMatmulSlices(name, layer, 0u, &slice, take(slice.size.nBytes));
+        };
+        const auto col = [&](const char *name, NnUint layer, NnColMatmulSlice &slice) {
+            loader->loadColMatmulSlices(name, layer, 0u, &slice, take(slice.size.nBytes));
+        };
+        const auto all = [&](const char *name, NnUint layer, NnSize nBytes) {
+            loader->loadAll(name, layer, nBytes, take(nBytes));
+        };
+
+        if (findEngramIndex(h, il) >= 0) {
+            row("block_engram_kv", il, g->engramKvSlice);
+            all("block_engram_gate", il, g->engramGateSize.nBytes);
+        }
+        all("block_hc_attn_mixes", il, g->hcMixesWeightSize.nBytes);
+        all("block_attn_norm", il, g->rmsNormSize.nBytes);
+        all("block_wq_a", il, g->wqaSize.nBytes);
+        all("block_attn_q_a_norm", il, g->qANormSize.nBytes);
+        row("block_wq_b", il, g->wqbSlice);
+        all("block_wkv", il, g->wkvSize.nBytes);
+        all("block_attn_kv_norm", il, g->kvNormSize.nBytes);
+        row("block_attn_sinks", il, g->sinksSlice);
+        sendWoA("block_wo_a", il, take(woATotalBytes));
+        col("block_wo_b", il, g->wobSlice);
+        all("block_hc_ffn_mixes", il, g->hcMixesWeightSize.nBytes);
+        all("block_ffn_norm", il, g->rmsNormSize.nBytes);
+        all("block_moe_gate", il, g->moeGateSize.nBytes);
+        all("block_moe_bias", il, g->moeBiasSize.nBytes);
+        loader->loadRowMatmulExpertBatch("block_moe_w1", il, h->nExperts, &g->moeW1Slice, take((NnSize)h->nExperts * g->moeW1Slice.size.nBytes));
+        loader->loadRowMatmulExpertBatch("block_moe_w3", il, h->nExperts, &g->moeW3Slice, take((NnSize)h->nExperts * g->moeW3Slice.size.nBytes));
+        loader->loadColMatmulExpertBatch("block_moe_w2", il, h->nExperts, &g->moeW2Slice, take((NnSize)h->nExperts * g->moeW2Slice.size.nBytes));
+        row("block_sh_w1", il, g->shW1Slice);
+        row("block_sh_w3", il, g->shW3Slice);
+        col("block_sh_w2", il, g->shW2Slice);
+        assert(lo == layerSizes[il]);
+
+        if ((il + 1u) % 5u == 0u || il + 1u == h->nLayers) {
+            printf("💿 Loaded DeepSeek-V4.1 layer %u/%u (%.1f GB)\n", il + 1u, h->nLayers, (double)(layerOffsets[il] + layerSizes[il]) / 1e9);
+            fflush(stdout);
+        }
+        if (prefetcher.joinable()) prefetcher.join();
+    }
+    std::vector<NnByte>().swap(layerBuf[0]);
+    std::vector<NnByte>().swap(layerBuf[1]);
+
+    // 3. Final output
+    const NnSize tailBytes = g->rmsNormSize.nBytes + g->wclsSlice.size.nBytes;
+    {
+        if (offset > h->fileSize || tailBytes > h->fileSize - offset)
+            throw std::runtime_error("Truncated DeepSeek-V4.1 weight file at final output");
+        std::vector<NnByte> tailBuf(tailBytes);
+        seqPreadAll(fd, tailBuf.data(), offset, tailBytes);
+        loader->loadAll("final_norm", 0u, g->rmsNormSize.nBytes, tailBuf.data());
+        loader->loadRowMatmulSlices("final_logits", 0u, 0u, &g->wclsSlice, tailBuf.data() + g->rmsNormSize.nBytes);
+        offset += tailBytes;
+    }
+#else
+    MmapFile file;
+    openMmapFile(&file, path, h->fileSize);
+    std::unique_ptr<MmapFile, void(*)(MmapFile *)> fdPtr(&file, closeMmapFile);
     const auto take = [&](NnSize nBytes) -> NnByte * {
         if (offset > h->fileSize || nBytes > h->fileSize - offset)
             throw std::runtime_error("Truncated DeepSeek-V4.1 weight file at byte " + std::to_string(offset));
@@ -1129,12 +1315,9 @@ void Dsv41LlmModel::loadGraph(const char *path, LlmGraph *baseGraph, NnRootWeigh
     const auto all = [&](const char *name, NnUint layer, NnSize nBytes) {
         loader->loadAll(name, layer, nBytes, take(nBytes));
     };
-
-    // 1. Embedding + Engram metadata + compress_ratios
     loader->loadRoot("embedding", 0u, g->tokenEmbeddingSize.nBytes, take(g->tokenEmbeddingSize.nBytes));
-    take((NnSize)h->engramHashCount * sizeof(std::int64_t)); // already read in loadHeader
+    take((NnSize)h->engramHashCount * sizeof(std::int64_t));
     NnByte *tokenMap = take(g->engramTokenMapSize.nBytes);
-    std::vector<NnByte> engramWeightBuf;
     if (g->engramRamNodes.empty()) {
         for (NnUint e = 0u; e < h->engramNLayers; e++)
             loader->loadRoot("engram_embed", e, g->engramTokenMapSize.nBytes, tokenMap);
@@ -1145,19 +1328,13 @@ void Dsv41LlmModel::loadGraph(const char *path, LlmGraph *baseGraph, NnRootWeigh
         std::memcpy(meta, &engramOffset, sizeof(engramOffset));
         std::strncpy((char *)(meta + sizeof(engramOffset)), engramPath.c_str(), 503u);
     }
-    take((NnSize)h->nLayers * sizeof(std::int32_t)); // compress_ratios already read in loadHeader
-
-    // 2. Layers 0..nLayers-1
+    take((NnSize)h->nLayers * sizeof(std::int32_t));
     for (NnUint il = 0u; il < h->nLayers; il++) {
-        const NnSize layerStartOffset = offset;
         if (findEngramIndex(h, il) >= 0) {
             row("block_engram_kv", il, g->engramKvSlice);
             all("block_engram_gate", il, g->engramGateSize.nBytes);
         }
-        // Attention mHC: contiguous [hc_fn, base[24], scale[3]] loaded in 1 call (100% identical .m layout!)
         all("block_hc_attn_mixes", il, g->hcMixesWeightSize.nBytes);
-
-        // Attention
         all("block_attn_norm", il, g->rmsNormSize.nBytes);
         all("block_wq_a", il, g->wqaSize.nBytes);
         all("block_attn_q_a_norm", il, g->qANormSize.nBytes);
@@ -1165,51 +1342,22 @@ void Dsv41LlmModel::loadGraph(const char *path, LlmGraph *baseGraph, NnRootWeigh
         all("block_wkv", il, g->wkvSize.nBytes);
         all("block_attn_kv_norm", il, g->kvNormSize.nBytes);
         row("block_attn_sinks", il, g->sinksSlice);
-
-        // wo_a: [oGroups, oLoraRank, groupIn] contiguous by group -> send localGroups per node
-        const NnSize woATotalBytes = (NnSize)h->oGroups * g->woAGroupBytes;
-        NnByte *woAData = take(woATotalBytes);
-        const NnSize nodeBytes = (NnSize)g->localGroups * g->woAGroupBytes;
-        loader->loadRoot("block_wo_a", il, nodeBytes, woAData);
-        for (NnUint nodeIndex = 1u; nodeIndex < nNodes; nodeIndex++) {
-            loader->writeWeight(nodeIndex, "block_wo_a", il, 0u, nodeBytes,
-                woAData + (NnSize)nodeIndex * nodeBytes);
-        }
+        sendWoA("block_wo_a", il, take(woATotalBytes));
         col("block_wo_b", il, g->wobSlice);
-
-        // FFN mHC: contiguous [hc_fn, base[24], scale[3]] loaded in 1 call
         all("block_hc_ffn_mixes", il, g->hcMixesWeightSize.nBytes);
-
-        // FFN / MoE
         all("block_ffn_norm", il, g->rmsNormSize.nBytes);
         all("block_moe_gate", il, g->moeGateSize.nBytes);
         all("block_moe_bias", il, g->moeBiasSize.nBytes);
         loader->loadRowMatmulExpertBatch("block_moe_w1", il, h->nExperts, &g->moeW1Slice, take((NnSize)h->nExperts * g->moeW1Slice.size.nBytes));
         loader->loadRowMatmulExpertBatch("block_moe_w3", il, h->nExperts, &g->moeW3Slice, take((NnSize)h->nExperts * g->moeW3Slice.size.nBytes));
         loader->loadColMatmulExpertBatch("block_moe_w2", il, h->nExperts, &g->moeW2Slice, take((NnSize)h->nExperts * g->moeW2Slice.size.nBytes));
-        if ((il + 1u) % 5u == 0u || il + 1u == h->nLayers) {
-            printf("💿 Loaded DeepSeek-V4.1 layer %u/%u (%.1f GB)\n", il + 1u, h->nLayers, (double)offset / 1e9);
-            fflush(stdout);
-        }
         row("block_sh_w1", il, g->shW1Slice);
         row("block_sh_w3", il, g->shW3Slice);
         col("block_sh_w2", il, g->shW2Slice);
-#ifndef _WIN32
-        // Drop page-cache pages for this layer (~7.4 GB) on root immediately after streaming to workers
-        // so root never accumulates 298 GB of .m file cache alongside its own worker weight allocations.
-        {
-            const NnSize pageMask = 4095u;
-            const NnSize dropStart = layerStartOffset & ~pageMask;
-            const NnSize dropEnd = offset & ~pageMask;
-            if (dropEnd > dropStart)
-                madvise(static_cast<NnByte *>(file.data) + dropStart, dropEnd - dropStart, MADV_DONTNEED);
-        }
-#endif
     }
-
-    // 3. Final output
     all("final_norm", 0u, g->rmsNormSize.nBytes);
     row("final_logits", 0u, g->wclsSlice);
+#endif
 
     printf("💿 DeepSeek-V4.1 weights loaded (%zu of %zu bytes used)\n", (size_t)offset, (size_t)h->fileSize);
     if (!g->engramRamNodes.empty()) {
@@ -1274,11 +1422,28 @@ void Dsv41LlmModel::loadGraph(const char *path, LlmGraph *baseGraph, NnRootWeigh
         printf("💿 Loading DSpark 3-layer draft model (%s, %.2f GB)...\n",
             h->dsparkPath.c_str(), (double)h->dsparkFileSize / 1e9);
         fflush(stdout);
+#ifndef _WIN32
+        const NnSize dPayloadBytes = h->dsparkFileSize - h->dsparkHeaderSize;
+        std::vector<NnByte> dBuf(dPayloadBytes);
+        {
+            int dfd = ::open(h->dsparkPath.c_str(), O_RDONLY);
+            if (dfd < 0)
+                throw std::runtime_error(std::string("Cannot open DSpark weight file: ") + h->dsparkPath);
+            ::posix_fadvise(dfd, 0, 0, POSIX_FADV_SEQUENTIAL);
+            seqPreadAll(dfd, dBuf.data(), h->dsparkHeaderSize, dPayloadBytes);
+            ::close(dfd);
+        }
+        NnSize doff = h->dsparkHeaderSize;
+        const auto dtake = [&](NnSize nBytes) -> NnByte * {
+            if (doff > h->dsparkFileSize || nBytes > h->dsparkFileSize - doff)
+                throw std::runtime_error("Truncated DSpark weight file at byte " + std::to_string(doff));
+            NnByte *w = dBuf.data() + (doff - h->dsparkHeaderSize);
+            doff += nBytes;
+            return w;
+        };
+#else
         MmapFile dfile;
         openMmapFile(&dfile, h->dsparkPath.c_str(), h->dsparkFileSize);
-#ifndef _WIN32
-        madvise(dfile.data, dfile.size, MADV_SEQUENTIAL);
-#endif
         std::unique_ptr<MmapFile, void(*)(MmapFile *)> dfdPtr(&dfile, closeMmapFile);
         NnSize doff = h->dsparkHeaderSize;
         const auto dtake = [&](NnSize nBytes) -> NnByte * {
@@ -1288,6 +1453,7 @@ void Dsv41LlmModel::loadGraph(const char *path, LlmGraph *baseGraph, NnRootWeigh
             doff += nBytes;
             return w;
         };
+#endif
         const auto drow = [&](const char *name, NnUint layer, NnRowMatmulSlice &slice) {
             loader->loadRowMatmulSlices(name, layer, 0u, &slice, dtake(slice.size.nBytes));
         };
@@ -1308,14 +1474,7 @@ void Dsv41LlmModel::loadGraph(const char *path, LlmGraph *baseGraph, NnRootWeigh
             dall("dspark_wkv", dl, g->wkvSize.nBytes);
             dall("dspark_attn_kv_norm", dl, g->kvNormSize.nBytes);
             drow("dspark_attn_sinks", dl, g->sinksSlice);
-            const NnSize woATotalBytes = (NnSize)h->oGroups * g->woAGroupBytes;
-            NnByte *woAData = dtake(woATotalBytes);
-            const NnSize nodeBytes = (NnSize)g->localGroups * g->woAGroupBytes;
-            loader->loadRoot("dspark_wo_a", dl, nodeBytes, woAData);
-            for (NnUint nodeIndex = 1u; nodeIndex < nNodes; nodeIndex++) {
-                loader->writeWeight(nodeIndex, "dspark_wo_a", dl, 0u, nodeBytes,
-                    woAData + (NnSize)nodeIndex * nodeBytes);
-            }
+            sendWoA("dspark_wo_a", dl, dtake(woATotalBytes));
             dcol("dspark_wo_b", dl, g->wobSlice);
             dall("dspark_hc_ffn_mixes", dl, g->hcMixesWeightSize.nBytes);
             dall("dspark_ffn_norm", dl, g->rmsNormSize.nBytes);

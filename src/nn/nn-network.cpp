@@ -2086,13 +2086,25 @@ void NnRootWeightLoader::allocate(NnSize size) {
 }
 
 void NnRootWeightLoader::writeWeight(NnUint nodeIndex, const char *opName, NnUint opIndex, NnSize offset, NnSize nBytes, NnByte *weight) {
-    NnUint nameSize = std::strlen(opName) + 1;
+    NnUint nameSize = (NnUint)(std::strlen(opName) + 1);
     NnUint socketIndex = nodeIndex - 1;
-    network->write(socketIndex, &nameSize, sizeof(nameSize));
-    network->write(socketIndex, opName, nameSize);
-    network->write(socketIndex, &opIndex, sizeof(opIndex));
-    network->write(socketIndex, &offset, sizeof(offset));
-    network->write(socketIndex, &nBytes, sizeof(nBytes));
+    const NnSize hdrSize = sizeof(nameSize) + nameSize + sizeof(opIndex) + sizeof(offset) + sizeof(nBytes);
+    NnByte hdr[512];
+    if (hdrSize <= sizeof(hdr)) {
+        NnSize p = 0u;
+        std::memcpy(hdr + p, &nameSize, sizeof(nameSize)); p += sizeof(nameSize);
+        std::memcpy(hdr + p, opName, nameSize); p += nameSize;
+        std::memcpy(hdr + p, &opIndex, sizeof(opIndex)); p += sizeof(opIndex);
+        std::memcpy(hdr + p, &offset, sizeof(offset)); p += sizeof(offset);
+        std::memcpy(hdr + p, &nBytes, sizeof(nBytes)); p += sizeof(nBytes);
+        network->write(socketIndex, hdr, p);
+    } else {
+        network->write(socketIndex, &nameSize, sizeof(nameSize));
+        network->write(socketIndex, (void *)opName, nameSize);
+        network->write(socketIndex, &opIndex, sizeof(opIndex));
+        network->write(socketIndex, &offset, sizeof(offset));
+        network->write(socketIndex, &nBytes, sizeof(nBytes));
+    }
     network->write(socketIndex, weight, nBytes);
 }
 
@@ -2102,6 +2114,20 @@ NnSize NnRootWeightLoader::loadRoot(const char *opName, NnUint opIndex, NnSize n
 }
 
 NnSize NnRootWeightLoader::loadAll(const char *opName, NnUint opIndex, NnSize nBytes, NnByte *weight) {
+    if (nNodes > 1u && nBytes >= (512u << 10)) {
+        std::vector<std::thread> threads;
+        threads.reserve(nNodes);
+        for (NnUint nodeIndex = 0u; nodeIndex < nNodes; nodeIndex++) {
+            threads.emplace_back([=]() {
+                if (nodeIndex == 0u)
+                    executor->loadWeight(opName, opIndex, 0u, nBytes, weight);
+                else
+                    writeWeight(nodeIndex, opName, opIndex, 0u, nBytes, weight);
+            });
+        }
+        for (auto &t : threads) t.join();
+        return nBytes;
+    }
     executor->loadWeight(opName, opIndex, 0u, nBytes, weight);
 
     if (nNodes > 1u) {
@@ -2115,6 +2141,20 @@ NnSize NnRootWeightLoader::loadRowMatmulSlices(const char *opName, const NnUint 
     const NnSize offset = (NnSize)expertIndex * slice->sliceSize.nBytes;
     if (nNodes == 1u) {
         executor->loadWeight(opName, opIndex, offset, slice->sliceSize.nBytes, weight);
+    } else if (slice->sliceSize.nBytes >= (512u << 10)) {
+        std::vector<std::thread> threads;
+        threads.reserve(nNodes);
+        for (NnUint nodeIndex = 0u; nodeIndex < nNodes; nodeIndex++) {
+            threads.emplace_back([=]() {
+                std::vector<NnByte> buf(slice->sliceSize.nBytes);
+                splitRowMatmulWeight(slice, nodeIndex * slice->nNodes / nNodes, weight, buf.data());
+                if (nodeIndex == 0u)
+                    executor->loadWeight(opName, opIndex, offset, slice->sliceSize.nBytes, buf.data());
+                else
+                    writeWeight(nodeIndex, opName, opIndex, offset, slice->sliceSize.nBytes, buf.data());
+            });
+        }
+        for (auto &t : threads) t.join();
     } else {
         allocate(slice->sliceSize.nBytes);
         for (NnUint nodeIndex = 0; nodeIndex < nNodes; nodeIndex++) {
@@ -2133,6 +2173,20 @@ NnSize NnRootWeightLoader::loadColMatmulSlices(const char *opName, const NnUint 
     const NnSize offset = (NnSize)expertIndex * slice->sliceSize.nBytes;
     if (nNodes == 1) {
         executor->loadWeight(opName, opIndex, offset, slice->sliceSize.nBytes, weight);
+    } else if (slice->sliceSize.nBytes >= (512u << 10)) {
+        std::vector<std::thread> threads;
+        threads.reserve(nNodes);
+        for (NnUint nodeIndex = 0u; nodeIndex < nNodes; nodeIndex++) {
+            threads.emplace_back([=]() {
+                std::vector<NnByte> buf(slice->sliceSize.nBytes);
+                splitColMatmulWeight(slice, nodeIndex, weight, buf.data());
+                if (nodeIndex == 0u)
+                    executor->loadWeight(opName, opIndex, offset, slice->sliceSize.nBytes, buf.data());
+                else
+                    writeWeight(nodeIndex, opName, opIndex, offset, slice->sliceSize.nBytes, buf.data());
+            });
+        }
+        for (auto &t : threads) t.join();
     } else {
         allocate(slice->sliceSize.nBytes);
         for (NnUint nodeIndex = 0; nodeIndex < nNodes; nodeIndex++) {

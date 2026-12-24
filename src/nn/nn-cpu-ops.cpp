@@ -5,6 +5,8 @@
 #include <cstring>
 #include <cstdio>
 #include <vector>
+#include <thread>
+#include <functional>
 #if !defined(_WIN32)
 #include <fcntl.h>
 #include <unistd.h>
@@ -1995,15 +1997,36 @@ void repackWeightIfPossible(NnCpuOpContext *context) {
     const NnUint d = context->weightSize.x;
     if (d % 8u != 0u)
         return;
+    const NnUint nGroups = d / 8u;
+    const NnUint totalTasks = context->weightSize.z * nGroups;
+    const NnUint hwT = std::max<NnUint>(1u, std::min<NnUint>(16u, (NnUint)std::thread::hardware_concurrency()));
+    const NnUint nRepackT = (context->weightSize.nBytes >= (4u << 20) && totalTasks >= 32u) ? std::min(hwT, totalTasks) : 1u;
+
+    auto runParallel = [&](const std::function<void(NnUint, NnUint)> &fn) {
+        if (nRepackT <= 1u) {
+            fn(0u, totalTasks);
+            return;
+        }
+        std::vector<std::thread> ts;
+        ts.reserve(nRepackT);
+        for (NnUint ti = 0u; ti < nRepackT; ti++) {
+            const NnUint t0 = (NnUint)((NnSize)totalTasks * ti / nRepackT);
+            const NnUint t1 = (NnUint)((NnSize)totalTasks * (ti + 1u) / nRepackT);
+            ts.emplace_back([&, t0, t1]() { fn(t0, t1); });
+        }
+        for (auto &t : ts) t.join();
+    };
+
     if (context->weightSize.floatType == F_Q40) {
         const NnUint nBlocks = context->weightSize.y / Q40_BLOCK_SIZE;
         const NnSize rowBytes = (NnSize)nBlocks * sizeof(NnBlockQ40);
         if (context->weightSize.y % Q40_BLOCK_SIZE != 0u || context->weightSize.nBytesXY != (NnSize)d * rowBytes)
             return;
-        std::vector<NnBlockQ40> tmp((NnSize)8u * nBlocks);
-        for (NnUint z = 0u; z < context->weightSize.z; z++) {
-            NnByte *matrix = &context->weight[(NnSize)z * context->weightSize.nBytesXY];
-            for (NnUint g = 0u; g < d / 8u; g++) {
+        runParallel([&](NnUint t0, NnUint t1) {
+            std::vector<NnBlockQ40> tmp((NnSize)8u * nBlocks);
+            for (NnUint task = t0; task < t1; task++) {
+                const NnUint z = task / nGroups, g = task % nGroups;
+                NnByte *matrix = &context->weight[(NnSize)z * context->weightSize.nBytesXY];
                 NnByte *group = &matrix[(NnSize)g * 8u * rowBytes];
                 std::memcpy(tmp.data(), group, 8u * rowBytes);
                 NnBlockQ40x8 *out = (NnBlockQ40x8 *)group;
@@ -2011,8 +2034,6 @@ void repackWeightIfPossible(NnCpuOpContext *context) {
                     NnBlockQ40x8 b;
                     for (NnUint r = 0u; r < 8u; r++)
                         b.d[r] = tmp[(NnSize)r * nBlocks + j].d;
-                    // AVX2-native layout: 4 x 32-byte vectors p[0..3], where dword r of p[c] holds
-                    // the 4 raw unsigned nibble bytes (low=k[4c..4c+3], high=k[16+4c..16+4c+3]) of row r.
                     for (NnUint c = 0u; c < 4u; c++) {
                         for (NnUint r = 0u; r < 8u; r++) {
                             std::memcpy(&b.qs[c * 32u + r * 4u], &tmp[(NnSize)r * nBlocks + j].qs[c * 4u], 4u);
@@ -2021,7 +2042,7 @@ void repackWeightIfPossible(NnCpuOpContext *context) {
                     std::memcpy(&out[j], &b, sizeof(b));
                 }
             }
-        }
+        });
         context->weightRepacked = true;
         return;
     }
@@ -2030,10 +2051,11 @@ void repackWeightIfPossible(NnCpuOpContext *context) {
         const NnSize rowBytes = (NnSize)nBlocks * sizeof(NnBlockMXFP4);
         if (context->weightSize.y % MXFP4_BLOCK_SIZE != 0u || context->weightSize.nBytesXY != (NnSize)d * rowBytes)
             return;
-        std::vector<NnBlockMXFP4> tmp((NnSize)8u * nBlocks);
-        for (NnUint z = 0u; z < context->weightSize.z; z++) {
-            NnByte *matrix = &context->weight[(NnSize)z * context->weightSize.nBytesXY];
-            for (NnUint g = 0u; g < d / 8u; g++) {
+        runParallel([&](NnUint t0, NnUint t1) {
+            std::vector<NnBlockMXFP4> tmp((NnSize)8u * nBlocks);
+            for (NnUint task = t0; task < t1; task++) {
+                const NnUint z = task / nGroups, g = task % nGroups;
+                NnByte *matrix = &context->weight[(NnSize)z * context->weightSize.nBytesXY];
                 NnByte *group = &matrix[(NnSize)g * 8u * rowBytes];
                 std::memcpy(tmp.data(), group, 8u * rowBytes);
                 NnBlockMXFP4x8 *out = (NnBlockMXFP4x8 *)group;
@@ -2049,7 +2071,7 @@ void repackWeightIfPossible(NnCpuOpContext *context) {
                     std::memcpy(&out[j], &b, sizeof(b));
                 }
             }
-        }
+        });
         context->weightRepacked = true;
         return;
     }
@@ -2058,10 +2080,11 @@ void repackWeightIfPossible(NnCpuOpContext *context) {
         const NnSize rowBytes = (NnSize)nBlocks * sizeof(NnBlockQ80);
         if (context->weightSize.y % Q80_BLOCK_SIZE != 0u || context->weightSize.nBytesXY != (NnSize)d * rowBytes)
             return;
-        std::vector<NnBlockQ80> tmp((NnSize)8u * nBlocks);
-        for (NnUint z = 0u; z < context->weightSize.z; z++) {
-            NnByte *matrix = &context->weight[(NnSize)z * context->weightSize.nBytesXY];
-            for (NnUint g = 0u; g < d / 8u; g++) {
+        runParallel([&](NnUint t0, NnUint t1) {
+            std::vector<NnBlockQ80> tmp((NnSize)8u * nBlocks);
+            for (NnUint task = t0; task < t1; task++) {
+                const NnUint z = task / nGroups, g = task % nGroups;
+                NnByte *matrix = &context->weight[(NnSize)z * context->weightSize.nBytesXY];
                 NnByte *group = &matrix[(NnSize)g * 8u * rowBytes];
                 std::memcpy(tmp.data(), group, 8u * rowBytes);
                 NnBlockQ80x8 *out = (NnBlockQ80x8 *)group;
@@ -2069,8 +2092,6 @@ void repackWeightIfPossible(NnCpuOpContext *context) {
                     NnBlockQ80x8 b;
                     for (NnUint r = 0u; r < 8u; r++)
                         b.d[r] = tmp[(NnSize)r * nBlocks + j].d;
-                    // AVX2-native layout: 8 x 32-byte vectors p[0..7], where dword r of p[c] holds
-                    // the 4 signed int8 bytes k[4c..4c+3] of row r.
                     for (NnUint c = 0u; c < 8u; c++) {
                         for (NnUint r = 0u; r < 8u; r++) {
                             std::memcpy(&b.qs[c * 32u + r * 4u], &tmp[(NnSize)r * nBlocks + j].qs[c * 4u], 4u);
@@ -2079,7 +2100,7 @@ void repackWeightIfPossible(NnCpuOpContext *context) {
                     std::memcpy(&out[j], &b, sizeof(b));
                 }
             }
-        }
+        });
         context->weightRepacked = true;
         return;
     }
