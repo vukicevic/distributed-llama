@@ -506,7 +506,7 @@ static void runSteps(NnExecutorThread *thread) {
     }
 }
 
-#define WORKER_SPIN_ITERATIONS 200000u
+#define WORKER_SPIN_ITERATIONS 4000000u
 
 static void workerLoop(NnExecutorThread *thread) {
     NnExecutorContext *context = thread->context;
@@ -520,9 +520,9 @@ static void workerLoop(NnExecutorThread *thread) {
         }
         if (context->generation.load(std::memory_order_acquire) == seen) {
             std::unique_lock<std::mutex> lock(context->mutex);
-            context->sleepingWorkers.fetch_add(1u, std::memory_order_release);
-            context->cond.wait(lock, [&] { return context->generation.load(std::memory_order_acquire) != seen; });
-            context->sleepingWorkers.fetch_sub(1u, std::memory_order_release);
+            context->sleepingWorkers.fetch_add(1u, std::memory_order_seq_cst);
+            context->cond.wait(lock, [&] { return context->generation.load(std::memory_order_seq_cst) != seen; });
+            context->sleepingWorkers.fetch_sub(1u, std::memory_order_relaxed);
         }
         seen = context->generation.load(std::memory_order_acquire);
         if (context->shutdown)
@@ -576,12 +576,10 @@ void NnExecutor::forward(NnUint program) {
     }
 
     context.finishedWorkers.store(0u, std::memory_order_relaxed);
-    if (context.sleepingWorkers.load(std::memory_order_acquire) > 0u) {
+    context.generation.fetch_add(1u, std::memory_order_seq_cst);
+    if (context.sleepingWorkers.load(std::memory_order_seq_cst) > 0u) {
         std::lock_guard<std::mutex> lock(context.mutex);
-        context.generation.fetch_add(1u, std::memory_order_release);
         context.cond.notify_all();
-    } else {
-        context.generation.fetch_add(1u, std::memory_order_release);
     }
     runSteps(&threads[0]);
     while (context.finishedWorkers.load(std::memory_order_acquire) != nThreads - 1u)
