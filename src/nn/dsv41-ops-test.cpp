@@ -192,7 +192,7 @@ static void testRopeAndSwa() {
     std::vector<float> attOut(nHeads * headDim, 0.0f);
     bufs[1] = (NnByte *)kvCache.data();
     NnByte *attOutP = (NnByte *)attOut.data();
-    NnDsv4SwaAttOpConfig swaCfg{ 0u, 1u, nHeads, headDim, win, 1.0f / std::sqrt((float)headDim), ~0u, 0u, 0u, 0u };
+    NnDsv4SwaAttOpConfig swaCfg{ 0u, 1u, nHeads, headDim, win, 1.0f / std::sqrt((float)headDim), ~0u, 0u, 0u, 0u, 0u, ~0u, ~0u, 0u };
     std::memset(&ctx, 0, sizeof(ctx));
     ctx.opConfig = &swaCfg; ctx.nBatches = 1u; ctx.pipes = pipes; ctx.buffers = bufs;
     ctx.input = &qPtr; ctx.inputSize = size2D(F_32, 1u, nHeads * headDim);
@@ -993,6 +993,246 @@ static void testDsparkEndToEnd() {
     remove(dsparkPath);
 }
 
+
+// ============================================================================
+// Exact DSA (Compressed KV + Indexer) test:
+// Tests ratio=2 softmax pooling + ratio=1 projection, top-K active indexing (cl > topK),
+// level-1 candidate block mask, batch-vs-serial exactness, AND rollback invariance on ODD pos!
+// ============================================================================
+static void testDsaEndToEnd() {
+    const NnUint dim = 128u, nLayers = 5u, nHeads = 8u, headDim = 64u, rotaryDim = 32u;
+    const NnUint qLora = 64u, oLora = 32u, oGroups = 8u, swa = 6u;
+    const NnUint nExp = 16u, nAct = 4u, moeH = 64u, shH = 64u, vocab = 64u, hc = 4u;
+    const NnUint idxHeads = 8u, idxHdim = 64u, idxTopK = 4u; // topK=4 forces real scoring once cl > 4!
+    const NnUint seqLen = 64u, nBatches = 8u;
+    const int32_t compRatios[5] = { 0, 2, 2, 1, 1 };
+    const int32_t kvSources[2] = { 1, 3 };
+    const int32_t idxSources[3] = { 1, 3, 4 };
+
+    auto writeQ80 = [](FILE *f, const std::vector<float> &vals) {
+        const NnUint nb = (NnUint)(vals.size() / Q80_BLOCK_SIZE);
+        std::vector<NnBlockQ80> q(nb);
+        quantizeF32toQ80(vals.data(), q.data(), (NnUint)vals.size(), 1u, 0u);
+        fwrite(q.data(), sizeof(NnBlockQ80), nb, f);
+    };
+    auto writeMxfp4 = [](FILE *f, const std::vector<float> &vals) {
+        const NnUint nb = (NnUint)(vals.size() / MXFP4_BLOCK_SIZE);
+        std::vector<NnBlockMXFP4> q(nb);
+        for (NnUint b = 0u; b < nb; b++) {
+            float amax = 0.0f;
+            for (NnUint i = 0u; i < 32u; i++) amax = std::max(amax, std::fabs(vals[b * 32u + i]));
+            int exp = (amax > 0.0f) ? (int)std::ceil(std::log2(amax / 6.0f)) : -127;
+            exp = std::max(-127, std::min(127, exp));
+            q[b].e = (uint8_t)(exp + 127);
+            float scale = (amax > 0.0f) ? std::ldexp(1.0f, exp) : 1.0f;
+            static const float lut[16] = {
+                0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+                -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+            };
+            auto enc = [&](float v) -> uint8_t {
+                float x = v / scale;
+                uint8_t best = 0u; float bd = 1e30f;
+                for (uint8_t c = 0u; c < 16u; c++) {
+                    float d = std::fabs(x - lut[c]);
+                    if (d < bd) { bd = d; best = c; }
+                }
+                return best;
+            };
+            for (NnUint i = 0u; i < 16u; i++)
+                q[b].qs[i] = enc(vals[b * 32u + i]) | (enc(vals[b * 32u + 16u + i]) << 4);
+        }
+        fwrite(q.data(), sizeof(NnBlockMXFP4), nb, f);
+    };
+
+    std::mt19937 rng(7777);
+    std::uniform_real_distribution<float> dist(-0.15f, 0.15f);
+    auto randVec = [&](size_t n, float scale = 1.0f) {
+        std::vector<float> v(n);
+        for (float &x : v) x = dist(rng) * scale;
+        return v;
+    };
+
+    const char *mainPath = "/tmp/test_dsv41_dsa_main.m";
+    const char *dsaPath = "/tmp/test_dsv41_dsa_side.m";
+
+    {
+        FILE *f = fopen(mainPath, "wb");
+        assert(f != nullptr);
+        int hdr[DSV41_N_HEADER_KEYS] = {};
+        hdr[DSV41_VERSION] = 1; hdr[DSV41_ARCH_TYPE] = DSV41_ARCH;
+        hdr[DSV41_DIM] = dim; hdr[DSV41_N_LAYERS] = nLayers;
+        hdr[DSV41_N_HEADS] = nHeads; hdr[DSV41_N_KV_HEADS] = 1;
+        hdr[DSV41_VOCAB_SIZE] = vocab; hdr[DSV41_MAX_SEQ_LEN] = seqLen;
+        hdr[DSV41_ROPE_THETA] = 10000; hdr[DSV41_COMPRESS_ROPE_THETA] = 160000;
+        hdr[DSV41_ROPE_ORIG_CTX] = 65536; hdr[DSV41_ROPE_YARN_FACTOR] = 16;
+        hdr[DSV41_ROPE_YARN_BETA_FAST] = 32; hdr[DSV41_ROPE_YARN_BETA_SLOW] = 1;
+        hdr[DSV41_WEIGHT_FLOAT_TYPE] = F_Q80; hdr[DSV41_EXPERT_FLOAT_TYPE] = F_MXFP4;
+        hdr[DSV41_HEAD_DIM] = headDim; hdr[DSV41_ROTARY_DIM] = rotaryDim;
+        hdr[DSV41_Q_LORA_RANK] = qLora; hdr[DSV41_O_LORA_RANK] = oLora; hdr[DSV41_O_GROUPS] = oGroups;
+        hdr[DSV41_SLIDING_WINDOW] = swa;
+        hdr[DSV41_N_EXPERTS] = nExp; hdr[DSV41_N_ACTIVE_EXPERTS] = nAct;
+        hdr[DSV41_MOE_HIDDEN_DIM] = moeH; hdr[DSV41_SHARED_HIDDEN_DIM] = shH;
+        hdr[DSV41_ROUTED_SCALE_X1000] = 1500; hdr[DSV41_SWIGLU_LIMIT_X1000] = 10000;
+        hdr[DSV41_HC_COUNT] = hc; hdr[DSV41_HC_SINKHORN_ITERS] = 20;
+        hdr[DSV41_ENGRAM_N_LAYERS] = 0; hdr[DSV41_ENGRAM_LAYER_0] = -1; hdr[DSV41_ENGRAM_LAYER_1] = -1;
+        hdr[DSV41_ENGRAM_NGRAM_SIZE] = 4; hdr[DSV41_ENGRAM_HEADS_PER_NGRAM] = 2;
+        hdr[DSV41_ENGRAM_HEAD_DIM] = 32; hdr[DSV41_ENGRAM_N_ROWS] = 0; hdr[DSV41_ENGRAM_PAD_ID] = 2;
+        int magic = LLM_MAGIC_DSV41, headerSize = 8 + DSV41_N_HEADER_KEYS * 2 * (int)sizeof(int);
+        fwrite(&magic, 4, 1, f); fwrite(&headerSize, 4, 1, f);
+        for (int k = 0; k < DSV41_N_HEADER_KEYS; k++) { fwrite(&k, 4, 1, f); fwrite(&hdr[k], 4, 1, f); }
+        writeQ80(f, randVec((size_t)vocab * dim));
+        std::vector<int32_t> tokMap(vocab, 0); fwrite(tokMap.data(), 4, vocab, f);
+        fwrite(compRatios, 4, nLayers, f);
+        const NnUint hcMixDim = (2u + hc) * hc;
+        for (NnUint il = 0u; il < nLayers; il++) {
+            auto wHcA = randVec(hcMixDim * hc * dim + hcMixDim + 3u, 0.2f); fwrite(wHcA.data(), 4, wHcA.size(), f);
+            std::vector<float> onesD(dim, 1.0f), onesQ(qLora, 1.0f), onesK(headDim, 1.0f);
+            fwrite(onesD.data(), 4, dim, f);
+            writeQ80(f, randVec((size_t)qLora * dim));
+            fwrite(onesQ.data(), 4, qLora, f);
+            writeQ80(f, randVec((size_t)nHeads * headDim * qLora));
+            writeQ80(f, randVec((size_t)headDim * dim));
+            fwrite(onesK.data(), 4, headDim, f);
+            auto sinks = randVec(nHeads); fwrite(sinks.data(), 4, nHeads, f);
+            writeQ80(f, randVec((size_t)oGroups * oLora * ((nHeads / oGroups) * headDim)));
+            writeQ80(f, randVec((size_t)dim * oGroups * oLora));
+            auto wHcF = randVec(hcMixDim * hc * dim + hcMixDim + 3u, 0.2f); fwrite(wHcF.data(), 4, wHcF.size(), f);
+            fwrite(onesD.data(), 4, dim, f);
+            auto gate = randVec((size_t)nExp * dim); fwrite(gate.data(), 4, gate.size(), f);
+            auto bias = randVec(nExp); fwrite(bias.data(), 4, bias.size(), f);
+            writeMxfp4(f, randVec((size_t)nExp * moeH * dim));
+            writeMxfp4(f, randVec((size_t)nExp * moeH * dim));
+            writeMxfp4(f, randVec((size_t)nExp * dim * moeH));
+            writeQ80(f, randVec((size_t)shH * dim));
+            writeQ80(f, randVec((size_t)shH * dim));
+            writeQ80(f, randVec((size_t)dim * shH));
+        }
+        std::vector<float> onesD(dim, 1.0f); fwrite(onesD.data(), 4, dim, f);
+        writeQ80(f, randVec((size_t)vocab * dim));
+        fclose(f);
+    }
+
+    {
+        FILE *f = fopen(dsaPath, "wb");
+        assert(f != nullptr);
+        int av[DSA_N_HEADER_KEYS] = {};
+        av[DSA_VERSION] = 1; av[DSA_DIM] = dim; av[DSA_N_LAYERS] = nLayers;
+        av[DSA_HEAD_DIM] = headDim; av[DSA_Q_LORA_RANK] = qLora; av[DSA_ROTARY_DIM] = rotaryDim;
+        av[DSA_INDEX_N_HEADS] = idxHeads; av[DSA_INDEX_HEAD_DIM] = idxHdim; av[DSA_INDEX_TOPK] = idxTopK;
+        av[DSA_CAND_SOURCE_LAYER] = 3; av[DSA_CAND_TOPK_BLOCKS] = 2; av[DSA_CAND_BLOCK_SIZE] = 4;
+        av[DSA_N_KV_SOURCES] = 2; av[DSA_N_IDX_SOURCES] = 3; av[DSA_WEIGHT_FLOAT_TYPE] = F_Q80;
+        int magic = LLM_MAGIC_DSV41_DSA, headerSize = 8 + DSA_N_HEADER_KEYS * 2 * (int)sizeof(int);
+        fwrite(&magic, 4, 1, f); fwrite(&headerSize, 4, 1, f);
+        for (int k = 0; k < DSA_N_HEADER_KEYS; k++) { fwrite(&k, 4, 1, f); fwrite(&av[k], 4, 1, f); }
+        fwrite(kvSources, 4, 2, f);
+        fwrite(idxSources, 4, 3, f);
+        std::vector<float> onesHD(headDim, 1.0f), onesIK(idxHdim, 1.0f);
+        // Layer 1 (kv_source ratio=2 + idx_source)
+        writeQ80(f, randVec((size_t)headDim * dim));
+        writeQ80(f, randVec((size_t)headDim * dim));
+        fwrite(onesHD.data(), 4, headDim, f);
+        writeQ80(f, randVec((size_t)idxHdim * headDim));
+        fwrite(onesIK.data(), 4, idxHdim, f);
+        writeQ80(f, randVec((size_t)idxHeads * idxHdim * qLora));
+        writeQ80(f, randVec((size_t)idxHeads * dim));
+        // Layer 3 (kv_source ratio=1 + idx_source + cand_source)
+        writeQ80(f, randVec((size_t)headDim * dim));
+        fwrite(onesHD.data(), 4, headDim, f);
+        writeQ80(f, randVec((size_t)idxHdim * headDim));
+        fwrite(onesIK.data(), 4, idxHdim, f);
+        writeQ80(f, randVec((size_t)idxHeads * idxHdim * qLora));
+        writeQ80(f, randVec((size_t)idxHeads * dim));
+        // Layer 4 (idx_source only, uses candidates from layer 3)
+        writeQ80(f, randVec((size_t)idxHeads * idxHdim * qLora));
+        writeQ80(f, randVec((size_t)idxHeads * dim));
+        fclose(f);
+    }
+
+    setenv("DLLAMA_DSA_MODEL", dsaPath, 1);
+    const LlmModel &model = resolveLlmModel(LLM_MAGIC_DSV41);
+
+    // 1. Verify 8-node DSA graph build
+    {
+        auto h8 = loadLlmHeader(model, LLM_MAGIC_DSV41, mainPath, seqLen, F_Q80);
+        auto g8 = model.buildGraph(h8.get(), 8u, nBatches);
+        printf("[PASS] 8-node DSA graph build succeeded (%u segments/node)\n", g8->nodeConfigs[0].nSegments);
+    }
+
+    // 2. Compare (a) serial 1-by-1 vs (b) batched prefill + rejected-draft rollback at ODD pos=15!
+    const int seq[16] = { 3, 7, 11, 2, 19, 5, 31, 41, 13, 17, 23, 29, 37, 50, 9, 14 };
+    auto runDsa = [&](int mode) -> std::vector<float> {
+        auto h = loadLlmHeader(model, LLM_MAGIC_DSV41, mainPath, seqLen, F_Q80);
+        auto g = model.buildGraph(h.get(), 1u, nBatches);
+        NnNetExecution exec(4u, &g->netConfig);
+        std::vector<NnExecutorDevice> devs;
+        devs.push_back(NnExecutorDevice(new NnCpuDevice(&g->netConfig, &g->nodeConfigs[0], &exec), -1, -1));
+        NnFakeNodeSynchronizer sync;
+        NnExecutor executor(&g->netConfig, &g->nodeConfigs[0], &devs, &exec, &sync, false);
+        NnRootWeightLoader loader(&executor, nullptr, 1u);
+        model.loadGraph(mainPath, g.get(), &loader);
+        float *posPipe = (float *)exec.pipes[g->positionPipeIndex];
+        float *tokPipe = (float *)exec.pipes[g->tokenPipeIndex];
+        float *outPipe = (float *)exec.pipes[g->outputPipeIndex];
+
+        if (mode == 0) {
+            // Pure serial token-by-token 0..15
+            exec.setBatchSize(1u);
+            for (NnUint p = 0u; p < 16u; p++) {
+                posPipe[0] = (float)p; tokPipe[0] = (float)seq[p];
+                executor.forward(0u);
+            }
+        } else if (mode == 1) {
+            // Batched prefill (4, 4, 4, 4) -> tests multi-row MultiPre kernels + DSA batching!
+            for (NnUint p = 0u; p < 16u; p += 4u) {
+                exec.setBatchSize(4u);
+                for (NnUint b = 0u; b < 4u; b++) { posPipe[b] = (float)(p + b); tokPipe[b] = (float)seq[p + b]; }
+                executor.forward(0u);
+            }
+        } else {
+            // Prefill 0..13, then verify batch=6 at pos=14 with [seq[14], BOGUS 55,56,57,58,59],
+            // simulating accepting ONLY a=0 (pos 14 committed, pos 15..19 rejected -> rollback to ODD pos=15!)
+            for (NnUint p = 0u; p < 12u; p += 4u) {
+                exec.setBatchSize(4u);
+                for (NnUint b = 0u; b < 4u; b++) { posPipe[b] = (float)(p + b); tokPipe[b] = (float)seq[p + b]; }
+                executor.forward(0u);
+            }
+            exec.setBatchSize(2u);
+            posPipe[0] = 12.0f; tokPipe[0] = (float)seq[12];
+            posPipe[1] = 13.0f; tokPipe[1] = (float)seq[13];
+            executor.forward(0u);
+            exec.setBatchSize(6u);
+            posPipe[0] = 14.0f; tokPipe[0] = (float)seq[14];
+            for (NnUint b = 1u; b < 6u; b++) { posPipe[b] = (float)(14u + b); tokPipe[b] = (float)(54u + b); }
+            executor.forward(0u);
+            // Roll back to odd pos=15 with true seq[15]! Must reuse kvState[14 % 16] untouched!
+            exec.setBatchSize(1u);
+            posPipe[0] = 15.0f; tokPipe[0] = (float)seq[15];
+            executor.forward(0u);
+        }
+        // Return logits for final pos=15
+        NnUint lastRow = (mode == 1) ? 3u : 0u;
+        return std::vector<float>(outPipe + (NnSize)lastRow * vocab, outPipe + (NnSize)(lastRow + 1u) * vocab);
+    };
+
+    auto rSerial = runDsa(0);
+    auto rBatch = runDsa(1);
+    auto rRollback = runDsa(2);
+    float diffBatch = 0.0f, diffRoll = 0.0f;
+    for (NnUint v = 0u; v < vocab; v++) {
+        assert(std::isfinite(rSerial[v]) && std::isfinite(rBatch[v]) && std::isfinite(rRollback[v]));
+        diffBatch = std::max(diffBatch, std::fabs(rSerial[v] - rBatch[v]));
+        diffRoll = std::max(diffRoll, std::fabs(rSerial[v] - rRollback[v]));
+    }
+    assert(diffBatch < 1e-4f);
+    assert(diffRoll < 1e-4f);
+    printf("[PASS] DSA (ratio=2 + ratio=1 + topK=4 + candMask) batch & odd-pos rollback invariance (diffBatch=%.2e, diffRoll=%.2e)\n",
+        diffBatch, diffRoll);
+
+    unsetenv("DLLAMA_DSA_MODEL");
+    remove(mainPath);
+    remove(dsaPath);
+}
+
 int main() {
     initQuants();
     testModelAndOpRegistry();
@@ -1001,6 +1241,7 @@ int main() {
     testMoeSwigluEngram();
     testEndToEndSyntheticModel();
     testDsparkEndToEnd();
+    testDsaEndToEnd();
     if (std::getenv("DSV41_BENCH") != nullptr) benchDsv41Fusions();
     printf("ALL DEEPSEEK-V4.1 TESTS PASSED!\n");
     return 0;

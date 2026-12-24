@@ -124,6 +124,9 @@ enum NnOpCode {
     OP_DSV4_DSPARK_ATT,
     OP_DSV4_DSPARK_MARKOV_EMBED,
     OP_DSV4_DSPARK_ADD_CONF,
+    OP_DSV4_DSA_COMPRESS,
+    OP_DSV4_DSA_INDEX_K_WRITE,
+    OP_DSV4_DSA_INDEX,
 };
 
 enum NnOpQuantType {
@@ -140,7 +143,7 @@ enum NnOpQuantType {
     Q80_F32_F32,
 };
 
-#define N_OP_CODES (OP_DSV4_DSPARK_ADD_CONF + 1)
+#define N_OP_CODES (OP_DSV4_DSA_INDEX + 1)
 #define N_OP_QUANTS (Q80_F32_F32 + 1)
 
 enum NnPointerSource {
@@ -557,6 +560,9 @@ typedef struct {
     NnUint rotaryOffset;         // 448
     NnUint seqLen;
     NnUint ringCapacity;         // 0 => windowSize; 256 => rollback-safe ring
+    NnUint compressKvBufferIndex;   // UINT_MAX => SWA-only; otherwise [seqLen/ratio, headDim] F32
+    NnUint compressTopkBufferIndex; // UINT_MAX => SWA-only; otherwise [nBatches, compressTopK] int32-as-F32
+    NnUint compressTopK;            // 512 (0 => disabled)
 } NnDsv4SwaAttOpConfig;
 
 typedef struct {
@@ -656,6 +662,53 @@ typedef struct {
     NnUint markovRank;           // 256
     NnUint computeConf;          // 1 on root, 0 on workers
 } NnDsv4DsparkAddConfOpConfig;
+
+typedef struct {
+    NnUint positionPipeIndex;
+    NnUint gateBufferIndex;        // UINT_MAX if compressRatio == 1; otherwise [nBatches, headDim] F32
+    NnUint kvStateBufferIndex;     // UINT_MAX if compressRatio == 1; otherwise [stateRingCap, headDim] F32
+    NnUint scoreStateBufferIndex;  // UINT_MAX if compressRatio == 1; otherwise [stateRingCap, headDim] F32
+    NnUint compressKvCacheBufferIndex; // persistent [seqLen/ratio, headDim] F32
+    NnUint ropeCacheBufferIndex;   // yarnRopeCacheBuf
+    NnUint compressRatio;          // 1 or 2
+    NnUint headDim;                // 512
+    NnUint rotaryDim;              // 64
+    NnUint rotaryOffset;           // 448
+    NnUint seqLen;
+    NnUint stateRingCap;           // 16 (rollback-safe partial group ring)
+    float normEps;                 // 1e-20
+} NnDsv4DsaCompressOpConfig;
+
+typedef struct {
+    NnUint positionPipeIndex;
+    NnUint indexKCacheBufferIndex; // persistent [seqLen/ratio, indexHeadDim] F32
+    NnUint ropeCacheBufferIndex;   // yarnRopeCacheBuf
+    NnUint compressRatio;          // 1 or 2
+    NnUint indexHeadDim;           // 128
+    NnUint rotaryDim;              // 64
+    NnUint rotaryOffset;           // 64
+    NnUint seqLen;
+    float normEps;                 // 1e-20
+} NnDsv4DsaIndexKWriteOpConfig;
+
+typedef struct {
+    NnUint positionPipeIndex;
+    NnUint weightsBufferIndex;     // [nBatches, indexNHeads] F32 from dsa_idx_proj
+    NnUint indexKCacheBufferIndex; // persistent [seqLen/ratio, indexHeadDim] F32
+    NnUint ropeCacheBufferIndex;   // yarnRopeCacheBuf
+    NnUint candMaskBufferIndex;    // UINT_MAX or [nBatches, maxCandLen] uint8-as-F32
+    NnUint compressRatio;          // 1 or 2
+    NnUint indexNHeads;            // 32
+    NnUint indexHeadDim;           // 128
+    NnUint rotaryDim;              // 64
+    NnUint rotaryOffset;           // 64
+    NnUint topK;                   // 512
+    NnUint seqLen;
+    NnUint isCandidateSource;      // 1 on layer 20
+    NnUint usesCandidates;         // 1 on layers 24,28,32,36
+    NnUint candTopKBlocks;         // 2048
+    NnUint candBlockSize;          // 8
+} NnDsv4DsaIndexOpConfig;
 
 // utility functions
 

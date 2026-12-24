@@ -45,6 +45,25 @@ static std::vector<NnUint> parseEngramRamNodes(NnUint nNodes, NnUint engramNLaye
     return out;
 }
 
+static int findDsaKvSource(const Dsv41LlmHeader *h, NnUint layer) {
+    for (size_t i = 0; i < h->dsaKvSources.size(); i++)
+        if (h->dsaKvSources[i] == (int)layer) return (int)i;
+    return -1;
+}
+
+static int findDsaKvOwner(const Dsv41LlmHeader *h, NnUint layer) {
+    int owner = -1;
+    for (size_t i = 0; i < h->dsaKvSources.size(); i++)
+        if (h->dsaKvSources[i] <= (int)layer) owner = (int)i;
+    return owner;
+}
+
+static bool isDsaIdxSource(const Dsv41LlmHeader *h, NnUint layer) {
+    for (int l : h->dsaIdxSources)
+        if (l == (int)layer) return true;
+    return false;
+}
+
 static int findEngramIndex(const Dsv41LlmHeader *h, NnUint layer) {
     for (NnUint e = 0u; e < h->engramNLayers; e++) {
         if (h->engramLayers[e] == (int)layer)
@@ -269,6 +288,68 @@ std::unique_ptr<LlmHeader> Dsv41LlmModel::loadHeader(
         }
     }
 
+    h->hasDsa = false;
+    h->dsaHeaderSize = 0u;
+    h->dsaFileSize = 0u;
+    h->dsaIndexNHeads = 0u;
+    h->dsaIndexHeadDim = 0u;
+    h->dsaIndexTopK = 0u;
+    h->dsaCandSourceLayer = -1;
+    h->dsaCandTopKBlocks = 0u;
+    h->dsaCandBlockSize = 0u;
+    h->dsaWeightType = F_Q80;
+    const char *dsaEnv = std::getenv("DLLAMA_DSA_MODEL");
+    if (dsaEnv != nullptr && dsaEnv[0] != 0) {
+        FILE *af = fopen(dsaEnv, "rb");
+        if (af == nullptr)
+            throw std::runtime_error("Cannot open DLLAMA_DSA_MODEL: " + std::string(dsaEnv));
+        int aMagic = 0, aHeaderSize = 0;
+        if (fread(&aMagic, sizeof(int), 1, af) != 1 || aMagic != LLM_MAGIC_DSV41_DSA ||
+            fread(&aHeaderSize, sizeof(int), 1, af) != 1 || aHeaderSize < 8 ||
+            (aHeaderSize - 8) % (int)(2 * sizeof(int)) != 0) {
+            fclose(af);
+            throw std::runtime_error("Invalid DSA sideband header: " + std::string(dsaEnv));
+        }
+        const int anInts = (aHeaderSize - 8) / (int)sizeof(int);
+        std::vector<int> abuf(anInts);
+        if (fread(abuf.data(), sizeof(int), anInts, af) != (size_t)anInts) {
+            fclose(af);
+            throw std::runtime_error("Truncated DSA sideband header");
+        }
+        int av[DSA_N_HEADER_KEYS] = {};
+        for (size_t i = 0; i < abuf.size(); i += 2)
+            if (abuf[i] >= 0 && abuf[i] < DSA_N_HEADER_KEYS) av[abuf[i]] = abuf[i + 1];
+        if ((NnUint)av[DSA_DIM] != h->dim || (NnUint)av[DSA_N_LAYERS] != h->nLayers ||
+            (NnUint)av[DSA_HEAD_DIM] != h->headDim || (NnUint)av[DSA_Q_LORA_RANK] != h->qLoraRank ||
+            (NnUint)av[DSA_ROTARY_DIM] != h->rotaryDim) {
+            fclose(af);
+            throw std::runtime_error("DSA sideband dimensions do not match main DeepSeek-V4.1 model");
+        }
+        const NnUint nKvSrc = (NnUint)av[DSA_N_KV_SOURCES];
+        const NnUint nIdxSrc = (NnUint)av[DSA_N_IDX_SOURCES];
+        h->dsaKvSources.resize(nKvSrc);
+        h->dsaIdxSources.resize(nIdxSrc);
+        if ((nKvSrc > 0u && fread(h->dsaKvSources.data(), sizeof(int), nKvSrc, af) != nKvSrc) ||
+            (nIdxSrc > 0u && fread(h->dsaIdxSources.data(), sizeof(int), nIdxSrc, af) != nIdxSrc)) {
+            fclose(af);
+            throw std::runtime_error("Truncated DSA source layer tables");
+        }
+        fseeko(af, 0, SEEK_END);
+        const NnSize aFileSize = (NnSize)ftello(af);
+        fclose(af);
+        h->hasDsa = true;
+        h->dsaPath = dsaEnv;
+        h->dsaHeaderSize = (NnSize)aHeaderSize + (NnSize)(nKvSrc + nIdxSrc) * sizeof(int);
+        h->dsaFileSize = aFileSize;
+        h->dsaIndexNHeads = (NnUint)av[DSA_INDEX_N_HEADS];
+        h->dsaIndexHeadDim = (NnUint)av[DSA_INDEX_HEAD_DIM];
+        h->dsaIndexTopK = (NnUint)av[DSA_INDEX_TOPK];
+        h->dsaCandSourceLayer = av[DSA_CAND_SOURCE_LAYER];
+        h->dsaCandTopKBlocks = (NnUint)av[DSA_CAND_TOPK_BLOCKS];
+        h->dsaCandBlockSize = (NnUint)av[DSA_CAND_BLOCK_SIZE];
+        h->dsaWeightType = (NnFloatType)av[DSA_WEIGHT_FLOAT_TYPE];
+    }
+
     return std::unique_ptr<LlmHeader>(header.release());
 }
 
@@ -289,6 +370,12 @@ void Dsv41LlmModel::printHeader(const LlmHeader *baseHeader) const {
         h->engramNLayers, h->engramLayers[0], h->engramLayers[1],
         h->engramNgramSize, h->engramNHeads, h->engramHeadDim, h->engramNRows);
     printf("💡 SeqLen: %u (orig %u)\n", h->seqLen, h->origSeqLen);
+    if (h->hasDsa) {
+        printf("💡 DSA: %zu KV sources, %zu indexer sources (%u heads x %u, top-%u, cand=%d:%ux%u, %s)\n",
+            h->dsaKvSources.size(), h->dsaIdxSources.size(), h->dsaIndexNHeads, h->dsaIndexHeadDim,
+            h->dsaIndexTopK, h->dsaCandSourceLayer, h->dsaCandTopKBlocks, h->dsaCandBlockSize,
+            floatTypeToString(h->dsaWeightType));
+    }
     if (h->hasDspark) {
         printf("💡 DSpark: %u layers, block=%u, noise=%u, markovRank=%u, targets=[%u,%u,%u], MoE=%u/%u (%s)\n",
             h->dsparkNLayers, h->dsparkBlockSize, h->dsparkNoiseTokenId, h->dsparkMarkovRank,
@@ -314,6 +401,8 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
     }
     const bool useDspark = hasDraftBlock(h);
     g.useDspark = useDspark;
+    const bool useDsa = h->hasDsa;
+    g.useDsa = useDsa;
     if (useDspark) {
         if (nBatches < h->dsparkBlockSize)
             throw std::runtime_error("DeepSeek-V4.1 DSpark requires --batches >= " + std::to_string(h->dsparkBlockSize));
@@ -359,6 +448,16 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
     g.shW3Slice = sliceRowMatmul(wt, nNodes, h->dim, h->sharedHiddenDim);
     g.shW2Slice = sliceColMatmul(wt, nNodes, h->sharedHiddenDim, h->dim);
     g.wclsSlice = sliceRowMatmul(wt, nNodes, h->dim, h->vocabSize);
+    if (useDsa) {
+        const NnFloatType awt = h->dsaWeightType;
+        g.dsaCompKvSize = size2D(awt, h->dim, h->headDim);
+        g.dsaCompGateSize = size2D(awt, h->dim, h->headDim);
+        g.dsaCompNormSize = size1D(F_32, h->headDim);
+        g.dsaIdxKSize = size2D(awt, h->headDim, h->dsaIndexHeadDim);
+        g.dsaIdxKNormSize = size1D(F_32, h->dsaIndexHeadDim);
+        g.dsaIdxQbSize = size2D(awt, h->qLoraRank, h->dsaIndexNHeads * h->dsaIndexHeadDim);
+        g.dsaIdxProjSize = size2D(awt, h->dim, h->dsaIndexNHeads);
+    }
     if (useDspark) {
         const NnFloatType dwt = h->dsparkWeightType;
         const NnFloatType det = h->dsparkExpertType;
@@ -439,6 +538,38 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
         const NnUint engramKvSliceBuf = nodeBuilder.addBuffer("engram_kv_slice", size2D(F_32, nBatches, g.engramKvSlice.d0));
         const NnUint logitsSliceBuf = nodeBuilder.addBuffer("logits_slice", size2D(F_32, nBatches, g.wclsSlice.d0));
         const NnUint mainRingCap = (h->slidingWindow > 0u) ? (h->slidingWindow * 2u) : 256u;
+
+        // DSA (Compressed KV + Indexer) buffers
+        NnUint dsaCompKvTmpBuf = UINT_MAX, dsaCompGateTmpBuf = UINT_MAX, dsaCompLatQBuf = UINT_MAX;
+        NnUint dsaIdxKTmpBuf = UINT_MAX, dsaIdxQBuf = UINT_MAX, dsaIdxWBuf = UINT_MAX;
+        NnUint dsaTopkBuf = UINT_MAX, dsaCandMaskBuf = UINT_MAX;
+        std::vector<NnUint> dsaCompKvCacheBufs, dsaIdxKCacheBufs, dsaKvStateBufs, dsaScoreStateBufs;
+        if (useDsa) {
+            dsaCompKvTmpBuf = nodeBuilder.addBuffer("dsa_comp_kv_tmp", size2D(F_32, nBatches, h->headDim));
+            dsaCompGateTmpBuf = nodeBuilder.addBuffer("dsa_comp_gate_tmp", size2D(F_32, nBatches, h->headDim));
+            dsaCompLatQBuf = nodeBuilder.addBuffer("dsa_comp_lat_q", size2D(F_Q80, nBatches, h->headDim));
+            dsaIdxKTmpBuf = nodeBuilder.addBuffer("dsa_idx_k_tmp", size2D(F_32, nBatches, h->dsaIndexHeadDim));
+            dsaIdxQBuf = nodeBuilder.addBuffer("dsa_idx_q", size2D(F_32, nBatches, h->dsaIndexNHeads * h->dsaIndexHeadDim));
+            dsaIdxWBuf = nodeBuilder.addBuffer("dsa_idx_w", size2D(F_32, nBatches, h->dsaIndexNHeads));
+            dsaTopkBuf = nodeBuilder.addBuffer("dsa_topk", size2D(F_32, nBatches, h->dsaIndexTopK));
+            dsaCandMaskBuf = nodeBuilder.addBuffer("dsa_cand_mask", size2D(F_32, nBatches, (h->seqLen + 3u) / 4u), true);
+            const size_t nSrc = h->dsaKvSources.size();
+            dsaCompKvCacheBufs.resize(nSrc, UINT_MAX);
+            dsaIdxKCacheBufs.resize(nSrc, UINT_MAX);
+            dsaKvStateBufs.resize(nSrc, UINT_MAX);
+            dsaScoreStateBufs.resize(nSrc, UINT_MAX);
+            for (size_t s = 0; s < nSrc; s++) {
+                const NnUint sl = (NnUint)h->dsaKvSources[s];
+                const NnUint r = (h->compressRatios[sl] > 0) ? (NnUint)h->compressRatios[sl] : 1u;
+                const NnUint nSlots = std::max(1u, (h->seqLen + r - 1u) / r);
+                dsaCompKvCacheBufs[s] = nodeBuilder.addBuffer("dsa_comp_kv_cache", size2D(F_32, nSlots, h->headDim), true);
+                dsaIdxKCacheBufs[s] = nodeBuilder.addBuffer("dsa_idx_k_cache", size2D(F_32, nSlots, h->dsaIndexHeadDim), true);
+                if (r > 1u) {
+                    dsaKvStateBufs[s] = nodeBuilder.addBuffer("dsa_kv_state", size2D(F_32, 16u, h->headDim), true);
+                    dsaScoreStateBufs[s] = nodeBuilder.addBuffer("dsa_score_state", size2D(F_32, 16u, h->headDim), true);
+                }
+            }
+        }
 
         // DSpark buffers (only allocated when DSpark draft model is active)
         NnUint dsparkFeatBuf = UINT_MAX, dsparkFeatQBuf = UINT_MAX, dsparkFcSliceBuf = UINT_MAX;
@@ -638,11 +769,56 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
             att.addOp(OP_DSV4_KV_WRITE, "block_kv_write", il, BUF(kvBuf), pointerRawConfig(SRC_BUFFER, kvCacheBuf),
                 size0(), NnDsv4KvWriteOpConfig{ g.positionPipeIndex, h->slidingWindow, mainRingCap });
 
-            // Fused SWA-128 attention + learned sinks + inline inverse RoPE + Q80 cast directly in L1D!
+            // DSA Compressed KV + Indexer (for layers with compress_ratio > 0 when DLLAMA_DSA_MODEL is loaded)
+            NnUint compKvBufForAtt = UINT_MAX;
+            NnUint compTopkBufForAtt = UINT_MAX;
+            NnUint compTopKForAtt = 0u;
+            if (useDsa && h->compressRatios[il] > 0) {
+                const NnUint ratio = (NnUint)h->compressRatios[il];
+                const int kvSrcIdx = findDsaKvSource(h, il);
+                const int kvOwnerIdx = findDsaKvOwner(h, il);
+                assert(kvOwnerIdx >= 0);
+                if (kvSrcIdx >= 0) {
+                    att.addOp(OP_MATMUL, "dsa_comp_kv", il, BUF(curQBuf), BUF(dsaCompKvTmpBuf), g.dsaCompKvSize, plainMatmul);
+                    if (ratio > 1u)
+                        att.addOp(OP_MATMUL, "dsa_comp_gate", il, BUF(curQBuf), BUF(dsaCompGateTmpBuf), g.dsaCompGateSize, plainMatmul);
+                    att.addOp(OP_DSV4_DSA_COMPRESS, "dsa_comp_norm", il, BUF(dsaCompKvTmpBuf), BUF(dsaCompLatQBuf),
+                        g.dsaCompNormSize,
+                        NnDsv4DsaCompressOpConfig{ g.positionPipeIndex,
+                            (ratio > 1u) ? dsaCompGateTmpBuf : UINT_MAX,
+                            (ratio > 1u) ? dsaKvStateBufs[kvSrcIdx] : UINT_MAX,
+                            (ratio > 1u) ? dsaScoreStateBufs[kvSrcIdx] : UINT_MAX,
+                            dsaCompKvCacheBufs[kvSrcIdx], yarnRopeCacheBuf, ratio, h->headDim,
+                            h->rotaryDim, rotaryOff, h->seqLen, 16u, h->normEpsilon });
+                    att.addOp(OP_MATMUL, "dsa_idx_k", il, BUF(dsaCompLatQBuf), BUF(dsaIdxKTmpBuf), g.dsaIdxKSize, plainMatmul);
+                    att.addOp(OP_DSV4_DSA_INDEX_K_WRITE, "dsa_idx_k_norm", il, BUF(dsaIdxKTmpBuf), BUF(dsaIdxKTmpBuf),
+                        g.dsaIdxKNormSize,
+                        NnDsv4DsaIndexKWriteOpConfig{ g.positionPipeIndex, dsaIdxKCacheBufs[kvSrcIdx], yarnRopeCacheBuf,
+                            ratio, h->dsaIndexHeadDim, h->rotaryDim, h->dsaIndexHeadDim - h->rotaryDim,
+                            h->seqLen, h->normEpsilon });
+                }
+                if (isDsaIdxSource(h, il)) {
+                    att.addOp(OP_MATMUL, "dsa_idx_qb", il, BUF(qrQBuf), BUF(dsaIdxQBuf), g.dsaIdxQbSize, plainMatmul);
+                    att.addOp(OP_MATMUL, "dsa_idx_proj", il, BUF(curQBuf), BUF(dsaIdxWBuf), g.dsaIdxProjSize, plainMatmul);
+                    const NnUint isCandSrc = ((int)il == h->dsaCandSourceLayer) ? 1u : 0u;
+                    const NnUint usesCand = (h->dsaCandSourceLayer >= 0 && (int)il > h->dsaCandSourceLayer) ? 1u : 0u;
+                    att.addOp(OP_DSV4_DSA_INDEX, "dsa_idx_select", il, BUF(dsaIdxQBuf), BUF(dsaTopkBuf), size0(),
+                        NnDsv4DsaIndexOpConfig{ g.positionPipeIndex, dsaIdxWBuf, dsaIdxKCacheBufs[kvOwnerIdx],
+                            yarnRopeCacheBuf, dsaCandMaskBuf, ratio, h->dsaIndexNHeads, h->dsaIndexHeadDim,
+                            h->rotaryDim, h->dsaIndexHeadDim - h->rotaryDim, h->dsaIndexTopK, h->seqLen,
+                            isCandSrc, usesCand, h->dsaCandTopKBlocks, h->dsaCandBlockSize });
+                }
+                compKvBufForAtt = dsaCompKvCacheBufs[kvOwnerIdx];
+                compTopkBufForAtt = dsaTopkBuf;
+                compTopKForAtt = h->dsaIndexTopK;
+            }
+
+            // Fused SWA-128 (+ optional DSA compressed KV) attention + learned sinks + inline inverse RoPE + Q80 cast!
             att.addOp(OP_DSV4_SWA_ATT, "block_attn_sinks", il, BUF(qBuf), BUF(attOutQBuf),
                 size1D(F_32, localHeads),
                 NnDsv4SwaAttOpConfig{ g.positionPipeIndex, kvCacheBuf, localHeads, h->headDim, h->slidingWindow, kqScale,
-                    ropeCache, h->rotaryDim, rotaryOff, h->seqLen, mainRingCap });
+                    ropeCache, h->rotaryDim, rotaryOff, h->seqLen, mainRingCap,
+                    compKvBufForAtt, compTopkBufForAtt, compTopKForAtt });
             att.addOp(OP_DSV4_GROUP_MATMUL, "block_wo_a", il, BUF(attOutQBuf), BUF(oaBuf),
                 size3D(wt, g.localGroups, g.groupIn, h->oLoraRank),
                 NnDsv4GroupMatmulOpConfig{ g.localGroups, g.groupIn, h->oLoraRank });
@@ -1055,6 +1231,41 @@ void Dsv41LlmModel::loadGraph(const char *path, LlmGraph *baseGraph, NnRootWeigh
             });
         }
         for (auto &t : threads) t.join();
+    }
+    if (g->useDsa) {
+        printf("💿 Loading DSA Compressed KV + Indexer sideband (%s, %.2f MB)...\n",
+            h->dsaPath.c_str(), (double)h->dsaFileSize / 1e6);
+        fflush(stdout);
+        MmapFile afile;
+        openMmapFile(&afile, h->dsaPath.c_str(), h->dsaFileSize);
+        std::unique_ptr<MmapFile, void(*)(MmapFile *)> afdPtr(&afile, closeMmapFile);
+        NnSize aoff = h->dsaHeaderSize;
+        const auto atake = [&](NnSize nBytes) -> NnByte * {
+            if (aoff > h->dsaFileSize || nBytes > h->dsaFileSize - aoff)
+                throw std::runtime_error("Truncated DSA sideband file at byte " + std::to_string(aoff));
+            NnByte *w = static_cast<NnByte *>(afile.data) + aoff;
+            aoff += nBytes;
+            return w;
+        };
+        const auto aall = [&](const char *name, NnUint layer, NnSize nBytes) {
+            loader->loadAll(name, layer, nBytes, atake(nBytes));
+        };
+        for (NnUint il = 0u; il < h->nLayers; il++) {
+            if (findDsaKvSource(h, il) >= 0) {
+                aall("dsa_comp_kv", il, g->dsaCompKvSize.nBytes);
+                if (h->compressRatios[il] > 1)
+                    aall("dsa_comp_gate", il, g->dsaCompGateSize.nBytes);
+                aall("dsa_comp_norm", il, g->dsaCompNormSize.nBytes);
+                aall("dsa_idx_k", il, g->dsaIdxKSize.nBytes);
+                aall("dsa_idx_k_norm", il, g->dsaIdxKNormSize.nBytes);
+            }
+            if (isDsaIdxSource(h, il)) {
+                aall("dsa_idx_qb", il, g->dsaIdxQbSize.nBytes);
+                aall("dsa_idx_proj", il, g->dsaIdxProjSize.nBytes);
+            }
+        }
+        printf("💿 DSA sideband loaded (%zu of %zu bytes used)\n", (size_t)aoff, (size_t)h->dsaFileSize);
+        fflush(stdout);
     }
     if (g->useDspark) {
         printf("💿 Loading DSpark 3-layer draft model (%s, %.2f GB)...\n",

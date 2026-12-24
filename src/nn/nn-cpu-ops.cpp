@@ -3441,7 +3441,7 @@ bool matmulGroupForward_Q80_Q40_F32(NnCpuOpContext *contexts, NnUint nOps, NnUin
         const NnMatmulOpConfig *cfg = (const NnMatmulOpConfig *)c.opConfig;
         if (cfg->nActiveExperts != 0u || cfg->nExperts != 0u || cfg->batchMode != BATCH_MODE_ALL) return false;
         if (c.input[0] != sharedX0 || c.weightSize.y != sharedN) return false;
-        if (c.weightRepacked) {
+        if (c.weightRepacked && c.weightSize.floatType == F_Q40 && c.inputSize.floatType == F_Q80) {
             totalGroups += c.weightSize.x / 8u;
         } else if (batchSize > 1u && c.weightSize.floatType == F_Q40 && c.inputSize.floatType == F_Q80 && c.weightSize.x < 8u) {
             totalSmallRows += c.weightSize.x;
@@ -5067,6 +5067,20 @@ void nnMatmulRepackedCore_Q80_MXFP4x8_F32(float *output, const NnBlockQ80 *x, co
 void nnMatmulRepackedCore_Q80_Q80x8_F32(float *output, const NnBlockQ80 *x, const float *xd,
     const NnBlockQ80x8 *w, const NnUint nb, const NnUint start, const NnUint end) {
     matmulRepackedCore_Q80_Q80x8_F32(output, x, xd, w, nb, start, end);
+}
+void nnMatmulRepackedMultiPre_Q80_Q80x8_F32(const NnBlockQ80x8 *b, const NnUint nb,
+    const NnBlockQ80 *const *xs, const float *const *xds, float *const *outs, const NnUint M) {
+    matmulRepackedMultiPre_Q80_Q80x8_F32(b, nb, xs, xds, outs, M);
+}
+void nnMatmulRepackedMultiPre_Q80_MXFP4x8_F32(const NnBlockMXFP4x8 *b, const NnUint nb,
+    const NnBlockQ80 *const *xs, const float *const *xds, const int32_t *const *xbiass,
+    float *const *outs, const NnUint M) {
+    matmulRepackedMultiPre_Q80_MXFP4x8_F32(b, nb, xs, xds, xbiass, outs, M);
+}
+void nnMatmulRepackedMultiPre_Q80_Q40x8_F32(const NnBlockQ40x8 *b, const NnUint nb,
+    const NnBlockQ80 *const *xs, const float *const *xds, const int32_t *const *xbiass,
+    float *const *outs, const NnUint M) {
+    matmulRepackedMultiPre_Q80_Q40x8_F32(b, nb, xs, xds, xbiass, outs, M);
 }
 #endif
 

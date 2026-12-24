@@ -134,6 +134,9 @@ const char *opCodeToString(NnOpCode code) {
     if (code == OP_DSV4_DSPARK_ATT) return "DSV4_DSPARK_ATT";
     if (code == OP_DSV4_DSPARK_MARKOV_EMBED) return "DSV4_DSPARK_MARKOV_EMBED";
     if (code == OP_DSV4_DSPARK_ADD_CONF) return "DSV4_DSPARK_ADD_CONF";
+    if (code == OP_DSV4_DSA_COMPRESS) return "DSV4_DSA_COMPRESS";
+    if (code == OP_DSV4_DSA_INDEX_K_WRITE) return "DSV4_DSA_INDEX_K_WRITE";
+    if (code == OP_DSV4_DSA_INDEX) return "DSV4_DSA_INDEX";
     throw std::invalid_argument("Unknown op code: " + std::to_string(code));
 }
 

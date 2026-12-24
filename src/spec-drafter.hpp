@@ -63,6 +63,7 @@ public:
         mtpMinMargin = margin != nullptr ? (float)std::atof(margin) : 1.5f;
         const char *dconf = std::getenv("DLLAMA_DSPARK_CONF");
         dsparkMinConf = dconf != nullptr ? (float)std::atof(dconf) : 0.0f;
+        dsparkConfFile = std::getenv("DLLAMA_DSPARK_CONF_FILE");
         nForwards = nDrafted = nAccepted = nTokens = 0u;
     }
 
@@ -98,6 +99,14 @@ public:
                 stepDraftCalls++;
                 inference->setProgram(2u);
                 inference->setBatchSize(1u);
+                float minConf = dsparkMinConf;
+                if (dsparkConfFile != nullptr && dsparkConfFile[0] != 0) {
+                    if (FILE *cf = fopen(dsparkConfFile, "r")) {
+                        float v = 0.0f;
+                        if (fscanf(cf, "%f", &v) == 1) minConf = v;
+                        fclose(cf);
+                    }
+                }
                 int prevTok = token;
                 for (NnUint i = 0u; i < nSteps; i++) {
                     inference->setPosition(i);
@@ -109,7 +118,7 @@ public:
                         draft = found;
                         break;
                     }
-                    if (dsparkMinConf > 0.0f && conf < dsparkMinConf)
+                    if (minConf > 0.0f && conf < minConf)
                         break;
                     draft.push_back(prevTok);
                 }
@@ -205,6 +214,7 @@ private:
     NnUint dsparkNoiseToken;
     float mtpMinMargin;
     float dsparkMinConf;
+    const char *dsparkConfFile;
     float margin; // best logit minus the runner-up, set by argmax()
     std::vector<int> draft;
 

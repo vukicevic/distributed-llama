@@ -17,6 +17,7 @@ enum LlmMagic {
     LLM_MAGIC_QWEN4 = 0xA00ABCF,
     LLM_MAGIC_DSV41 = 0xA00ABD0,
     LLM_MAGIC_DSV41_DSPARK = 0xA00ABD1,
+    LLM_MAGIC_DSV41_DSA = 0xA00ABD2,
 };
 
 inline float convertNormEpsilon(int value) {

@@ -126,6 +126,14 @@ void nnMatmulRepackedCore_Q80_MXFP4x8_F32(float *output, const NnBlockQ80 *x, co
     const NnBlockMXFP4x8 *w, const NnUint nb, const NnUint start, const NnUint end);
 void nnMatmulRepackedCore_Q80_Q80x8_F32(float *output, const NnBlockQ80 *x, const float *xd,
     const NnBlockQ80x8 *w, const NnUint nb, const NnUint start, const NnUint end);
+void nnMatmulRepackedMultiPre_Q80_Q80x8_F32(const NnBlockQ80x8 *b, const NnUint nb,
+    const NnBlockQ80 *const *xs, const float *const *xds, float *const *outs, const NnUint M);
+void nnMatmulRepackedMultiPre_Q80_MXFP4x8_F32(const NnBlockMXFP4x8 *b, const NnUint nb,
+    const NnBlockQ80 *const *xs, const float *const *xds, const int32_t *const *xbiass,
+    float *const *outs, const NnUint M);
+void nnMatmulRepackedMultiPre_Q80_Q40x8_F32(const NnBlockQ40x8 *b, const NnUint nb,
+    const NnBlockQ80 *const *xs, const float *const *xds, const int32_t *const *xbiass,
+    float *const *outs, const NnUint M);
 #endif
 
 #endif

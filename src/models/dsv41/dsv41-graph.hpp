@@ -95,6 +95,25 @@ enum Dsv41DsparkHeaderKey {
     DSPARK_N_HEADER_KEYS = 30,
 };
 
+enum Dsv41DsaHeaderKey {
+    DSA_VERSION = 0,
+    DSA_DIM = 1,
+    DSA_N_LAYERS = 2,
+    DSA_HEAD_DIM = 3,
+    DSA_Q_LORA_RANK = 4,
+    DSA_ROTARY_DIM = 5,
+    DSA_INDEX_N_HEADS = 6,
+    DSA_INDEX_HEAD_DIM = 7,
+    DSA_INDEX_TOPK = 8,
+    DSA_CAND_SOURCE_LAYER = 9,
+    DSA_CAND_TOPK_BLOCKS = 10,
+    DSA_CAND_BLOCK_SIZE = 11,
+    DSA_N_KV_SOURCES = 12,
+    DSA_N_IDX_SOURCES = 13,
+    DSA_WEIGHT_FLOAT_TYPE = 14,
+    DSA_N_HEADER_KEYS = 15,
+};
+
 struct Dsv41LlmHeader : public LlmHeader {
     int values[DSV41_N_HEADER_KEYS];
     NnUint dim;
@@ -156,6 +175,20 @@ struct Dsv41LlmHeader : public LlmHeader {
     NnUint dsparkTargetLayers[DSV41_DSPARK_MAX_TARGETS];
     NnFloatType dsparkWeightType;
     NnFloatType dsparkExpertType;
+    // Optional DSA (Compressed KV + Indexer) sideband (loaded when DLLAMA_DSA_MODEL is set)
+    bool hasDsa;
+    std::string dsaPath;
+    NnSize dsaHeaderSize;
+    NnSize dsaFileSize;
+    NnUint dsaIndexNHeads;
+    NnUint dsaIndexHeadDim;
+    NnUint dsaIndexTopK;
+    int dsaCandSourceLayer;
+    NnUint dsaCandTopKBlocks;
+    NnUint dsaCandBlockSize;
+    NnFloatType dsaWeightType;
+    std::vector<int> dsaKvSources;
+    std::vector<int> dsaIdxSources;
 };
 
 struct Dsv41LlmGraph : public LlmGraph {
@@ -204,6 +237,15 @@ struct Dsv41LlmGraph : public LlmGraph {
     NnRowMatmulSlice dsparkShW3Slice;
     NnColMatmulSlice dsparkShW2Slice;
     NnRowMatmulSlice dsparkMarkovW2Slice;
+    // DSA graph sizes
+    bool useDsa;
+    NnSize3D dsaCompKvSize;
+    NnSize3D dsaCompGateSize;
+    NnSize3D dsaCompNormSize;
+    NnSize3D dsaIdxKSize;
+    NnSize3D dsaIdxKNormSize;
+    NnSize3D dsaIdxQbSize;
+    NnSize3D dsaIdxProjSize;
 };
 
 class Dsv41LlmModel : public LlmModel {
