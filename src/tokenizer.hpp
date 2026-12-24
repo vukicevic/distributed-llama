@@ -91,6 +91,8 @@ public:
     int sample(float *logits);
     int sampleDistributedTopK(const float *logits, unsigned int nNodes, unsigned int topK);
     void setTemp(float temp);
+    void setTopp(float p);
+    float getTemp() const { return temperature; }
     void setSeed(unsigned long long rngSeed);
 };
 
@@ -110,6 +112,7 @@ enum ChatTemplateType {
     TEMPLATE_DEEP_SEEK3 = 3,
     TEMPLATE_CHATML = 4,
     TEMPLATE_CHATML_THINKING = 5,
+    TEMPLATE_DEEP_SEEK4 = 6,
 };
 
 struct ChatItem {
@@ -129,7 +132,7 @@ public:
     ChatTemplateType type;
     std::string buffer;
     ChatTemplateGenerator(const ChatTemplateType type, const char *chatTemplate, const char *eos);
-    GeneratedChat generate(unsigned int nItems, ChatItem *items, bool appendGenerationPrompt);
+    GeneratedChat generate(unsigned int nItems, ChatItem *items, bool appendGenerationPrompt, bool isStart = true);
 };
 
 enum EosDetectorType {

@@ -271,7 +271,7 @@ private:
     }
 
     int pick(NnUint row) {
-        if (greedy)
+        if (greedy || (sampler != nullptr && sampler->getTemp() <= 0.0f))
             return argmax(row);
         float *rowLogits = inference->outputPipe + (NnSize)row * header->vocabSize;
         if (topKLogits > 0u)

@@ -210,14 +210,14 @@ public:
             inputItems[i].message = deltaPrompt[i].content;
         }
 
-        GeneratedChat inputPrompt = templateGenerator->generate(nInputItems, inputItems, true);
+        bool isStart = startPos == 0;
+        GeneratedChat inputPrompt = templateGenerator->generate(nInputItems, inputItems, true, isStart);
         printf("🔹\033[34m%s", inputPrompt.content);
         fflush(stdout);
 
         int nPromptTokens;
         std::unique_ptr<int[]> promptTokensPtr(new int[inputPrompt.length + 2]);
         int *promptTokens = promptTokensPtr.get();
-        bool isStart = startPos == 0;
         tokenizer->encode((char*)inputPrompt.content, promptTokens, &nPromptTokens, isStart, true);
 
         pos_t promptEndPos = startPos + nPromptTokens - 1;
@@ -417,6 +417,8 @@ private:
         } catch (const nlohmann::json::exception &e) {
             throw HttpRequestException(e.what());
         }
+        sampler->setTemp(params.temperature);
+        sampler->setTopp(params.top_p);
         sampler->setSeed(params.seed);
         if (!params.tools.empty()) {
             std::string prompt = tryBuildToolsSystemPrompt(params.tools, params.tool_choice);

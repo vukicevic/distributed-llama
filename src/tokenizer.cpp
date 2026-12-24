@@ -671,6 +671,10 @@ void Sampler::setTemp(float temp) {
     this->temperature = temp;
 }
 
+void Sampler::setTopp(float p) {
+    this->topp = p;
+}
+
 void Sampler::setSeed(unsigned long long seed) {
     this->rngState = seed;
 }
@@ -698,6 +702,7 @@ static const char *chatTemplateTypeToString(const ChatTemplateType type) {
     if (type == TEMPLATE_LLAMA2) return "llama2";
     if (type == TEMPLATE_LLAMA3) return "llama3";
     if (type == TEMPLATE_DEEP_SEEK3) return "deepSeek3";
+    if (type == TEMPLATE_DEEP_SEEK4) return "deepSeek4";
     if (type == TEMPLATE_CHATML) return "chatml";
     if (type == TEMPLATE_CHATML_THINKING) return "chatml_thinking";
     return "unknown";
@@ -713,6 +718,8 @@ ChatTemplateGenerator::ChatTemplateGenerator(const ChatTemplateType type, const 
             this->type = TEMPLATE_LLAMA2;
         } else if (strstr(chatTemplate, "<|start_header_id|>") != NULL) {
             this->type = TEMPLATE_LLAMA3;
+        } else if (strstr(chatTemplate, "<｜System｜>") != NULL && strstr(chatTemplate, "Reasoning Effort") != NULL) {
+            this->type = TEMPLATE_DEEP_SEEK4;
         } else if (strstr(chatTemplate, "<｜Assistant｜>") != NULL) {
             this->type = TEMPLATE_DEEP_SEEK3;
         } else if (strstr(chatTemplate, "<|im_start|>") != NULL) {
@@ -728,7 +735,7 @@ ChatTemplateGenerator::ChatTemplateGenerator(const ChatTemplateType type, const 
     printf("⭐ Chat template: %s\n", chatTemplateTypeToString(this->type));
 }
 
-GeneratedChat ChatTemplateGenerator::generate(unsigned int nItems, ChatItem* items, bool appendGenerationPrompt) {
+GeneratedChat ChatTemplateGenerator::generate(unsigned int nItems, ChatItem* items, bool appendGenerationPrompt, bool isStart) {
     buffer.clear();
 
     size_t publicPromptSize = 0;
@@ -771,6 +778,68 @@ GeneratedChat ChatTemplateGenerator::generate(unsigned int nItems, ChatItem* ite
         if (appendGenerationPrompt) {
             buffer += "<｜Assistant｜><think>\n";
             publicPromptSize = 8; 
+        }
+    } else if (type == TEMPLATE_DEEP_SEEK4) {
+        // DeepSeek-V4.1 official chat template (matching encoding/encoding.py & chat_template.jinja)
+        int budget = 75; // default "high"
+        bool thinking = true;
+        if (const char *eff = std::getenv("DLLAMA_REASONING_EFFORT")) {
+            if (strcmp(eff, "none") == 0 || strcmp(eff, "0") == 0 || strcmp(eff, "off") == 0) {
+                thinking = false;
+            } else if (strcmp(eff, "low") == 0 || strcmp(eff, "minimal") == 0) {
+                budget = 50;
+            } else if (strcmp(eff, "medium") == 0 || strcmp(eff, "high") == 0) {
+                budget = 75;
+            } else if (strcmp(eff, "max") == 0) {
+                budget = 100;
+            } else {
+                int v = std::atoi(eff);
+                if (v >= 1 && v <= 100) budget = v;
+            }
+        }
+        unsigned int i = 0;
+        if (isStart) {
+            buffer += "<｜begin▁of▁sentence｜>";
+            const bool hasSys = (nItems > 0 && items[0].role == "system");
+            if (thinking || hasSys)
+                buffer += "<｜System｜>";
+            if (thinking)
+                buffer += "Reasoning Effort: " + std::to_string(budget) +
+                    " (range 1-100, the higher the value, the more thorough the reasoning)\n\n";
+            if (hasSys) {
+                buffer += items[0].message;
+                i = 1;
+            }
+        } else {
+            // Continuing from a cached assistant turn whose EOS token was not yet evaluated into KV
+            buffer += "<｜end▁of▁sentence｜>";
+        }
+        for (; i < nItems; i++) {
+            if (items[i].role == "system") {
+                buffer += "<｜System｜>" + items[i].message;
+            } else if (items[i].role == "user") {
+                buffer += "<｜User｜>" + items[i].message;
+            } else if (items[i].role == "tool") {
+                buffer += "<｜User｜><tool_result>" + items[i].message + "</tool_result>";
+            } else if (items[i].role == "assistant") {
+                // drop_thinking = true on prior turns: strip any <think>...</think> block if client sent it
+                std::string msg = items[i].message;
+                size_t closePos = msg.find("</think>");
+                if (closePos != std::string::npos) {
+                    msg = msg.substr(closePos + 8);
+                    while (!msg.empty() && (msg[0] == '\n' || msg[0] == '\r')) msg.erase(0, 1);
+                }
+                buffer += "<｜Assistant｜></think>" + msg + "<｜end▁of▁sentence｜>";
+            }
+        }
+        if (appendGenerationPrompt) {
+            if (thinking) {
+                buffer += "<｜Assistant｜><think>";
+                publicPromptSize = 7;
+            } else {
+                buffer += "<｜Assistant｜></think>";
+                publicPromptSize = 0;
+            }
         }
     } else if (type == TEMPLATE_CHATML || type == TEMPLATE_CHATML_THINKING) {
         for (unsigned int i = 0; i < nItems; i++) {
