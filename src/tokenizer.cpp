@@ -577,9 +577,13 @@ int Sampler::sample(float* logits) {
     return next;
 }
 
-int Sampler::sampleDistributedTopK(const float *logits, unsigned int nNodes, unsigned int topK) {
+float Sampler::sampleFloat() {
+    return randomF32(&rngState);
+}
+
+unsigned int Sampler::getTopKProbs(const float *logits, unsigned int nNodes, unsigned int topK, int *outTokens, float *outProbs) const {
     const unsigned int scanLen = (unsigned int)vocab_size / nNodes;
-    const unsigned int K = std::min(topK, scanLen);
+    const unsigned int K = std::min(std::min(topK, scanLen), 256u);
     struct Cand { float v; int idx; };
     std::vector<Cand> cands;
     cands.reserve((size_t)nNodes * K);
@@ -622,11 +626,14 @@ int Sampler::sampleDistributedTopK(const float *logits, unsigned int nNodes, uns
     }
 
     // Keep global top-K sorted descending (guaranteed exact global top-K independent of nNodes)
-    const size_t keep = std::min<size_t>(topK, cands.size());
+    const size_t keep = std::min<size_t>(K, cands.size());
     std::partial_sort(cands.begin(), cands.begin() + keep, cands.end(),
         [](const Cand &a, const Cand &b) { return a.v > b.v || (a.v == b.v && a.idx < b.idx); });
-    if (temperature == 0.0f)
-        return cands[0].idx;
+    if (temperature <= 0.0f) {
+        outTokens[0] = cands[0].idx;
+        outProbs[0] = 1.0f;
+        return 1u;
+    }
 
     float probs[256];
     const float maxL = cands[0].v / temperature;
@@ -639,14 +646,12 @@ int Sampler::sampleDistributedTopK(const float *logits, unsigned int nNodes, uns
     for (size_t i = 0; i < keep; i++)
         probs[i] *= invSum;
 
-    const float coin = randomF32(&rngState);
     if (topp <= 0.0f || topp >= 1.0f) {
-        float cdf = 0.0f;
         for (size_t i = 0; i < keep; i++) {
-            cdf += probs[i];
-            if (coin < cdf) return cands[i].idx;
+            outTokens[i] = cands[i].idx;
+            outProbs[i] = probs[i];
         }
-        return cands[keep - 1].idx;
+        return (unsigned int)keep;
     }
 
     float cumProb = 0.0f;
@@ -658,13 +663,27 @@ int Sampler::sampleDistributedTopK(const float *logits, unsigned int nNodes, uns
             break;
         }
     }
-    const float r = coin * cumProb;
-    float cdf = 0.0f;
+    const float invCum = 1.0f / cumProb;
     for (size_t i = 0; i <= lastIdx; i++) {
-        cdf += probs[i];
-        if (r < cdf) return cands[i].idx;
+        outTokens[i] = cands[i].idx;
+        outProbs[i] = probs[i] * invCum;
     }
-    return cands[lastIdx].idx;
+    return (unsigned int)(lastIdx + 1);
+}
+
+int Sampler::sampleDistributedTopK(const float *logits, unsigned int nNodes, unsigned int topK) {
+    int toks[256];
+    float probs[256];
+    const unsigned int n = getTopKProbs(logits, nNodes, topK, toks, probs);
+    if (n <= 1u)
+        return toks[0];
+    const float coin = randomF32(&rngState);
+    float cdf = 0.0f;
+    for (unsigned int i = 0u; i < n; i++) {
+        cdf += probs[i];
+        if (coin < cdf) return toks[i];
+    }
+    return toks[n - 1u];
 }
 
 void Sampler::setTemp(float temp) {

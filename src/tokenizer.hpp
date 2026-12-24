@@ -90,9 +90,12 @@ public:
     ~Sampler();
     int sample(float *logits);
     int sampleDistributedTopK(const float *logits, unsigned int nNodes, unsigned int topK);
+    unsigned int getTopKProbs(const float *logits, unsigned int nNodes, unsigned int topK, int *outTokens, float *outProbs) const;
+    float sampleFloat();
     void setTemp(float temp);
     void setTopp(float p);
     float getTemp() const { return temperature; }
+    float getTopp() const { return topp; }
     void setSeed(unsigned long long rngSeed);
 };
 

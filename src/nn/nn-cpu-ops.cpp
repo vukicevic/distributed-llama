@@ -2326,49 +2326,74 @@ static void matmulRepacked_Q80_Q40x8_F32(float *output, const NnBlockQ80 *x, con
 }
 
 // One 8-row group applied to up to 16 activation rows: each weight block is unpacked once and reused for all rows.
-static void matmulRepackedMultiPre_Q80_Q40x8_F32(const NnBlockQ40x8 *b, const NnUint nb,
+template<NnUint M>
+static inline void matmulRepackedMultiPre_Q80_Q40x8_Impl(const NnBlockQ40x8 *b, const NnUint nb,
     const NnBlockQ80 *const *xs, const float *const *xds, const int32_t *const *xbiass,
-    float *const *outs, const NnUint M) {
+    float *const *outs) {
     const __m256i m4b = _mm256_set1_epi8(0x0F);
     const __m256i ones16 = _mm256_set1_epi16(1);
-    __m256 acc[16];
-    for (NnUint m = 0; m < M; m++) acc[m] = _mm256_setzero_ps();
+    __m256 acc[M];
+    for (NnUint m = 0u; m < M; m++) acc[m] = _mm256_setzero_ps();
     for (NnUint j = 0u; j < nb; j++) {
-        const __m256i p0 = _mm256_loadu_si256((const __m256i *)b[j].qs);
-        const __m256i p1 = _mm256_loadu_si256((const __m256i *)b[j].qs + 1);
-        const __m256i p2 = _mm256_loadu_si256((const __m256i *)b[j].qs + 2);
-        const __m256i p3 = _mm256_loadu_si256((const __m256i *)b[j].qs + 3);
-        const __m256i w0 = _mm256_and_si256(p0, m4b);
-        const __m256i w1 = _mm256_and_si256(p1, m4b);
-        const __m256i w2 = _mm256_and_si256(p2, m4b);
-        const __m256i w3 = _mm256_and_si256(p3, m4b);
-        const __m256i w4 = _mm256_and_si256(_mm256_srli_epi16(p0, 4), m4b);
-        const __m256i w5 = _mm256_and_si256(_mm256_srli_epi16(p1, 4), m4b);
-        const __m256i w6 = _mm256_and_si256(_mm256_srli_epi16(p2, 4), m4b);
-        const __m256i w7 = _mm256_and_si256(_mm256_srli_epi16(p3, 4), m4b);
-        const __m256 colScale = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)b[j].d));
-        for (NnUint m = 0; m < M; m++) {
+        if (j + 2u < nb) _mm_prefetch((const char *)&b[j + 2u], _MM_HINT_T0);
+        const __m256i *bp = (const __m256i *)b[j].qs;
+        const __m256i w0 = _mm256_and_si256(_mm256_loadu_si256(bp), m4b);
+        const __m256i w1 = _mm256_and_si256(_mm256_loadu_si256(bp + 1), m4b);
+        const __m256i w2 = _mm256_and_si256(_mm256_loadu_si256(bp + 2), m4b);
+        const __m256i w3 = _mm256_and_si256(_mm256_loadu_si256(bp + 3), m4b);
+        __m256i lo16[M];
+        for (NnUint m = 0u; m < M; m++) {
             const int32_t *x32 = (const int32_t *)xs[m][j].qs;
-            __m256i s0 = _mm256_add_epi16(
+            const __m256i s0 = _mm256_add_epi16(
                 _mm256_maddubs_epi16(w0, _mm256_set1_epi32(x32[0])),
                 _mm256_maddubs_epi16(w1, _mm256_set1_epi32(x32[1])));
-            __m256i s1 = _mm256_add_epi16(
+            const __m256i s1 = _mm256_add_epi16(
                 _mm256_maddubs_epi16(w2, _mm256_set1_epi32(x32[2])),
                 _mm256_maddubs_epi16(w3, _mm256_set1_epi32(x32[3])));
-            __m256i s2 = _mm256_add_epi16(
+            lo16[m] = _mm256_add_epi16(s0, s1);
+        }
+        const __m256i w4 = _mm256_and_si256(_mm256_srli_epi16(_mm256_loadu_si256(bp), 4), m4b);
+        const __m256i w5 = _mm256_and_si256(_mm256_srli_epi16(_mm256_loadu_si256(bp + 1), 4), m4b);
+        const __m256i w6 = _mm256_and_si256(_mm256_srli_epi16(_mm256_loadu_si256(bp + 2), 4), m4b);
+        const __m256i w7 = _mm256_and_si256(_mm256_srli_epi16(_mm256_loadu_si256(bp + 3), 4), m4b);
+        const __m256 colScale = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)b[j].d));
+        for (NnUint m = 0u; m < M; m++) {
+            const int32_t *x32 = (const int32_t *)xs[m][j].qs;
+            const __m256i s2 = _mm256_add_epi16(
                 _mm256_maddubs_epi16(w4, _mm256_set1_epi32(x32[4])),
                 _mm256_maddubs_epi16(w5, _mm256_set1_epi32(x32[5])));
-            __m256i s3 = _mm256_add_epi16(
+            const __m256i s3 = _mm256_add_epi16(
                 _mm256_maddubs_epi16(w6, _mm256_set1_epi32(x32[6])),
                 _mm256_maddubs_epi16(w7, _mm256_set1_epi32(x32[7])));
-            const __m256i sum16 = _mm256_add_epi16(_mm256_add_epi16(s0, s1), _mm256_add_epi16(s2, s3));
+            const __m256i sum16 = _mm256_add_epi16(lo16[m], _mm256_add_epi16(s2, s3));
             const __m256i iacc = _mm256_sub_epi32(_mm256_madd_epi16(sum16, ones16), _mm256_set1_epi32(xbiass[m][j]));
             acc[m] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(iacc),
                 _mm256_mul_ps(colScale, _mm256_set1_ps(xds[m][j])), acc[m]);
         }
     }
-    for (NnUint m = 0; m < M; m++)
+    for (NnUint m = 0u; m < M; m++)
         _mm256_storeu_ps(outs[m], acc[m]);
+}
+
+static void matmulRepackedMultiPre_Q80_Q40x8_F32(const NnBlockQ40x8 *b, const NnUint nb,
+    const NnBlockQ80 *const *xs, const float *const *xds, const int32_t *const *xbiass,
+    float *const *outs, const NnUint M) {
+    switch (M) {
+        case 1u: matmulRepackedMultiPre_Q80_Q40x8_Impl<1u>(b, nb, xs, xds, xbiass, outs); return;
+        case 2u: matmulRepackedMultiPre_Q80_Q40x8_Impl<2u>(b, nb, xs, xds, xbiass, outs); return;
+        case 3u: matmulRepackedMultiPre_Q80_Q40x8_Impl<3u>(b, nb, xs, xds, xbiass, outs); return;
+        case 4u: matmulRepackedMultiPre_Q80_Q40x8_Impl<4u>(b, nb, xs, xds, xbiass, outs); return;
+        case 5u: matmulRepackedMultiPre_Q80_Q40x8_Impl<5u>(b, nb, xs, xds, xbiass, outs); return;
+        case 6u: matmulRepackedMultiPre_Q80_Q40x8_Impl<6u>(b, nb, xs, xds, xbiass, outs); return;
+        default: break;
+    }
+    for (NnUint r0 = 0u; r0 < M; ) {
+        const NnUint rem = M - r0;
+        if (rem >= 4u) { matmulRepackedMultiPre_Q80_Q40x8_Impl<4u>(b, nb, xs + r0, xds + r0, xbiass + r0, outs + r0); r0 += 4u; }
+        else if (rem == 3u) { matmulRepackedMultiPre_Q80_Q40x8_Impl<3u>(b, nb, xs + r0, xds + r0, xbiass + r0, outs + r0); r0 += 3u; }
+        else if (rem == 2u) { matmulRepackedMultiPre_Q80_Q40x8_Impl<2u>(b, nb, xs + r0, xds + r0, xbiass + r0, outs + r0); r0 += 2u; }
+        else { matmulRepackedMultiPre_Q80_Q40x8_Impl<1u>(b, nb, xs + r0, xds + r0, xbiass + r0, outs + r0); r0 += 1u; }
+    }
 }
 
 static void matmulRepackedMulti_Q80_Q40x8_F32(const NnBlockQ40x8 *b, const NnUint nb,
@@ -2750,28 +2775,23 @@ static void matmulRepacked_Q80_MXFP4x8_F32(float *output, const NnBlockQ80 *x, c
     matmulRepackedCore_Q80_MXFP4x8_F32(output, x, xd, xbias, w, nb, start, end);
 }
 
-static void matmulRepackedMultiPre_Q80_MXFP4x8_F32(const NnBlockMXFP4x8 *b, const NnUint nb,
+template<NnUint M>
+static inline void matmulRepackedMultiPre_Q80_MXFP4x8_Impl(const NnBlockMXFP4x8 *b, const NnUint nb,
     const NnBlockQ80 *const *xs, const float *const *xds, const int32_t *const *xbiass,
-    float *const *outs, const NnUint M) {
+    float *const *outs) {
     const __m256i lut = _mm256_broadcastsi128_si256(_mm_load_si128((const __m128i *)mxfp4ValuesU8));
     const __m256i m4b = _mm256_set1_epi8(0x0F);
     const __m256i ones16 = _mm256_set1_epi16(1);
-    __m256 acc[16];
+    __m256 acc[M];
     for (NnUint m = 0u; m < M; m++) acc[m] = _mm256_setzero_ps();
     for (NnUint j = 0u; j < nb; j++) {
-        const __m256i p0 = _mm256_loadu_si256((const __m256i *)b[j].qs);
-        const __m256i p1 = _mm256_loadu_si256((const __m256i *)b[j].qs + 1);
-        const __m256i p2 = _mm256_loadu_si256((const __m256i *)b[j].qs + 2);
-        const __m256i p3 = _mm256_loadu_si256((const __m256i *)b[j].qs + 3);
-        const __m256i w0 = _mm256_shuffle_epi8(lut, _mm256_and_si256(p0, m4b));
-        const __m256i w1 = _mm256_shuffle_epi8(lut, _mm256_and_si256(p1, m4b));
-        const __m256i w2 = _mm256_shuffle_epi8(lut, _mm256_and_si256(p2, m4b));
-        const __m256i w3 = _mm256_shuffle_epi8(lut, _mm256_and_si256(p3, m4b));
-        const __m256i w4 = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(p0, 4), m4b));
-        const __m256i w5 = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(p1, 4), m4b));
-        const __m256i w6 = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(p2, 4), m4b));
-        const __m256i w7 = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(p3, 4), m4b));
-        const __m256 colScale = e8m0x8ToF32Half_avx2(b[j].e);
+        if (j + 2u < nb) _mm_prefetch((const char *)&b[j + 2u], _MM_HINT_T0);
+        const __m256i *bp = (const __m256i *)b[j].qs;
+        const __m256i w0 = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_loadu_si256(bp), m4b));
+        const __m256i w1 = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_loadu_si256(bp + 1), m4b));
+        const __m256i w2 = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_loadu_si256(bp + 2), m4b));
+        const __m256i w3 = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_loadu_si256(bp + 3), m4b));
+        __m256i lo32[M];
         for (NnUint m = 0u; m < M; m++) {
             const int32_t *x32 = (const int32_t *)xs[m][j].qs;
             const __m256i s0 = _mm256_add_epi16(
@@ -2780,15 +2800,22 @@ static void matmulRepackedMultiPre_Q80_MXFP4x8_F32(const NnBlockMXFP4x8 *b, cons
             const __m256i s1 = _mm256_add_epi16(
                 _mm256_maddubs_epi16(w2, _mm256_set1_epi32(x32[2])),
                 _mm256_maddubs_epi16(w3, _mm256_set1_epi32(x32[3])));
+            lo32[m] = _mm256_madd_epi16(_mm256_add_epi16(s0, s1), ones16);
+        }
+        const __m256i w4 = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(_mm256_loadu_si256(bp), 4), m4b));
+        const __m256i w5 = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(_mm256_loadu_si256(bp + 1), 4), m4b));
+        const __m256i w6 = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(_mm256_loadu_si256(bp + 2), 4), m4b));
+        const __m256i w7 = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(_mm256_loadu_si256(bp + 3), 4), m4b));
+        const __m256 colScale = e8m0x8ToF32Half_avx2(b[j].e);
+        for (NnUint m = 0u; m < M; m++) {
+            const int32_t *x32 = (const int32_t *)xs[m][j].qs;
             const __m256i s2 = _mm256_add_epi16(
                 _mm256_maddubs_epi16(w4, _mm256_set1_epi32(x32[4])),
                 _mm256_maddubs_epi16(w5, _mm256_set1_epi32(x32[5])));
             const __m256i s3 = _mm256_add_epi16(
                 _mm256_maddubs_epi16(w6, _mm256_set1_epi32(x32[6])),
                 _mm256_maddubs_epi16(w7, _mm256_set1_epi32(x32[7])));
-            const __m256i sum32 = _mm256_add_epi32(
-                _mm256_madd_epi16(_mm256_add_epi16(s0, s1), ones16),
-                _mm256_madd_epi16(_mm256_add_epi16(s2, s3), ones16));
+            const __m256i sum32 = _mm256_add_epi32(lo32[m], _mm256_madd_epi16(_mm256_add_epi16(s2, s3), ones16));
             const __m256i iacc = _mm256_sub_epi32(sum32, _mm256_set1_epi32(xbiass[m][j]));
             acc[m] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(iacc),
                 _mm256_mul_ps(colScale, _mm256_set1_ps(xds[m][j])), acc[m]);
@@ -2796,6 +2823,27 @@ static void matmulRepackedMultiPre_Q80_MXFP4x8_F32(const NnBlockMXFP4x8 *b, cons
     }
     for (NnUint m = 0u; m < M; m++)
         _mm256_storeu_ps(outs[m], acc[m]);
+}
+
+static void matmulRepackedMultiPre_Q80_MXFP4x8_F32(const NnBlockMXFP4x8 *b, const NnUint nb,
+    const NnBlockQ80 *const *xs, const float *const *xds, const int32_t *const *xbiass,
+    float *const *outs, const NnUint M) {
+    switch (M) {
+        case 1u: matmulRepackedMultiPre_Q80_MXFP4x8_Impl<1u>(b, nb, xs, xds, xbiass, outs); return;
+        case 2u: matmulRepackedMultiPre_Q80_MXFP4x8_Impl<2u>(b, nb, xs, xds, xbiass, outs); return;
+        case 3u: matmulRepackedMultiPre_Q80_MXFP4x8_Impl<3u>(b, nb, xs, xds, xbiass, outs); return;
+        case 4u: matmulRepackedMultiPre_Q80_MXFP4x8_Impl<4u>(b, nb, xs, xds, xbiass, outs); return;
+        case 5u: matmulRepackedMultiPre_Q80_MXFP4x8_Impl<5u>(b, nb, xs, xds, xbiass, outs); return;
+        case 6u: matmulRepackedMultiPre_Q80_MXFP4x8_Impl<6u>(b, nb, xs, xds, xbiass, outs); return;
+        default: break;
+    }
+    for (NnUint r0 = 0u; r0 < M; ) {
+        const NnUint rem = M - r0;
+        if (rem >= 4u) { matmulRepackedMultiPre_Q80_MXFP4x8_Impl<4u>(b, nb, xs + r0, xds + r0, xbiass + r0, outs + r0); r0 += 4u; }
+        else if (rem == 3u) { matmulRepackedMultiPre_Q80_MXFP4x8_Impl<3u>(b, nb, xs + r0, xds + r0, xbiass + r0, outs + r0); r0 += 3u; }
+        else if (rem == 2u) { matmulRepackedMultiPre_Q80_MXFP4x8_Impl<2u>(b, nb, xs + r0, xds + r0, xbiass + r0, outs + r0); r0 += 2u; }
+        else { matmulRepackedMultiPre_Q80_MXFP4x8_Impl<1u>(b, nb, xs + r0, xds + r0, xbiass + r0, outs + r0); r0 += 1u; }
+    }
 }
 
 static void matmulRepackedMulti_Q80_MXFP4x8_F32(const NnBlockMXFP4x8 *b, const NnUint nb,
@@ -2890,31 +2938,89 @@ static void matmulRepacked_Q80_Q80x8_F32(float *output, const NnBlockQ80 *x, con
     matmulRepackedCore_Q80_Q80x8_F32(output, x, xd, w, nb, start, end);
 }
 
-static void matmulRepackedMultiPre_Q80_Q80x8_F32(const NnBlockQ80x8 *b, const NnUint nb,
-    const NnBlockQ80 *const *xs, const float *const *xds, float *const *outs, const NnUint M) {
+template<NnUint M>
+static inline void matmulRepackedMultiPre_Q80_Q80x8_Impl(const NnBlockQ80x8 *b, const NnUint nb,
+    const NnBlockQ80 *const *xs, const float *const *xds, float *const *outs) {
     const __m256i ones16 = _mm256_set1_epi16(1);
-    __m256 acc[16];
+    __m256 acc[M];
     for (NnUint m = 0u; m < M; m++) acc[m] = _mm256_setzero_ps();
     for (NnUint j = 0u; j < nb; j++) {
-        __m256i wv[8], aw[8];
-        for (NnUint c = 0u; c < 8u; c++) {
-            wv[c] = _mm256_loadu_si256((const __m256i *)b[j].qs + c);
-            aw[c] = _mm256_sign_epi8(wv[c], wv[c]);
-        }
+        if (j + 2u < nb) _mm_prefetch((const char *)&b[j + 2u], _MM_HINT_T0);
         const __m256 colScale = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)b[j].d));
-        for (NnUint m = 0u; m < M; m++) {
-            const int32_t *x32 = (const int32_t *)xs[m][j].qs;
-            __m256i sum32 = _mm256_setzero_si256();
+        if (M <= 4u) {
+            __m256i sum32[M];
+            for (NnUint m = 0u; m < M; m++) sum32[m] = _mm256_setzero_si256();
             for (NnUint c = 0u; c < 8u; c++) {
-                const __m256i sx = _mm256_sign_epi8(_mm256_set1_epi32(x32[c]), wv[c]);
-                sum32 = _mm256_add_epi32(sum32, _mm256_madd_epi16(_mm256_maddubs_epi16(aw[c], sx), ones16));
+                const __m256i wv = _mm256_loadu_si256((const __m256i *)b[j].qs + c);
+                const __m256i aw = _mm256_sign_epi8(wv, wv);
+                for (NnUint m = 0u; m < M; m++) {
+                    const int32_t xv = ((const int32_t *)xs[m][j].qs)[c];
+                    const __m256i sx = _mm256_sign_epi8(_mm256_set1_epi32(xv), wv);
+                    sum32[m] = _mm256_add_epi32(sum32[m], _mm256_madd_epi16(_mm256_maddubs_epi16(aw, sx), ones16));
+                }
             }
-            acc[m] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(sum32),
-                _mm256_mul_ps(colScale, _mm256_set1_ps(xds[m][j])), acc[m]);
+            for (NnUint m = 0u; m < M; m++) {
+                acc[m] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(sum32[m]),
+                    _mm256_mul_ps(colScale, _mm256_set1_ps(xds[m][j])), acc[m]);
+            }
+        } else {
+            // Two L1-hot sub-passes (m=0..2, m=3..M-1): keeps acc[M]+sum32[3]+wv+aw+ones16 <= 12 YMM (zero spills!)
+            constexpr NnUint M1 = (M > 3u) ? 3u : M;
+            constexpr NnUint M2 = (M > 3u) ? (M - 3u) : 1u;
+            __m256i sA[M1];
+            for (NnUint m = 0u; m < M1; m++) sA[m] = _mm256_setzero_si256();
+            for (NnUint c = 0u; c < 8u; c++) {
+                const __m256i wv = _mm256_loadu_si256((const __m256i *)b[j].qs + c);
+                const __m256i aw = _mm256_sign_epi8(wv, wv);
+                for (NnUint m = 0u; m < M1; m++) {
+                    const int32_t xv = ((const int32_t *)xs[m][j].qs)[c];
+                    const __m256i sx = _mm256_sign_epi8(_mm256_set1_epi32(xv), wv);
+                    sA[m] = _mm256_add_epi32(sA[m], _mm256_madd_epi16(_mm256_maddubs_epi16(aw, sx), ones16));
+                }
+            }
+            for (NnUint m = 0u; m < M1; m++) {
+                acc[m] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(sA[m]),
+                    _mm256_mul_ps(colScale, _mm256_set1_ps(xds[m][j])), acc[m]);
+            }
+            __m256i sB[M2];
+            for (NnUint m = 0u; m < M2; m++) sB[m] = _mm256_setzero_si256();
+            for (NnUint c = 0u; c < 8u; c++) {
+                const __m256i wv = _mm256_loadu_si256((const __m256i *)b[j].qs + c);
+                const __m256i aw = _mm256_sign_epi8(wv, wv);
+                for (NnUint m = 0u; m < M2; m++) {
+                    const int32_t xv = ((const int32_t *)xs[M1 + m][j].qs)[c];
+                    const __m256i sx = _mm256_sign_epi8(_mm256_set1_epi32(xv), wv);
+                    sB[m] = _mm256_add_epi32(sB[m], _mm256_madd_epi16(_mm256_maddubs_epi16(aw, sx), ones16));
+                }
+            }
+            for (NnUint m = 0u; m < M2; m++) {
+                acc[M1 + m] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(sB[m]),
+                    _mm256_mul_ps(colScale, _mm256_set1_ps(xds[M1 + m][j])), acc[M1 + m]);
+            }
         }
     }
     for (NnUint m = 0u; m < M; m++)
         _mm256_storeu_ps(outs[m], acc[m]);
+}
+
+static void matmulRepackedMultiPre_Q80_Q80x8_F32(const NnBlockQ80x8 *b, const NnUint nb,
+    const NnBlockQ80 *const *xs, const float *const *xds, float *const *outs, const NnUint M) {
+    switch (M) {
+        case 1u: matmulRepackedMultiPre_Q80_Q80x8_Impl<1u>(b, nb, xs, xds, outs); return;
+        case 2u: matmulRepackedMultiPre_Q80_Q80x8_Impl<2u>(b, nb, xs, xds, outs); return;
+        case 3u: matmulRepackedMultiPre_Q80_Q80x8_Impl<3u>(b, nb, xs, xds, outs); return;
+        case 4u: matmulRepackedMultiPre_Q80_Q80x8_Impl<4u>(b, nb, xs, xds, outs); return;
+        case 5u: matmulRepackedMultiPre_Q80_Q80x8_Impl<5u>(b, nb, xs, xds, outs); return;
+        case 6u: matmulRepackedMultiPre_Q80_Q80x8_Impl<6u>(b, nb, xs, xds, outs); return;
+        default: break;
+    }
+    for (NnUint r0 = 0u; r0 < M; ) {
+        const NnUint rem = M - r0;
+        if (rem >= 4u) { matmulRepackedMultiPre_Q80_Q80x8_Impl<4u>(b, nb, xs + r0, xds + r0, outs + r0); r0 += 4u; }
+        else if (rem == 3u) { matmulRepackedMultiPre_Q80_Q80x8_Impl<3u>(b, nb, xs + r0, xds + r0, outs + r0); r0 += 3u; }
+        else if (rem == 2u) { matmulRepackedMultiPre_Q80_Q80x8_Impl<2u>(b, nb, xs + r0, xds + r0, outs + r0); r0 += 2u; }
+        else { matmulRepackedMultiPre_Q80_Q80x8_Impl<1u>(b, nb, xs + r0, xds + r0, outs + r0); r0 += 1u; }
+    }
 }
 
 static void matmulRepackedMulti_Q80_Q80x8_F32(const NnBlockQ80x8 *b, const NnUint nb,
