@@ -272,6 +272,18 @@ static inline void setQuickAck(int socket) {
 #endif
 }
 
+static inline void setBusyPoll(int socket) {
+#if defined(__linux__) && defined(SO_BUSY_POLL)
+    int usec = 50;
+    if (const char *env = std::getenv("DLLAMA_BUSY_POLL_US"))
+        usec = std::atoi(env);
+    if (usec > 0)
+        setsockopt(socket, SOL_SOCKET, SO_BUSY_POLL, &usec, sizeof(usec));
+#else
+    (void)socket;
+#endif
+}
+
 void setReuseAddr(int socket) {
     int opt = 1;
     #ifdef _WIN32
@@ -376,6 +388,7 @@ static inline int connectSocket(char *host, int port) {
 
     setNoDelay(sock);
     setQuickAck(sock);
+    setBusyPoll(sock);
     return sock;
 }
 
@@ -466,6 +479,7 @@ static int acceptSocket(int serverSocket, bool nonBlockingListener) {
     }
     setNoDelay(client.fd);
     setQuickAck(client.fd);
+    setBusyPoll(client.fd);
     return client.release();
 }
 

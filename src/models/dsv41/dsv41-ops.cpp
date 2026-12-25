@@ -427,28 +427,54 @@ static void initDsv4KvWriteForward(NnCpuOpContext *context) {
     ASSERT_EQ((NnUint)context->outputSize.length, cap * context->inputSize.x);
 }
 
+static NnSpinBarrier gKvSnapBar;
+static std::unordered_map<const float *, std::vector<float>> gKvRingSnap;
+
 static void dsv4KvWriteForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
     const NnDsv4KvWriteOpConfig *cfg = (const NnDsv4KvWriteOpConfig *)context->opConfig;
     const float *positions = (const float *)context->pipes[cfg->positionPipeIndex];
     const NnUint headDim = context->inputSize.x;
     const NnUint cap = cfg->ringCapacity ? cfg->ringCapacity : cfg->windowSize;
     float *cache = (float *)context->output[0];
-    SPLIT_THREADS(start, end, headDim, nThreads, threadIndex);
-    if (start >= end) return;
-    if (gDsv4TreeCommitBranch > 1u) {
-        const NnUint dstSlot = gDsv4TreeCommitPos % cap;
-        const NnUint srcSlot = (gDsv4TreeCommitPos + gDsv4TreeCommitBranch - 1u) % cap;
-        std::memcpy(cache + (NnSize)dstSlot * headDim + start,
-                    cache + (NnSize)srcSlot * headDim + start,
-                    (NnSize)(end - start) * sizeof(float));
+
+    if ((gDsv4KvSnapOp & 2u) != 0u) {
+        if (threadIndex == 0u) {
+            auto it = gKvRingSnap.find(cache);
+            const NnSize nElems = (NnSize)cap * headDim;
+            if (it != gKvRingSnap.end() && it->second.size() == nElems)
+                std::memcpy(cache, it->second.data(), nElems * sizeof(float));
+        }
+        if (nThreads > 1u) gKvSnapBar.wait(nThreads);
     }
-    const bool isTree = (batchSize >= 3u && positions[1] == positions[2]);
-    const NnUint pos0 = (NnUint)positions[0];
-    for (NnUint b = 0u; b < batchSize; b++) {
-        const NnUint pos = (NnUint)positions[b];
-        const NnUint slot = (isTree && b >= 1u) ? ((pos0 + b) % cap) : (pos % cap);
-        const float *src = (const float *)context->input[b];
-        std::memcpy(cache + (NnSize)slot * headDim + start, src + start, (NnSize)(end - start) * sizeof(float));
+
+    SPLIT_THREADS(start, end, headDim, nThreads, threadIndex);
+    if (start < end) {
+        if (gDsv4TreeCommitBranch > 1u) {
+            const NnUint dstSlot = gDsv4TreeCommitPos % cap;
+            const NnUint srcSlot = (gDsv4TreeCommitPos + gDsv4TreeCommitBranch - 1u) % cap;
+            std::memcpy(cache + (NnSize)dstSlot * headDim + start,
+                        cache + (NnSize)srcSlot * headDim + start,
+                        (NnSize)(end - start) * sizeof(float));
+        }
+        const bool isTree = (batchSize >= 3u && positions[1] == positions[2]);
+        const NnUint pos0 = (NnUint)positions[0];
+        for (NnUint b = 0u; b < batchSize; b++) {
+            const NnUint pos = (NnUint)positions[b];
+            const NnUint slot = (isTree && b >= 1u) ? ((pos0 + b) % cap) : (pos % cap);
+            const float *src = (const float *)context->input[b];
+            std::memcpy(cache + (NnSize)slot * headDim + start, src + start, (NnSize)(end - start) * sizeof(float));
+        }
+    }
+
+    if ((gDsv4KvSnapOp & 1u) != 0u) {
+        if (nThreads > 1u) gKvSnapBar.wait(nThreads);
+        if (threadIndex == 0u) {
+            const NnSize nElems = (NnSize)cap * headDim;
+            std::vector<float> &snap = gKvRingSnap[cache];
+            snap.resize(nElems);
+            std::memcpy(snap.data(), cache, nElems * sizeof(float));
+        }
+        if (nThreads > 1u) gKvSnapBar.wait(nThreads);
     }
 }
 

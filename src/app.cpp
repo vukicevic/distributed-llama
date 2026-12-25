@@ -237,6 +237,10 @@ void RootLlmInference::setTreeCommit(NnUint branch, NnUint commitPos, NnUint com
     controlPacket.treeCommitToken = commitTok;
 }
 
+void RootLlmInference::setKvSnapOp(NnUint op) {
+    controlPacket.kvSnapOp = op;
+}
+
 void RootLlmInference::setPosition(NnUint position) {
     assert(position >= 0);
     assert(position + (controlPacket.treeMode ? 1u : (execution->batchSize - 1u)) < header->seqLen);
@@ -263,12 +267,16 @@ void RootLlmInference::forward() {
     gDsv4TreeCommitBranch = controlPacket.treeCommitBranch;
     gDsv4TreeCommitPos = controlPacket.treeCommitPos;
     gDsv4TreeCommitToken = controlPacket.treeCommitToken;
+    gDsv4KvSnapOp = controlPacket.kvSnapOp;
+    gDsv4KvSnapOp = controlPacket.kvSnapOp;
     if (network != nullptr)
         network->writeAll(&controlPacket, sizeof(LlmControlPacket));
     executor->forward(controlPacket.program);
     if (controlPacket.program == 0u) {
         controlPacket.treeCommitBranch = 0u;
         gDsv4TreeCommitBranch = 0u;
+        controlPacket.kvSnapOp = 0u;
+        gDsv4KvSnapOp = 0u;
     }
 }
 

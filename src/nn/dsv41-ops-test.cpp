@@ -1324,6 +1324,85 @@ static void testDsaEndToEnd() {
             splitPos, winBranch, maxTreeDiff, maxPostDiff);
     }
 
+    // 4. Bit-exact multi-turn KV prefix reuse via SWA 2x ring snapshot across >window <think> overwrite!
+    {
+        const int altTail[8] = { 4, 18, 27, 33, 6, 44, 12, 21 };
+        auto makeExec = [&](std::unique_ptr<LlmHeader> &hOut, std::unique_ptr<LlmGraph> &gOut,
+                            std::unique_ptr<NnNetExecution> &eOut, std::vector<NnExecutorDevice> &dOut,
+                            std::unique_ptr<NnFakeNodeSynchronizer> &sOut, std::unique_ptr<NnExecutor> &exOut) {
+            hOut = loadLlmHeader(model, LLM_MAGIC_DSV41, mainPath, seqLen, F_Q80);
+            gOut = model.buildGraph(hOut.get(), 1u, nBatches);
+            eOut.reset(new NnNetExecution(4u, &gOut->netConfig));
+            dOut.push_back(NnExecutorDevice(new NnCpuDevice(&gOut->netConfig, &gOut->nodeConfigs[0], eOut.get()), -1, -1));
+            sOut.reset(new NnFakeNodeSynchronizer());
+            exOut.reset(new NnExecutor(&gOut->netConfig, &gOut->nodeConfigs[0], &dOut, eOut.get(), sOut.get(), false));
+            NnRootWeightLoader loader(exOut.get(), nullptr, 1u);
+            model.loadGraph(mainPath, gOut.get(), &loader);
+        };
+
+        std::vector<float> refOut;
+        {
+            gDsv4KvSnapOp = 0u;
+            std::unique_ptr<LlmHeader> h; std::unique_ptr<LlmGraph> g;
+            std::unique_ptr<NnNetExecution> exec; std::vector<NnExecutorDevice> devs;
+            std::unique_ptr<NnFakeNodeSynchronizer> sync; std::unique_ptr<NnExecutor> ex;
+            makeExec(h, g, exec, devs, sync, ex);
+            float *posPipe = (float *)exec->pipes[g->positionPipeIndex];
+            float *tokPipe = (float *)exec->pipes[g->tokenPipeIndex];
+            float *outPipe = (float *)exec->pipes[g->outputPipeIndex];
+            exec->setBatchSize(1u);
+            for (NnUint p = 0u; p < 16u; p++) {
+                posPipe[0] = (float)p;
+                tokPipe[0] = (float)(p < 8u ? seq[p] : altTail[p - 8u]);
+                ex->forward(0u);
+            }
+            refOut.assign(outPipe, outPipe + vocab);
+        }
+
+        std::vector<float> snapOut;
+        {
+            gDsv4KvSnapOp = 0u;
+            std::unique_ptr<LlmHeader> h; std::unique_ptr<LlmGraph> g;
+            std::unique_ptr<NnNetExecution> exec; std::vector<NnExecutorDevice> devs;
+            std::unique_ptr<NnFakeNodeSynchronizer> sync; std::unique_ptr<NnExecutor> ex;
+            makeExec(h, g, exec, devs, sync, ex);
+            float *posPipe = (float *)exec->pipes[g->positionPipeIndex];
+            float *tokPipe = (float *)exec->pipes[g->tokenPipeIndex];
+            float *outPipe = (float *)exec->pipes[g->outputPipeIndex];
+            exec->setBatchSize(4u);
+            for (NnUint p = 0u; p < 8u; p += 4u) {
+                for (NnUint b = 0u; b < 4u; b++) { posPipe[b] = (float)(p + b); tokPipe[b] = (float)seq[p + b]; }
+                ex->forward(0u);
+            }
+            gDsv4KvSnapOp = 1u;
+            exec->setBatchSize(2u);
+            posPipe[0] = 8.0f; tokPipe[0] = (float)seq[8];
+            posPipe[1] = 9.0f; tokPipe[1] = (float)seq[9];
+            ex->forward(0u);
+            gDsv4KvSnapOp = 0u;
+            exec->setBatchSize(1u);
+            for (NnUint p = 10u; p < 32u; p++) {
+                posPipe[0] = (float)p; tokPipe[0] = (float)((p * 7u + 3u) % vocab);
+                ex->forward(0u);
+            }
+            gDsv4KvSnapOp = 2u;
+            exec->setBatchSize(4u);
+            for (NnUint b = 0u; b < 4u; b++) { posPipe[b] = (float)(8u + b); tokPipe[b] = (float)altTail[b]; }
+            ex->forward(0u);
+            gDsv4KvSnapOp = 0u;
+            for (NnUint b = 0u; b < 4u; b++) { posPipe[b] = (float)(12u + b); tokPipe[b] = (float)altTail[4u + b]; }
+            ex->forward(0u);
+            snapOut.assign(outPipe + (NnSize)3u * vocab, outPipe + (NnSize)4u * vocab);
+        }
+        float maxSnapDiff = 0.0f;
+        for (NnUint v = 0u; v < vocab; v++) {
+            assert(std::isfinite(snapOut[v]));
+            maxSnapDiff = std::max(maxSnapDiff, std::fabs(snapOut[v] - refOut[v]));
+        }
+        assert(maxSnapDiff < 1e-4f);
+        printf("[PASS] Multi-turn SWA 2x ring snapshot + DSA rollback across >2x window overwrite (diff=%.2e)\n", maxSnapDiff);
+    }
+
     unsetenv("DLLAMA_DSA_MODEL");
     remove(mainPath);
     remove(dsaPath);

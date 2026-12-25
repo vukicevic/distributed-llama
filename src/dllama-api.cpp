@@ -161,7 +161,8 @@ private:
     LlmHeader *header;
     EosDetector *eosDetector;
     ChatTemplateGenerator *templateGenerator;
-    NaiveCache naiveCache;
+    std::vector<int> kvTokens; // exact tokens committed in model KV/DSA/Engram caches [0 .. size-1]
+    pos_t kvSnapPos;           // exact tokens committed in saved SWA+DSpark 2x ring snapshot
     std::mutex inferenceMutex;
     SpecDrafter *drafter;
     MetricsCollector *metrics;
@@ -176,6 +177,7 @@ public:
         this->metrics = metrics;
         this->executor = executor;
         this->network = network;
+        this->kvSnapPos = 0;
         this->statePos = 0;
         this->lastReasoningEffort = -2;
         this->inference = inference;
@@ -191,52 +193,76 @@ public:
         std::lock_guard<std::mutex> lock(inferenceMutex);
         InferenceParams params = parseRequest(request);
 
-        if (params.reasoning_effort != lastReasoningEffort) {
-            naiveCache.clear();
-            lastReasoningEffort = params.reasoning_effort;
-        }
-        pos_t startPos = 0;
-        std::vector<ChatMessage> deltaPrompt = params.messages;
-        bool cacheHit = naiveCache.resolveDeltaPrompt(deltaPrompt, startPos);
-        if (resolveLlmModel(header->magic).hasRecurrentState() && startPos != 0 && startPos != statePos) {
-            // the recurrent state of these models cannot go back to an earlier position: evaluate from the start
-            naiveCache.clear();
-            deltaPrompt = params.messages;
-            startPos = 0;
-            cacheHit = false;
-        }
-        metrics->beginPrefill(startPos, cacheHit);
+        lastReasoningEffort = params.reasoning_effort;
         const auto tReqStart = std::chrono::steady_clock::now();
 
-        size_t nInputItems = deltaPrompt.size();
+        size_t nInputItems = params.messages.size();
         std::unique_ptr<ChatItem[]> inputItemsPtr(new ChatItem[nInputItems]);
         ChatItem *inputItems = inputItemsPtr.get();
         for (size_t i = 0; i < nInputItems; i++) {
-            inputItems[i].role = deltaPrompt[i].role;
-            inputItems[i].message = deltaPrompt[i].content;
+            inputItems[i].role = params.messages[i].role;
+            inputItems[i].message = params.messages[i].content;
         }
 
-        bool isStart = startPos == 0;
-        GeneratedChat inputPrompt = templateGenerator->generate(nInputItems, inputItems, true, isStart, params.reasoning_effort);
-        printf("🔹\033[34m%s", inputPrompt.content);
-        fflush(stdout);
-
-        int nPromptTokens;
+        GeneratedChat inputPrompt = templateGenerator->generate(nInputItems, inputItems, true, true, params.reasoning_effort);
+        int nPromptTokens = 0;
         std::unique_ptr<int[]> promptTokensPtr(new int[inputPrompt.length + 2]);
         int *promptTokens = promptTokensPtr.get();
-        tokenizer->encode((char*)inputPrompt.content, promptTokens, &nPromptTokens, isStart, true);
+        tokenizer->encode((char*)inputPrompt.content, promptTokens, &nPromptTokens, true, true);
+        if (nPromptTokens <= 0) {
+            promptTokens[0] = 0;
+            nPromptTokens = 1;
+        }
 
-        pos_t promptEndPos = startPos + nPromptTokens - 1;
+        pos_t promptEndPos = (pos_t)(nPromptTokens - 1);
         if (promptEndPos > header->seqLen)
             promptEndPos = header->seqLen;
+
+        // Exact token-level longest common prefix match against committed KV/DSA/Engram state
+        const LlmModel &model = resolveLlmModel(header->magic);
+        const NnUint safeWin = model.kvRollbackWindow(header);
+        const NnUint align = std::max(1u, model.kvPrefixAlign(header));
+        const bool hasSnap = model.supportsKvSnapshot(header);
+        const pos_t kvLen = (pos_t)kvTokens.size();
+
+        pos_t lcp = 0;
+        while (lcp < kvLen && lcp < promptEndPos && kvTokens[lcp] == promptTokens[lcp])
+            lcp++;
+
+        pos_t startPos = 0;
+        bool needSnapRestore = false;
+        if (lcp > 0) {
+            const pos_t lLive = (lcp == kvLen) ? lcp : ((lcp / align) * align);
+            if (lLive > 0 && (kvLen - lLive) <= safeWin) {
+                startPos = lLive;
+                needSnapRestore = false;
+            } else if (hasSnap && kvSnapPos > 0) {
+                pos_t lSnap = std::min(lcp, kvSnapPos);
+                lSnap = (lSnap / align) * align;
+                if (lSnap >= promptEndPos && promptEndPos > align)
+                    lSnap = ((promptEndPos - align) / align) * align;
+                if (lSnap > 0 && lSnap < promptEndPos && (kvSnapPos - lSnap) <= safeWin) {
+                    startPos = lSnap;
+                    needSnapRestore = true;
+                }
+            }
+        }
+        bool cacheHit = (startPos > 0);
+        if (drafter->hasPendingTreeCommit())
+            drafter->clearPendingTreeCommit();
+
+        metrics->beginPrefill(startPos, cacheHit);
+        if (cacheHit) {
+            printf("⚡ KV prefix reuse: %u / %d tokens (%s, delta=%d)\n",
+                startPos, nPromptTokens, needSnapRestore ? "snapshot" : "live", (int)(promptEndPos - startPos));
+        } else {
+            printf("🔹\033[34m%s", inputPrompt.content);
+        }
+        fflush(stdout);
 
         pos_t maxPredPos = params.max_tokens > 0 ? (promptEndPos + params.max_tokens) : header->seqLen;
         if (maxPredPos > header->seqLen)
             maxPredPos = header->seqLen;
-
-        for (size_t j = 0; j < deltaPrompt.size(); j++) {
-            naiveCache.push(NaiveCacheItem(promptEndPos, deltaPrompt[j]));
-        }
 
         std::string buffer;
 
@@ -248,33 +274,42 @@ public:
             buffer += inputPrompt.publicPrompt;
         }
 
-        printf("(%d tokens)\033\n[0m🔸", promptEndPos - startPos);
+        printf("(%d new / %u cached tokens)\033[0m\n🔸", (int)(promptEndPos - startPos), startPos);
         fflush(stdout);
 
         if (drafter->enabled()) {
-            if (drafter->hist.size() > (size_t)startPos)
-                drafter->hist.resize(startPos);
-            drafter->hist.insert(drafter->hist.end(), promptTokens, promptTokens + nPromptTokens);
+            drafter->hist.assign(promptTokens, promptTokens + nPromptTokens);
         }
 
+        kvTokens.resize(startPos);
+        if (kvSnapPos > startPos) kvSnapPos = 0;
+
         NnUint pos = startPos;
-        int token = promptTokens[0];
+        int token = promptTokens[startPos];
         const auto tPrefill0 = std::chrono::steady_clock::now();
-        for (NnUint i = 0; ;) {
-            long remainingTokens = promptEndPos - pos;
+        for (NnUint i = startPos; ;) {
+            long remainingTokens = (long)promptEndPos - (long)pos;
             if (remainingTokens <= 0)
                 break;
 
-            NnUint batchSize = remainingTokens < args->nBatches
-                ? remainingTokens
+            NnUint batchSize = (NnUint)remainingTokens < args->nBatches
+                ? (NnUint)remainingTokens
                 : args->nBatches;
 
+            NnUint snapOp = 0u;
+            if (needSnapRestore) { snapOp |= 2u; needSnapRestore = false; }
+            if (hasSnap && pos + batchSize == promptEndPos) snapOp |= 1u;
+
+            inference->setKvSnapOp(snapOp);
             inference->setBatchSize(batchSize);
             inference->setPosition(pos);
-            for (NnUint j = 0; j < batchSize; j++)
+            for (NnUint j = 0; j < batchSize; j++) {
                 inference->setToken(j, promptTokens[i + j]);
+                kvTokens.push_back(promptTokens[i + j]);
+            }
 
             inference->forward();
+            if ((snapOp & 1u) != 0u) kvSnapPos = pos + batchSize;
 
             i += batchSize;
             pos += batchSize;
@@ -323,11 +358,13 @@ public:
             bool isEnd = false;
             while (pos < maxPredPos && !isEnd) {
                 SpecStepStats st;
+                const int stepInTok = token;
                 drafter->step(pos, token, maxPredPos - pos, nextTokens, &st);
                 if (!gotFirstTok) {
                     ttftMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tReqStart).count();
                     gotFirstTok = true;
                 }
+                kvTokens.push_back(stepInTok);
                 NnUint emittedNow = 0u;
                 for (size_t k = 0; k < nextTokens.size() && !isEnd; k++) {
                     token = nextTokens[k];
@@ -336,12 +373,19 @@ public:
                     emittedNow++;
                     reqOutTok++;
                     isEnd = emit(token);
+                    if (k + 1u < nextTokens.size())
+                        kvTokens.push_back(token);
                 }
                 st.emitted = emittedNow > 0u ? emittedNow : st.emitted;
                 reqForwards++;
                 reqDrafted += st.drafted;
                 reqAccepted += st.accepted;
                 metrics->recordStep(st, pos);
+            }
+            if (drafter->hasPendingTreeCommit()) {
+                const NnUint cPos = drafter->getPendingTreeCommitPos();
+                if (kvTokens.size() > (size_t)cPos) kvTokens.resize(cPos);
+                drafter->clearPendingTreeCommit();
             }
             printf("\n🚀 %u tokens in %u forwards, %u of %u draft tokens accepted\n",
                 drafter->nTokens, drafter->nForwards, drafter->nAccepted, drafter->nDrafted);
@@ -352,6 +396,7 @@ public:
                 const auto tf0 = std::chrono::steady_clock::now();
                 inference->setPosition(pos);
                 inference->setToken(0, token);
+                kvTokens.push_back(token);
                 inference->forward();
                 const auto tf1 = std::chrono::steady_clock::now();
 
@@ -380,10 +425,9 @@ public:
         statePos = pos;
 
         ChatMessage reply("assistant", buffer);
-        if (pos == header->seqLen) {
-            naiveCache.clear();
-        } else {
-            naiveCache.push(NaiveCacheItem(pos, reply));
+        if (pos >= header->seqLen) {
+            kvTokens.clear();
+            kvSnapPos = 0;
         }
 
         if (params.stream) {

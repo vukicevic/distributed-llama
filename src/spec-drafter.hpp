@@ -157,11 +157,8 @@ public:
             dsparkMinConf = dconf != nullptr ? (float)std::atof(dconf) : 0.0f;
         }
         dsparkConfFile = std::getenv("DLLAMA_DSPARK_CONF_FILE");
-        const double initRows[17] = {
-            0.0, 44.0, 57.5, 71.0, 82.5, 91.5, 106.0, 118.0, 134.0,
-            148.0, 162.0, 176.0, 190.0, 204.0, 218.0, 232.0, 246.0
-        };
-        for (int i = 0; i < 17; i++) emaRowMs[i] = initRows[i];
+        emaT0 = 44.0;
+        emaSlope = 13.0;
         emaDraftBaseMs = 6.5;
         emaDraftStepMs = 0.8;
         emaConfPred = 0.75;
@@ -173,6 +170,9 @@ public:
     }
 
     bool enabled() const { return maxDraft > 0u || compactLogits || topKLogits > 0u; }
+    bool hasPendingTreeCommit() const { return pendingTreeCommitBranch > 0u; }
+    NnUint getPendingTreeCommitPos() const { return pendingTreeCommitPos; }
+    void clearPendingTreeCommit() { pendingTreeCommitBranch = 0u; }
     NnUint getMaxDraft() const { return std::max(maxDraft, suffixMaxDraft); }
     NnUint getMtpDraft() const { return mtpDraft; }
     float getMtpMinMargin() const { return mtpMinMargin; }
@@ -257,7 +257,7 @@ public:
                         fclose(cf);
                     }
                 }
-                const double calib = std::max(0.60, std::min(1.35, emaConfAct / std::max(0.05, emaConfPred)));
+                const double calib = std::max(0.78, std::min(1.15, emaConfAct / std::max(0.10, emaConfPred)));
                 double expTokCur = 1.0;
                 double survCur = 1.0;
                 int prevTok = token;
@@ -294,8 +294,8 @@ public:
                         const double pStep = std::max(0.0, std::min(0.99, (double)conf * calib));
                         const NnUint rCur = std::min<NnUint>(i + 1u, 16u);
                         const NnUint rNext = std::min<NnUint>(i + 2u, 16u);
-                        const double tRowCur = emaRowMs[rCur];
-                        const double tRowNext = std::max(tRowCur + 2.0, emaRowMs[rNext]);
+                        const double tRowCur = estRowMs(rCur);
+                        const double tRowNext = estRowMs(rNext);
                         const double tCur = emaDraftBaseMs + (double)i * emaDraftStepMs + tRowCur;
                         const double tNext = emaDraftBaseMs + (double)(i + 1u) * emaDraftStepMs + tRowNext;
                         const double expTokNext = expTokCur + survCur * pStep;
@@ -321,11 +321,11 @@ public:
                     const double tBase = emaDraftBaseMs + (double)p2StepsRun * emaDraftStepMs;
                     // Conservative agreement factor (DSpark top-k probability slightly overestimates target P(t))
                     const double agree = std::max(0.55, std::min(1.0, (double)step0Conf / std::max(0.15, q0)));
-                    const double e1 = 1.0 / (tBase + emaRowMs[1]);
-                    const double e2 = (1.0 + std::min(0.98, q0 * agree)) / (tBase + emaRowMs[2]);
-                    const double eT2 = (1.0 + std::min(0.98, (q0 + q1) * agree)) / (tBase + emaRowMs[3]);
+                    const double e1 = 1.0 / (tBase + estRowMs(1u));
+                    const double e2 = (1.0 + std::min(0.98, q0 * agree)) / (tBase + estRowMs(2u));
+                    const double eT2 = (1.0 + std::min(0.98, (q0 + q1) * agree)) / (tBase + estRowMs(3u));
                     const double eT3 = (step0Dist.n >= 3u)
-                        ? ((1.0 + std::min(0.98, (q0 + q1 + q2) * agree)) / (tBase + emaRowMs[4]))
+                        ? ((1.0 + std::min(0.98, (q0 + q1 + q2) * agree)) / (tBase + estRowMs(4u)))
                         : 0.0;
                     NnUint wantB = 0u;
                     if (treeMode == 1) {
@@ -469,8 +469,15 @@ public:
 
         const double draftMs = std::chrono::duration<double, std::milli>(tVerify0 - tDraft0).count();
         const double verifyMs = std::chrono::duration<double, std::milli>(tVerify1 - tVerify0).count();
-        if (batch >= 1u && batch <= 16u && verifyMs >= 10.0 && verifyMs <= 600.0)
-            emaRowMs[batch] = 0.90 * emaRowMs[batch] + 0.10 * verifyMs;
+        if (batch >= 1u && batch <= 16u && verifyMs >= 10.0 && verifyMs <= 600.0) {
+            const double x = (double)(batch - 1u);
+            const double pred = emaT0 + emaSlope * x;
+            const double err = std::max(-30.0, std::min(30.0, verifyMs - pred));
+            const double denom = 1.0 + 0.15 * x * x;
+            emaT0 = std::max(15.0, std::min(200.0, emaT0 + (0.04 / denom) * err));
+            if (batch > 1u)
+                emaSlope = std::max(4.0, std::min(40.0, emaSlope + (0.03 * x / denom) * err));
+        }
         if (isDspark && p2StepsRun > 0u && draftMs >= 1.0 && draftMs <= 100.0) {
             const double estBase = std::max(1.0, draftMs - (double)(p2StepsRun - 1u) * emaDraftStepMs);
             emaDraftBaseMs = 0.90 * emaDraftBaseMs + 0.10 * estBase;
@@ -479,8 +486,8 @@ public:
             const NnUint nCheck = std::min<NnUint>(a + 1u, (NnUint)draftConfs.size());
             for (NnUint j = 0u; j < nCheck; j++) {
                 const double obs = (j < a) ? 1.0 : 0.0;
-                emaConfPred = 0.98 * emaConfPred + 0.02 * (double)draftConfs[j];
-                emaConfAct = 0.98 * emaConfAct + 0.02 * obs;
+                emaConfPred = 0.95 * emaConfPred + 0.05 * (double)draftConfs[j];
+                emaConfAct = 0.95 * emaConfAct + 0.05 * obs;
             }
         }
 
@@ -535,7 +542,9 @@ private:
     bool dsparkAutoConf;
     const char *dsparkConfFile;
     float margin;
-    double emaRowMs[17];
+    double emaT0;
+    double emaSlope;
+    inline double estRowMs(NnUint r) const { return emaT0 + emaSlope * (double)(r > 0u ? (r - 1u) : 0u); }
     double emaDraftBaseMs;
     double emaDraftStepMs;
     double emaConfPred;

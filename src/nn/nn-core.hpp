@@ -768,5 +768,6 @@ void fullfillRopeCache(const NnRopeOpConfig *config, float *cache);
 extern NnUint gDsv4TreeCommitBranch;
 extern NnUint gDsv4TreeCommitPos;
 extern NnUint gDsv4TreeCommitToken;
+extern NnUint gDsv4KvSnapOp; // bit 1 = save 2x rings after write, bit 2 = restore before write
 
 #endif

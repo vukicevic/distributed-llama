@@ -95,6 +95,9 @@ public:
 
     // Model capabilities queried by dllama / dllama-api / SpecDrafter (no header->magic switches in app code)
     virtual bool hasRecurrentState() const { return false; }
+    virtual NnUint kvRollbackWindow(const LlmHeader *header) const { return hasRecurrentState() ? 0u : header->seqLen; }
+    virtual NnUint kvPrefixAlign(const LlmHeader *header) const { (void)header; return 1u; }
+    virtual bool supportsKvSnapshot(const LlmHeader *header) const { (void)header; return false; }
     virtual NnUint maxSpecDraft() const { return UINT_MAX; }
     virtual bool hasDraftBlock(const LlmHeader *header) const { (void)header; return false; }
     virtual bool isDspark(const LlmHeader *header) const { (void)header; return false; }

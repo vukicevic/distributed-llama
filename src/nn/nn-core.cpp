@@ -457,3 +457,4 @@ void fullfillRopeCache(const NnRopeOpConfig *config, float *cache) {
 NnUint gDsv4TreeCommitBranch = 0u;
 NnUint gDsv4TreeCommitPos = 0u;
 NnUint gDsv4TreeCommitToken = 0u;
+NnUint gDsv4KvSnapOp = 0u;

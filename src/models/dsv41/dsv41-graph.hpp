@@ -269,6 +269,25 @@ public:
     std::unique_ptr<LlmGraph> buildGraph(
         LlmHeader *header, NnUint nNodes, NnUint nBatches) const override;
     void loadGraph(const char *path, LlmGraph *graph, NnRootWeightLoader *loader) const override;
+    NnUint kvRollbackWindow(const LlmHeader *header) const override {
+        const Dsv41LlmHeader *h = (const Dsv41LlmHeader *)header;
+        NnUint w = h->slidingWindow > 0u ? h->slidingWindow : 128u;
+        if (h->hasDspark && h->dsparkSlidingWindow > 0u && h->dsparkSlidingWindow < w)
+            w = h->dsparkSlidingWindow;
+        return w;
+    }
+    NnUint kvPrefixAlign(const LlmHeader *header) const override {
+        const Dsv41LlmHeader *h = (const Dsv41LlmHeader *)header;
+        NnUint r = 1u;
+        if (h->hasDsa) {
+            for (NnUint il = 0u; il < h->nLayers; il++)
+                if (h->compressRatios[il] > (int)r) r = (NnUint)h->compressRatios[il];
+        }
+        return r;
+    }
+    bool supportsKvSnapshot(const LlmHeader *header) const override {
+        return header->magic == LLM_MAGIC_DSV41;
+    }
     bool hasDraftBlock(const LlmHeader *header) const override {
         const Dsv41LlmHeader *h = (const Dsv41LlmHeader *)header;
         return h->magic == LLM_MAGIC_DSV41 && h->hasDspark && h->specDraft > 0u;
