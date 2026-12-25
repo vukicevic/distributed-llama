@@ -40,6 +40,7 @@ for w in $WORKERS; do
   P=$((P+1))
   if [ "$m" = "0" ]; then PIN="0-19"; else PIN="22-41"; fi
   nohup srun --overlap --jobid=$J -w hpc-$h --export=ALL,DLLAMA_PIN=$PIN \
+    sh -c 'renice -n -10 -p $$ >/dev/null 2>&1 || true; exec "$@"' _ \
     numactl --physcpubind=$PIN --membind=$m \
     $BIN_DIR/dllama worker --port $P --nthreads $t \
     > /tmp/dsv41_w_${h}_${m}.log 2>&1 < /dev/null &
@@ -49,6 +50,7 @@ done
 sleep 3
 echo "Started 7 workers:$W"
 nohup srun --overlap --jobid=$J -w hpc-a --export=ALL,DLLAMA_PIN=0-19 \
+  sh -c 'renice -n -10 -p $$ >/dev/null 2>&1 || true; exec "$@"' _ \
   numactl --physcpubind=0-19 --membind=0 \
   $BIN_DIR/dllama-api \
   --model $M/dllama_model_dsv41_flash_mxfp4_q80.m \

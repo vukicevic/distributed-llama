@@ -13,6 +13,8 @@ run_node() {
     fi
 }
 
+PIN_IRQS_CMD='for line in $(grep -E "ens3f0|cluster0" /proc/interrupts | awk "{gsub(\":\",\"\",\$1); print \$1 \":\" \$NF}"); do irq=${line%%:*}; q=${line##*:}; [ -w "/proc/irq/$irq/smp_affinity_list" ] || continue; if [[ "$q" == *-15 ]]; then echo 20 > "/proc/irq/$irq/smp_affinity_list" 2>/dev/null || true; else echo 20-21 > "/proc/irq/$irq/smp_affinity_list" 2>/dev/null || true; fi; done'
+
 if [ "$MODE" = "off" ] || [ "$MODE" = "--off" ]; then
     echo "Restoring standard TCP config (MTU 9000, 63 queues, rx-usecs 1)..."
     for entry in "local:ens3f0:10.10.0.1" "192.168.88.111:cluster0:10.10.0.2" "192.168.88.121:cluster0:10.10.0.3" "192.168.88.131:cluster0:10.10.0.4"; do
@@ -23,7 +25,8 @@ if [ "$MODE" = "off" ] || [ "$MODE" = "--off" ]; then
             ethtool -X $dev default 2>/dev/null || true; \
             ethtool -L $dev combined 63 2>/dev/null || true; \
             ethtool -C $dev rx-usecs 1 2>/dev/null || true; \
-            ip link set $dev mtu 9000"
+            ip link set $dev mtu 9000; \
+            $PIN_IRQS_CMD"
     done
     echo "Done."
     exit 0
@@ -40,7 +43,7 @@ for ip in 192.168.88.111 192.168.88.121 192.168.88.131; do
     sudo -n ssh $SSH_OPTS root@$ip "chmod 755 /usr/local/bin/dllama && setcap cap_net_raw,cap_net_admin,cap_bpf,cap_perfmon,cap_ipc_lock=ep /usr/local/bin/dllama"
 done
 
-echo "Configuring ixgbe: queues 0..14 for Linux TCP/NFS, dedicated queue 15 for AF_XDP UDP:19998 (MTU 3000, rx-usecs 0)..."
+echo "Configuring ixgbe: queues 0..14 for Linux TCP/NFS, dedicated queue 15 for AF_XDP UDP:19998 (MTU 3000, rx-usecs 0, IRQs pinned to 20-21)..."
 for entry in "local:ens3f0:10.10.0.1" "192.168.88.111:cluster0:10.10.0.2" "192.168.88.121:cluster0:10.10.0.3" "192.168.88.131:cluster0:10.10.0.4"; do
     IFS=: read ip dev cip <<< "$entry"
     run_node "$ip" "ip link set $dev xdp off 2>/dev/null || true; \
@@ -51,7 +54,8 @@ for entry in "local:ens3f0:10.10.0.1" "192.168.88.111:cluster0:10.10.0.2" "192.1
         ethtool -K $dev ntuple on && \
         ethtool -N $dev flow-type udp4 dst-ip $cip dst-port 19998 action 15 >/dev/null && \
         ethtool -A $dev rx off tx off 2>/dev/null || true; \
-        ethtool -C $dev rx-usecs 0 2>/dev/null || true"
+        ethtool -C $dev rx-usecs 0 2>/dev/null || true; \
+        $PIN_IRQS_CMD"
 done
 sleep 3
 echo "AF_XDP dedicated-queue-15 setup complete. Launch with: DLLAMA_XDP_IFACE=auto bash scripts/launch-dsv41-cluster.sh"
