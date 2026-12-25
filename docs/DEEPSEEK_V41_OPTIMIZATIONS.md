@@ -12,7 +12,7 @@ This document summarizes the architecture, optimizations, tuning knobs, and meas
 | Memory | 4-ch DDR4-2133 per socket (~68.3 GB/s peak, ~50 GB/s realizable) |
 | Interconnect | 10GbE TCP (`10.10.0.1–4`) + intra-host POSIX SHM between NUMA sockets 0 & 1 |
 | Model Footprint | ~298 GB main (`MXFP4` experts, `Q8_0` → on-the-fly `Q4_0` dense), 66 MB DSA sideband, 7.9 GB DSpark draft, 6-socket split in-RAM Engram |
-| Single-Row (`rows=1`) Floor | ~1.57 GB/socket DRAM read (~31.4 ms) + 80 AllReduce barriers (~11 ms) ≈ **42.4 ms floor** vs **44.0 ms measured (~96% roofline)** |
+| Single-Row (`rows=1`) Floor | ~1.57 GB/socket DRAM read (~31.4 ms) + 80 AllReduce barriers (~10.5 ms) ≈ **41.9 ms measured (~98% roofline)** |
 
 ---
 
@@ -21,7 +21,8 @@ This document summarizes the architecture, optimizations, tuning knobs, and meas
 ### A. Parallel Weight Loading & Memory Layout
 * **Parallelized Streaming & Repacking (`aa019a5`, `fadfd91`, `c08a222`):** 4-thread `pread` + `MADV_SEQUENTIAL`, double-buffered 16-thread AVX2 repacking (`Q40x8`, `Q80x8`, `MXFP4x8`), parallel multi-socket weight sends, and once-per-host SHM broadcast relay (cuts cold 40L load to ~5.5–6 min).
 * **Split In-RAM Engram (`db46001`, `048a7fc`, `6b046e1`):** Distributes Engram embedding tables across 6 sockets in RAM (`DLLAMA_ENGRAM_RAM=1,4,5,1,4,5`) backed by 2 MB THP (`MADV_HUGEPAGE`), synced via `SYNC_FROM_NODE` with batch token indices in `LlmControlPacket`.
-* **2 MB Hugepages (`nn-cpu.cpp`):** 2 MB-aligned `mmap` + `madvise(MADV_HUGEPAGE)` slab arena backs >99% of model RAM (`~40.2 / 40.6 GB` `AnonHugePages` per socket), with opt-in local-NUMA-guarded `1 GB` HugeTLB slabs (`DLLAMA_HUGEPAGE_1GB=1`, `d172bc4`) that gracefully spill any remainder to 2 MB THP.
+* **1 GB HugeTLB + 2 MB THP Arena (`nn-cpu.cpp`, `d172bc4`):** Local-NUMA-guarded `1 GB` HugeTLB slab allocation (`DLLAMA_HUGEPAGE_1GB=1`) backed by `324 × 1 GB` boot-time `hugetlb_cma` pages across all 8 sockets (`41+41` on `hpc-a/c`, `40+40` on `hpc-b/d`), eagerly touched per slab and spilling any remainder cleanly to 2 MB-aligned THP (`MADV_HUGEPAGE`).
+* **FP16 KV & DSA Indexer Caches (`694b500`):** Stores `swa_kv_cache`, `dspark_kv_cache`, `dsa_comp_kv_cache`, and `dsa_idx_k_cache` in native IEEE-754 FP16 (`F_16`) using Broadwell-EP hardware F16C (`_mm256_cvtph_ps` / `_mm256_cvtps_ph`). Cuts per-socket `RequiredMemory` at 256K context by **811 MB/socket** (`39,969 → 39,158 MB`, **-6.5 GB** cluster-wide), halves DRAM traffic for long-context KV and DSA indexing, halves 8-slot LRU KV RAM & switch time, and fits more hot weights into 1 GB hugepages.
 
 ### B. Compute Kernels & On-the-Fly Quantization
 * **Register-Tiled AVX2 `MultiPre` (`ddc97cb`, `2f3b8aa`):** Templated `MultiPre<M>` (`Q40x8`, `Q80x8`, `MXFP4x8`) for batched verification and L2-chunked `batch=32` prefill; `M=1` dispatches to 2×8 interleaved `Core` kernels (`426171d`).
@@ -30,7 +31,8 @@ This document summarizes the architecture, optimizations, tuning knobs, and meas
   * 4-op MoE `W13` fusion + tail-folded shared gate.
   * Expert-outer / block-inner fused `[block_wo_b, cast, SYNC]` and `[block_moe_w2, block_sh_w2, moe_sum, sh_add, cast, SYNC]` eliminating ~80 MB/fwd intermediate DRAM traffic and 240 barriers/fwd.
   * Vectorized AVX2 clamped SwiGLU + direct-from-YMM `Q8_0` quantization (`dsv4SwigluClampQuant32_avx2`) and AVX2 softmax `exp`.
-  * MQA multi-head KV tiling (`dsv4SwaDsaMultiHeadCore<H>`, `H=8/4/2/1`) so each KV vector loads once into L1 across 8 Q heads.
+  * **Split-KV `H=8` MQA Flash-Attention (`581226f`, `694b500`):** Splits the active KV window across all 20 threads while keeping all 8 local Q-heads together (`H=8`, `estKv >= 64`) for every decode batch (`rows=1..16`, both linear and `isTree` mini-tree steps), reading each FP16 KV vector once instead of 8×.
+  * **8-Head AVX2 Batch-Shared DSA Indexer (`581226f`, `694b500`):** Splits compressed positions `t` across all 20 threads so each FP16 `idxKCache[t]` vector is loaded once across all `batchSize` rows and scored against 8 Q-heads via AVX2 FMA with `thread_local` scratch.
   * Zero-allocation AVX2 `dsv4HcPostForward_Q80_F32`, stack-allocated MoE/DSpark scratch buffers, and zero-alloc stable insertion sort (eliminating 1,600 contending `std::stable_sort` heap allocations/fwd).
   * Compiler LTO & safe fast-math flags (`-flto=auto -fno-math-errno -fno-trapping-math`).
 
@@ -62,7 +64,7 @@ This document summarizes the architecture, optimizations, tuning knobs, and meas
   net.core.busy_read = 50
   ```
 * **CPU Governor & C-States (`/etc/systemd/system/hpc-perf-tune.service`):** Sets `scaling_governor = performance` and disables deep C-states (`C3` & `C6`, leaving `POLL`/`C1`/`C1E`) across all 4 nodes.
-* **RAPL Power Limits:** Restored factory `150 W` steady / `180 W` short-term limits on `hpc-b` and `hpc-d` (removed 125 W cap that created AllReduce straggler latency).
+* **RAPL Power Limits & Warewulf Parity:** All 4 nodes run identical Ubuntu 26.04 (`linux-image-7.0.0-56-generic`), factory `150 W` steady / `180 W` short-term RAPL limits (`powercap` overlay detached from `hpc-b`/`hpc-d`), baked TCP sysctls + `hpc-perf-tune.service` in the Warewulf `cluster` overlay, and `hugetlb_cma=84G` (`hpc-a/c`) / `80G` (`hpc-b/d`) kernel args.
 
 ### G. Observability & Chat Template
 * **Official DeepSeek-V4.1 Chat Template & API (`f97b1bc`, `265155a`):** Supports BOS, `reasoning_effort` (`none` / `low` / `medium` / `high`), `top_p`, and per-request RNG seeding.
@@ -70,18 +72,29 @@ This document summarizes the architecture, optimizations, tuning knobs, and meas
 
 ---
 
-## 3. Benchmark Summary (40L 128K Live Cluster)
+## 3. Benchmark Summary (40L 256K Live Cluster)
 
-### Per-Row Forward Latency Progression
-| Batch Rows (`k+1`) | Early Baseline | After Opts 1–5 + Sysctl (`426171d`) | Final (Uncapped `b/d` + Perf Gov + No C3/C6 + `SO_BUSY_POLL`, `8a55f1b`) |
+### Short-Context (`<512` tok) Per-Row Forward Latency Progression
+| Batch Rows (`k+1`) | Early Baseline | Uncapped `b/d` + Sysctl (`8a55f1b`) | All-8-Socket 1 GB HugeTLB (`d172bc4`) | + Split-KV & FP16 KV/DSA (`694b500`) |
+|---|---:|---:|---:|---:|
+| `rows=1` (`k=0`) | 60.1 ms | 44.0 ms | **41.9 ms** | **41.9 ms** (-30.3%) |
+| `rows=2` (`k=1`) | 76.2 ms | 57.1 ms | **56.6 ms** | **57.5 ms** (-24.5%) |
+| `rows=3` (`k=2`) | 91.8 ms | 70.7 ms | 69.5 ms | **65.9 ms** (-28.2%) |
+| `rows=4` (`k=3`) | 106.4 ms | 82.3 ms | 82.2 ms | **77.2 ms** (-27.4%) |
+| `rows=5` (`k=4`) | 118.9 ms | 90.7 ms | **89.2 ms** | **89.9 ms** (-24.4%) |
+| `rows=6` (`k=5`) | 131.5 ms | 106.1 ms | 102.1 ms | **101.9 ms** (-22.5%) |
+| `rows=9` (`k=8`) | — | 143.4 ms | 142.4 ms | **138.7 ms** |
+
+### Long-Context (`3,545–4,150` tok) Latency & Multi-Turn KV Reuse
+| Metric | Pre-Opt F32 (`2.7K–3.5K`) | F32 + Split-KV & 8H Idx (`581226f`) | **FP16 KV/DSA + Split-KV (`694b500`)** |
 |---|---:|---:|---:|
-| `rows=1` (`k=0`) | 60.1 ms | 43.7–46.4 ms | **44.0 ms** (-26.8%) |
-| `rows=2` (`k=1`) | 76.2 ms | 57.3–57.7 ms | **57.1 ms** (-25.1%) |
-| `rows=3` (`k=2`) | 91.8 ms | 70.8–71.8 ms | **70.7 ms** (-23.0%) |
-| `rows=4` (`k=3`) | 106.4 ms | 82.3–84.1 ms | **82.3 ms** (-22.7%) |
-| `rows=5` (`k=4`) | 118.9 ms | 91.0–93.5 ms | **90.7 ms** (-23.7%) |
-| `rows=6` (`k=5`) | 131.5 ms | 105.9–113.7 ms | **106.1 ms** (-19.3%) |
-| `rows=9` (`k=8`) | — | 153.6 ms | **143.4 ms** |
+| `rows=1` (`k=0`) | 52.4 ms | 49.5 ms | **48.8 ms** (-6.9%) |
+| `rows=2` (`k=1`) | — | 66.4 ms | **65.7 ms** |
+| `rows=3` (`isTree`/`k=2`) | 81.4 ms | **78.7 ms** | **78.9 ms** (-3.1%) |
+| `rows=4` (`k=3`) | 94.7 ms | **91.1 ms** | **91.5 ms** (-3.4%) |
+| `3,545`-tok Prefill | — | 65.9 tok/s | **67.1 tok/s** |
+| `3,865`-tok Live KV Hit (Code) | — | 29.64 tok/s (`0.82s` TTFT) | **30.50 tok/s (`0.81s` TTFT)** |
+| `RequiredMemory` (256K ctx) | 39,969 MB/socket | 39,969 MB/socket | **39,158 MB/socket (-811 MB)** |
 
 ### Decode & Prefill Throughput
 | Workload | Throughput | Notes |
