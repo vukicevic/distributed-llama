@@ -97,7 +97,7 @@ int main(int argc, char **argv) {
             BenchHeader hdr{};
             net->read(0u, &hdr, sizeof(hdr));
             if (hdr.batchSize == 0u) break;
-            nnSetAllReduceMode((int)hdr.mode, 1u);
+            nnSetXdpOverride(hdr.mode == 3u ? 1 : 0); nnSetAllReduceMode(hdr.mode == 3u ? 0 : (int)hdr.mode, 1u);
             fillNodeSlice(pipe, nodeIndex, hdr.batchSize, batchBytes, sliceBytes);
             runSyncIters(net.get(), nodeIndex, pipe, batchBytes, hdr.batchSize, hdr.warmup);
             fillNodeSlice(pipe, nodeIndex, hdr.batchSize, batchBytes, sliceBytes);
@@ -131,22 +131,23 @@ int main(int argc, char **argv) {
     }
 
     const NnUint batches[] = { 1u, 4u, 8u, 16u, 24u, 32u, 48u, 64u };
-    const char *modeNames[] = { "0:all2all(1RTT,3M)", "1:bfly2(2RTT,2M) ", "2:raben4(4RTT,1.5M)" };
+    const NnUint nModes = net->xdpActive ? 4u : 3u;
+    const char *modeNames[] = { "0:all2all(TCP)", "1:bfly2(TCP)  ", "2:raben4(TCP) ", "3:AF_XDP(ZC)  " };
     std::vector<NnByte> pipe(64u * batchBytes);
 
-    printf("\n%-5s | %-19s | %-19s | %-19s | %s\n", "rows", modeNames[0], modeNames[1], modeNames[2], "maxDiff(1 vs 0, 2 vs 0)");
-    printf("------+---------------------+---------------------+---------------------+------------------------\n");
+    printf("\n%-5s | %-16s | %-16s | %-16s | %-16s | %s\n", "rows", modeNames[0], modeNames[1], modeNames[2], modeNames[3], "maxDiff");
+    printf("------+------------------+------------------+------------------+------------------+------------------\n");
 
     for (NnUint batchSize : batches) {
         const NnUint iters = (batchSize <= 8u) ? 400u : 240u; // report ms per 80 barriers (1 full 40L forward!)
         const NnUint warmup = 40u;
-        double ms80[3] = {0, 0, 0};
-        std::vector<float> refRow, m1Row, m2Row;
+        double ms80[4] = {0, 0, 0, 0};
+        std::vector<float> refRow, m1Row, m2Row, m3Row;
 
-        for (NnUint mode = 0u; mode < 3u; mode++) {
+        for (NnUint mode = 0u; mode < nModes; mode++) {
             BenchHeader hdr{ mode, batchSize, iters, warmup };
             for (NnUint s = 0u; s < nWorkers; s++) net->write(s, &hdr, sizeof(hdr));
-            nnSetAllReduceMode((int)mode, 1u);
+            nnSetXdpOverride(mode == 3u ? 1 : 0); nnSetAllReduceMode(mode == 3u ? 0 : (int)mode, 1u);
             fillNodeSlice(pipe, 0u, batchSize, batchBytes, sliceBytes);
             runSyncIters(net.get(), 0u, pipe, batchBytes, batchSize, warmup);
             fillNodeSlice(pipe, 0u, batchSize, batchBytes, sliceBytes);
@@ -164,17 +165,20 @@ int main(int argc, char **argv) {
             runSyncIters(net.get(), 0u, pipe, batchBytes, batchSize, 1u);
             if (mode == 0u) dequantRow((const NnBlockQ80 *)pipe.data(), refRow);
             else if (mode == 1u) dequantRow((const NnBlockQ80 *)pipe.data(), m1Row);
-            else dequantRow((const NnBlockQ80 *)pipe.data(), m2Row);
+            else if (mode == 2u) dequantRow((const NnBlockQ80 *)pipe.data(), m2Row);
+            else dequantRow((const NnBlockQ80 *)pipe.data(), m3Row);
         }
 
-        float diff1 = 0.0f, diff2 = 0.0f;
+        float diff1 = 0.0f, diff2 = 0.0f, diff3 = 0.0f;
         for (NnUint i = 0u; i < DIM; i++) {
             diff1 = std::max(diff1, std::fabs(m1Row[i] - refRow[i]));
             diff2 = std::max(diff2, std::fabs(m2Row[i] - refRow[i]));
+            if (nModes == 4u) diff3 = std::max(diff3, std::fabs(m3Row[i] - refRow[i]));
         }
-        double rms0 = 0.0; for (NnUint i = 0; i < DIM; i++) rms0 += refRow[i] * refRow[i]; rms0 = std::sqrt(rms0 / DIM);
-        printf("%-5u | %7.2f ms/80b      | %7.2f ms/80b      | %7.2f ms/80b      | %.4f, %.4f (rms=%.3f)\n",
-            batchSize, ms80[0], ms80[1], ms80[2], diff1, diff2, rms0);
+        if (nModes == 4u)
+            printf("%-5u | %6.2f ms/80b    | %6.2f ms/80b    | %6.2f ms/80b    | %6.2f ms/80b    | xdp=%.4f bfly=%.4f\n", batchSize, ms80[0], ms80[1], ms80[2], ms80[3], diff3, diff1);
+        else
+            printf("%-5u | %6.2f ms/80b    | %6.2f ms/80b    | %6.2f ms/80b    |      n/a         | bfly=%.4f\n", batchSize, ms80[0], ms80[1], ms80[2], diff1);
         fflush(stdout);
     }
 

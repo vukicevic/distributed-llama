@@ -68,6 +68,7 @@ struct NnSocketIo {
 
 struct NnShmLink;
 struct NnShmBoard;
+class NnXdpTransport;
 
 class NnNetwork {
 private:
@@ -75,6 +76,7 @@ private:
     NnShmLink **shmLinks; // per socket: shared-memory channel to a peer on the same machine, or nullptr
     void upgradeToShm(const std::vector<bool> &isCreator, bool isRoot, NnUint myNodeIndex);
     void initPairedReduce(NnUint myNodeIndex);
+    void initPairedXdp(NnUint myNodeIndex);
     NnSize *sentBytes;
     NnSize *recvBytes;
 
@@ -107,6 +109,9 @@ public:
     std::atomic<NnUint> pairBarCount;
     std::atomic<NnUint> pairBarGen;
     void pairBarrier(NnUint nActive);
+    NnXdpTransport *xdpTransport;
+    bool xdpActive;
+    const NnByte *xdpHostPtrs[16];
     std::vector<NnByte> pairLowRecvBuf;
     std::vector<NnByte> pairHostBuf;
     // Persistent async comm pool for split-half compute-communication overlap
@@ -229,5 +234,6 @@ private:
 bool logitsArgmaxEnabled();
 NnUint logitsTopKCount();
 void nnSetAllReduceMode(int mode, NnUint minBatch);
+void nnSetXdpOverride(int mode);
 
 #endif

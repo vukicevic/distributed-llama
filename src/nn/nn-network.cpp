@@ -21,6 +21,7 @@ typedef SSIZE_T ssize_t;
 #include <netdb.h>  // for getaddrinfo
 #endif
 #include "nn-network.hpp"
+#include "nn-xdp.hpp"
 #include "nn-cpu-ops.hpp"
 #include "nn-quants.hpp"
 #include <cassert>
@@ -279,6 +280,9 @@ static inline void setBusyPoll(int socket) {
         usec = std::atoi(env);
     if (usec > 0)
         setsockopt(socket, SOL_SOCKET, SO_BUSY_POLL, &usec, sizeof(usec));
+    int sockBuf = 4 * 1024 * 1024;
+    setsockopt(socket, SOL_SOCKET, SO_SNDBUF, &sockBuf, sizeof(sockBuf));
+    setsockopt(socket, SOL_SOCKET, SO_RCVBUF, &sockBuf, sizeof(sockBuf));
 #else
     (void)socket;
 #endif
@@ -894,6 +898,94 @@ void NnNetwork::initPairedReduce(NnUint myNodeIndex) {
     }
     if (myNodeIndex == 0u)
         printf("⭕ Paired host-reduce v2: %u hosts x 2 sockets (NUMA-0 NIC leader, 4x less NIC traffic)\n", nHosts);
+    initPairedXdp(myNodeIndex);
+}
+
+void NnNetwork::initPairedXdp(NnUint myNodeIndex) {
+#if defined(__linux__)
+    xdpActive = false;
+    if (!pairedReduce || pairIsHigh) return;
+    const NnUint nHosts = (NnUint)pairHostLow.size();
+    if (nHosts < 2u || nHosts > NnXdpTransport::MAX_HOSTS || pairRemoteSocks.empty()) return;
+
+    const char *envIface = std::getenv("DLLAMA_XDP_IFACE");
+    std::string myIfname;
+    NnXdpPeerMeta myMeta{};
+    NnXdpTransport::detectLocalMeta(envIface, sockets[pairRemoteSocks[0]], myIfname, myMeta);
+
+    std::vector<NnXdpPeerMeta> allMeta(nHosts);
+    allMeta[pairMyHostIdx] = myMeta;
+    for (NnUint r = 0u; r < pairRemoteSocks.size(); r++)
+        writeSocket(sockets[pairRemoteSocks[r]], &myMeta, sizeof(myMeta));
+    for (NnUint r = 0u; r < pairRemoteSocks.size(); r++)
+        readSocket(sockets[pairRemoteSocks[r]], &allMeta[pairRemoteHostIdx[r]], sizeof(NnXdpPeerMeta));
+
+    uint16_t commonMaxPay = 0xFFFFu;
+    for (NnUint h = 0u; h < nHosts; h++) {
+        if (!allMeta[h].enabled) return;
+        if (allMeta[h].maxPayload < commonMaxPay) commonMaxPay = allMeta[h].maxPayload;
+    }
+
+    uint16_t xdpPort = 19998u;
+    if (const char *ep = std::getenv("DLLAMA_XDP_PORT")) {
+        int pv = std::atoi(ep);
+        if (pv > 1024 && pv < 65535) xdpPort = (uint16_t)pv;
+    }
+    uint32_t xdpQueue = 0u;
+    if (const char *eq = std::getenv("DLLAMA_XDP_QUEUE")) {
+        int qv = std::atoi(eq);
+        if (qv >= 0 && qv < 64) xdpQueue = (uint32_t)qv;
+    }
+
+    NnXdpTransport *tr = new NnXdpTransport();
+    uint8_t myOk = tr->init(myIfname, (uint16_t)pairMyHostIdx, (uint16_t)nHosts, allMeta.data(), commonMaxPay, xdpPort, xdpQueue) ? 1u : 0u;
+
+    // TCP barrier ensures ALL hosts have finished XDP attach + bind + link-up before sending any XDP frames!
+    uint8_t allOk = myOk;
+    for (NnUint r = 0u; r < pairRemoteSocks.size(); r++)
+        writeSocket(sockets[pairRemoteSocks[r]], &myOk, sizeof(myOk));
+    for (NnUint r = 0u; r < pairRemoteSocks.size(); r++) {
+        uint8_t peerOk = 0u;
+        readSocket(sockets[pairRemoteSocks[r]], &peerOk, sizeof(peerOk));
+        allOk &= peerOk;
+    }
+
+    if (!allOk) {
+        delete tr;
+        if (myNodeIndex == 0u) printf("⚠️ AF_XDP init failed on at least one host; falling back to TCP\n");
+        return;
+    }
+
+    // 2-round live XDP self-test barrier (3s timeout) + TCP confirm
+    uint8_t dummy[64];
+    std::memset(dummy, (int)(pairMyHostIdx + 1u), sizeof(dummy));
+    const uint8_t *ptrs[NnXdpTransport::MAX_HOSTS];
+    uint8_t testOk = (tr->exchangeAll2All(dummy, sizeof(dummy), ptrs, 3000) &&
+                      tr->exchangeAll2All(dummy, sizeof(dummy), ptrs, 3000)) ? 1u : 0u;
+    uint8_t allTestOk = testOk;
+    for (NnUint r = 0u; r < pairRemoteSocks.size(); r++)
+        writeSocket(sockets[pairRemoteSocks[r]], &testOk, sizeof(testOk));
+    for (NnUint r = 0u; r < pairRemoteSocks.size(); r++) {
+        uint8_t pOk = 0u;
+        readSocket(sockets[pairRemoteSocks[r]], &pOk, sizeof(pOk));
+        allTestOk &= pOk;
+    }
+    if (!allTestOk) {
+        delete tr;
+        if (myNodeIndex == 0u) printf("⚠️ AF_XDP self-test failed; falling back to TCP\n");
+        return;
+    }
+
+    xdpTransport = tr;
+    xdpActive = true;
+    if (myNodeIndex == 0u) {
+        printf("⚡ AF_XDP ZEROCOPY active on %s (%u hosts, UDP:%u, maxPay=%u B, Z_SYNC fast path)\n",
+            myIfname.c_str(), nHosts, (unsigned)xdpPort, (unsigned)commonMaxPay);
+        fflush(stdout);
+    }
+#else
+    (void)myNodeIndex;
+#endif
 }
 
 // workers learn the root's decision the first time they sync
@@ -934,6 +1026,8 @@ NnNetwork::NnNetwork(std::vector<NnSocket> *sockets) {
     this->pairPhase3Ready.store(0u);
     this->pairBarCount.store(0u);
     this->pairBarGen.store(0u);
+    this->xdpTransport = nullptr;
+    this->xdpActive = false;
     this->asyncCommInited = false;
     this->asyncCommShutdown = false;
     this->asyncCommNThreads = 0u;
@@ -944,6 +1038,11 @@ NnNetwork::NnNetwork(std::vector<NnSocket> *sockets) {
 }
 
 NnNetwork::~NnNetwork() {
+    if (xdpTransport != nullptr) {
+        delete xdpTransport;
+        xdpTransport = nullptr;
+        xdpActive = false;
+    }
     if (asyncCommInited) {
         {
             std::lock_guard<std::mutex> lk(asyncMutex);
@@ -1557,9 +1656,15 @@ static inline void q80AddNBlocks(NnBlockQ80 *dst, const NnBlockQ80 *const *srcs,
 static std::atomic<int> gAllReduceModeOverride(-1);
 static std::atomic<NnUint> gButterflyMinBatchOverride(0u);
 
+static std::atomic<int> gXdpOverride(-1);
+
 void nnSetAllReduceMode(int mode, NnUint minBatch) {
     gAllReduceModeOverride.store(mode, std::memory_order_release);
     gButterflyMinBatchOverride.store(minBatch, std::memory_order_release);
+}
+
+void nnSetXdpOverride(int mode) {
+    gXdpOverride.store(mode, std::memory_order_release);
 }
 
 static int getAllReduceMode(NnUint batchSize, NnUint nHosts, NnUint totalBlk) {
@@ -1584,7 +1689,7 @@ static int getAllReduceMode(NnUint batchSize, NnUint nHosts, NnUint totalBlk) {
     }();
     static const NnUint envMinBatch = []() -> NnUint {
         const char *v = std::getenv("DLLAMA_BUTTERFLY_MIN_BATCH");
-        return (v != nullptr && v[0] != 0) ? (NnUint)std::atoi(v) : 24u;
+        return (v != nullptr && v[0] != 0) ? (NnUint)std::atoi(v) : 16u;
     }();
     return (envMode > 0 && batchSize >= envMinBatch) ? envMode : 0;
 }
@@ -1718,6 +1823,57 @@ void NnNetwork::syncNodeSlicesPairedReduceSub(NnUint nodeIndex, NnUint nNodes, N
             pairPhase1Ready.store(1u, std::memory_order_release);
         }
     }
+
+#if defined(__linux__)
+    // AF_XDP XDP_ZEROCOPY fast path (opt-in via DLLAMA_XDP_IFACE)
+    const int xdpOv = gXdpOverride.load(std::memory_order_acquire);
+    static const NnUint xdpMaxBatch = []() -> NnUint {
+        const char *v = std::getenv("DLLAMA_XDP_MAX_BATCH");
+        return (v != nullptr && v[0] != 0) ? (NnUint)std::atoi(v) : 15u;
+    }();
+    const bool xdpBatchOk = (xdpOv == 1) || (xdpMaxBatch == 0u) || (batchSize <= xdpMaxBatch);
+    const bool useXdp = do4to1 && xdpActive && xdpTransport != nullptr && (xdpOv != 0) && xdpBatchOk && xdpTransport->canHandle(msgBytes);
+    if (useXdp) {
+        const bool stats = syncStatsEnabled();
+        if (threadIndex == 0u) {
+            const unsigned long long t0 = stats ? syncNowNs() : 0u;
+            xdpTransport->exchangeAll2All(myHostDst, (uint32_t)msgBytes, xdpHostPtrs, 0);
+            const unsigned long long dt = stats ? (syncNowNs() - t0) : 0u;
+            for (NnUint r = 0u; r < nRemote; r++) {
+                const NnUint sock = pairRemoteSocks[r];
+                sentBytes[sock] += msgBytes;
+                recvBytes[sock] += msgBytes;
+                if (stats) {
+                    gSyncWaitNs[sock] += dt;
+                    gSyncCount[sock] += 1u;
+                }
+            }
+        }
+        pairBarrier(nActive);
+        if (threadIndex == 0u)
+            pairPhase1Ready.store(0u, std::memory_order_relaxed);
+        const NnBlockQ80 *hostPtrs[16];
+        for (NnUint h = 0u; h < nHosts; h++)
+            hostPtrs[h] = (const NnBlockQ80 *)xdpHostPtrs[h];
+        if (kEnd > kStart) {
+            const NnBlockQ80 *subPtrs[16];
+            for (NnUint h = 0u; h < nHosts; h++)
+                subPtrs[h] = hostPtrs[h] + kStart;
+            q80AddNBlocks((NnBlockQ80 *)pairLowRecvBuf.data() + kStart, subPtrs, nHosts, kEnd - kStart);
+        }
+        pairBarrier(nActive);
+        if (threadIndex != 0u) return;
+        shmWrite(localShm, pairLowRecvBuf.data(), msgBytes);
+        for (NnUint b = 0u; b < batchSize; b++) {
+            std::memcpy(&pipe[(NnSize)b * batchBytes + subOff], &pairLowRecvBuf[(NnSize)b * subBytes], subBytes);
+            for (NnUint sl = 1u; sl < nNodes; sl++) {
+                NnBlockQ80 *dstZ = (NnBlockQ80 *)&pipe[(NnSize)b * batchBytes + (NnSize)sl * sliceBytes + subOff];
+                for (NnUint j = 0u; j < blockCount; j++) dstZ[j].d = 0;
+            }
+        }
+        return;
+    }
+#endif
 
     // Select AllReduce topology:
     //   0 = 1-step all-to-all (best for small latency-bound batches)
@@ -2037,18 +2193,23 @@ static void syncNodeSlicesBatched(NnNetwork *network, NnUint nodeIndex, NnUint n
     std::vector<NnSocketIo> iosHeap;
     NnSocketIo *ios = iosStack;
     if (nSocketsPerThread > 16u) { iosHeap.resize(nSocketsPerThread); ios = iosHeap.data(); }
-    for (NnUint i = 0; i < nSocketsPerThread; i++) {
-        ios[i].socketIndex = threadIndex + i * nThreads;
-        ios[i].data = sendBuf.data();
-        ios[i].size = msgBytes;
+    // Chunked interleaved send/recv (<= 64 KB per step) prevents TCP full-buffer deadlock at any MTU
+    const NnSize chunk = 65536u;
+    for (NnSize off = 0u; off < msgBytes; off += chunk) {
+        const NnSize len = std::min(chunk, msgBytes - off);
+        for (NnUint i = 0; i < nSocketsPerThread; i++) {
+            ios[i].socketIndex = threadIndex + i * nThreads;
+            ios[i].data = sendBuf.data() + off;
+            ios[i].size = len;
+        }
+        network->writeMany(nSocketsPerThread, &ios[0]);
+        for (NnUint i = 0; i < nSocketsPerThread; i++) {
+            ios[i].socketIndex = threadIndex + i * nThreads;
+            ios[i].data = &recvBuf[i * msgBytes + off];
+            ios[i].size = len;
+        }
+        network->readMany(nSocketsPerThread, &ios[0]);
     }
-    network->writeMany(nSocketsPerThread, &ios[0]);
-    for (NnUint i = 0; i < nSocketsPerThread; i++) {
-        ios[i].socketIndex = threadIndex + i * nThreads;
-        ios[i].data = &recvBuf[i * msgBytes];
-        ios[i].size = msgBytes;
-    }
-    network->readMany(nSocketsPerThread, &ios[0]);
     for (NnUint i = 0; i < nSocketsPerThread; i++) {
         const NnUint socketIndex = threadIndex + i * nThreads;
         const NnUint sliceIndex = socketIndex >= nodeIndex ? socketIndex + 1 : socketIndex;

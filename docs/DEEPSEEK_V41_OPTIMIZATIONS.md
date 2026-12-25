@@ -39,7 +39,9 @@ This document summarizes the architecture, optimizations, tuning knobs, and meas
 ### C. Distributed Network & Synchronization
 * **2-Level Paired Host-Reduce (`27ed266`, `ddad155`, `426171d`):** Socket-1 workers reduce into local NUMA-0 leader over POSIX SHM first (4× less 10GbE NIC traffic), with parallel 3-thread 4-to-1 `q80AddNBlocks` host reduction.
 * **Compact Logits Sync (`DLLAMA_TOPK_LOGITS=64`):** Workers transmit only top-64 logit pairs instead of the full vocabulary on every decode forward.
-* **Socket Busy-Polling (`8a55f1b`):** Sets `SO_BUSY_POLL` (default 50 µs, configurable via `DLLAMA_BUSY_POLL_US`) alongside `TCP_NODELAY` and `TCP_QUICKACK` on cluster sockets.
+* **Socket Busy-Polling & 4 MB Buffers (`8a55f1b`):** Sets `SO_BUSY_POLL` (default 50 µs, configurable via `DLLAMA_BUSY_POLL_US`), 4 MB `SO_SNDBUF`/`SO_RCVBUF`, `TCP_NODELAY`, `TCP_QUICKACK`, and 64 KB chunked `syncNodeSlicesBatched` to prevent full-buffer TCP deadlocks at any MTU.
+* **Adaptive Butterfly / Rabenseifner AllReduce (`e348c00`):** Automatically switches from 1-step all-to-all (`rows < 16`) to 4-step Rabenseifner Reduce-Scatter + AllGather (`rows >= 16`, `1.5×` wire volume, `-17%` to `-20%` sync time on `batch=32..64`).
+* **Opt-In `AF_XDP` Zero-Copy Fast Path (`src/nn/nn-xdp.hpp`):** Self-contained raw Linux BPF (`BPF_LINK_CREATE` auto-detach) + `AF_XDP` `XDP_ZEROCOPY` + `SO_PREFER_BUSY_POLL` transport for `Z_SYNC` (`DLLAMA_XDP_IFACE=auto`, `DLLAMA_XDP_QUEUE=15`, `DLLAMA_XDP_MAX_BATCH=15`). Dedicated queue `15` via post-bind `ETHTOOL_SRSSH` RSS exclusion + `ETHTOOL_SRXCLSRLINS` Flow Director (`UDP:19998`) keeps queues `0..14` isolated for Linux TCP/NFS/Slurm (`scripts/setup-xdp-cluster.sh on|off`). Cuts 8-socket `rows=1` sync from `9.67 → 4.99 ms` (`-48.6%`, `0.0000` bit-exact diff) and live session `avgSyncMs` from `15.55 → 13.43 ms` (`-13.6%`, `-1.9 to -6.8 ms` on `rows=3..6`).
 * **Opt-In Split-Half Overlap (`DLLAMA_SPLIT_OVERLAP=1`):** Kept opt-in (off by default on Broadwell-EP + 10GbE since doubling 80 → 160 barriers hurts latency on small decode batches).
 
 ### D. Speculative Decoding (`src/spec-drafter.hpp`)
@@ -129,6 +131,9 @@ This document summarizes the architecture, optimizations, tuning knobs, and meas
 | `/tmp/tree_mode.txt` | `force2` | Live mini-tree verification mode (`0`, `auto`, `force2`, `force3`) |
 | `DLLAMA_KV_CACHE_SLOTS` | `8` | Multi-slot LRU KV prefix cache slots (default 8, 1..32) |
 | `DLLAMA_HUGEPAGE_1GB` | `1` | Use local-NUMA 1 GB HugeTLB slabs when available, spilling to 2 MB THP |
+| `DLLAMA_ALLREDUCE_MODE` | `auto` | `auto` (`raben4` for `rows >= 16`), `0` (`all2all`), `1` (`bfly2`), `2` (`raben4`) |
+| `DLLAMA_XDP_IFACE` | *(opt-in)* `auto` | Enable `AF_XDP XDP_ZEROCOPY` fast path for `Z_SYNC` (`rows <= 15`, requires `scripts/setup-xdp-cluster.sh on`) |
+| `DLLAMA_XDP_QUEUE` | `15` | Dedicated RX/TX queue for `AF_XDP` (queues `0..14` stay Linux TCP/NFS) |
 
 ---
 

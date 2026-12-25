@@ -1,12 +1,18 @@
 #!/bin/bash
 set -euo pipefail
 D=/home/nenad/llm/src/distributed-llama
+BIN_DIR="$D"
+if [ -n "${DLLAMA_XDP_IFACE:-}" ] && [ "${DLLAMA_XDP_IFACE}" != "0" ] && [ -x /usr/local/bin/dllama ]; then
+  BIN_DIR=/usr/local/bin
+  export DLLAMA_XDP_IFACE
+  export DLLAMA_XDP_QUEUE="${DLLAMA_XDP_QUEUE:-15}"
+fi
 M=/home/nenad/llm/models
 J=$(squeue -h -n llm-dl -o %i | head -1)
 echo "Using Slurm job $J"
 
 for h in hpc-a hpc-b hpc-c hpc-d; do
-  srun --overlap --jobid=$J -w $h bash -c "pkill -x dllama 2>/dev/null || true; pkill -x dllama-api 2>/dev/null || true"
+  srun --overlap --jobid=$J -w $h bash -c "pkill -x dllama 2>/dev/null || true; pkill -x dllama-api 2>/dev/null || true" < /dev/null
 done
 sleep 2
 
@@ -34,7 +40,7 @@ for w in $WORKERS; do
   P=$((P+1))
   nohup srun --overlap --jobid=$J -w hpc-$h --export=ALL \
     numactl --cpunodebind=$m --membind=$m \
-    $D/dllama worker --port $P --nthreads $t \
+    $BIN_DIR/dllama worker --port $P --nthreads $t \
     > /tmp/dsv41_w_${h}_${m}.log 2>&1 < /dev/null &
   W="$W $(ip $h):$P"
 done
@@ -43,7 +49,7 @@ sleep 3
 echo "Started 7 workers:$W"
 nohup srun --overlap --jobid=$J -w hpc-a --export=ALL \
   numactl --cpunodebind=0 --membind=0 \
-  $D/dllama-api \
+  $BIN_DIR/dllama-api \
   --model $M/dllama_model_dsv41_flash_mxfp4_q80.m \
   --tokenizer $M/dllama_tokenizer_dsv41.t \
   --buffer-float-type q80 \
