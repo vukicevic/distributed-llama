@@ -1416,6 +1416,99 @@ static void testDsaEndToEnd() {
     remove(dsaPath);
 }
 
+
+static void testSwaSplitKvLongContext() {
+    // Directly test Split-KV H=8 MQA (splitK=6 on 20 threads) vs nThreads=1 scalar reference at pos=3000 (win=128 + topK=512 = 640 KV)!
+    const NnUint localHeads = 8u, headDim = 512u, win = 128u, cap = 256u, topK = 512u, seqLen = 4096u;
+    const NnUint batch = 3u;
+    const NnUint nbHead = headDim / Q80_BLOCK_SIZE;
+    std::mt19937 rng(12345);
+    std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+
+    std::vector<float> qBuf(batch * localHeads * headDim);
+    std::vector<float> kvCache(cap * headDim);
+    std::vector<float> compKv(seqLen * headDim);
+    std::vector<int32_t> topk(batch * topK);
+    std::vector<float> sinks(localHeads);
+    for (float &v : qBuf) v = dist(rng);
+    for (float &v : kvCache) v = dist(rng);
+    for (float &v : compKv) v = dist(rng);
+    for (float &v : sinks) v = dist(rng);
+    for (NnUint b = 0u; b < batch; b++)
+        for (NnUint k = 0u; k < topK; k++)
+            topk[b * topK + k] = (int32_t)(k * 5u + b);
+
+    float posArr[4] = { 3000.0f, 3001.0f, 3001.0f, 3001.0f };
+    std::vector<NnBlockQ80> out1(batch * localHeads * nbHead);
+    std::vector<NnBlockQ80> out20(batch * localHeads * nbHead);
+
+    NnDsv4SwaAttOpConfig cfg;
+    std::memset(&cfg, 0, sizeof(cfg));
+    cfg.positionPipeIndex = 0u;
+    cfg.kvCacheBufferIndex = 0u;
+    cfg.localHeads = localHeads;
+    cfg.headDim = headDim;
+    cfg.windowSize = win;
+    cfg.kqScale = 1.0f / std::sqrt((float)headDim);
+    cfg.ropeCacheBufferIndex = ~0u;
+    cfg.rotaryDim = 0u;
+    cfg.rotaryOffset = 0u;
+    cfg.seqLen = seqLen;
+    cfg.ringCapacity = cap;
+    cfg.compressKvBufferIndex = 1u;
+    cfg.compressTopkBufferIndex = 2u;
+    cfg.compressTopK = topK;
+
+    NnByte *pipes[1] = { (NnByte *)posArr };
+    NnByte *bufs[3] = { (NnByte *)kvCache.data(), (NnByte *)compKv.data(), (NnByte *)topk.data() };
+    NnByte *inRows[3], *outRows1[3], *outRows20[3];
+    for (NnUint b = 0u; b < batch; b++) {
+        inRows[b] = (NnByte *)(qBuf.data() + (NnSize)b * localHeads * headDim);
+        outRows1[b] = (NnByte *)(out1.data() + (NnSize)b * localHeads * nbHead);
+        outRows20[b] = (NnByte *)(out20.data() + (NnSize)b * localHeads * nbHead);
+    }
+
+    NnCpuOpForward fn = getCpuOpForward(OP_DSV4_SWA_ATT, getOpQuantType(F_32, F_32, F_Q80));
+    assert(fn != nullptr);
+
+    auto runOp = [&](NnUint nt, NnByte **outRows) {
+        NnCpuOpContext ctx;
+        std::memset(&ctx, 0, sizeof(ctx));
+        ctx.opConfig = &cfg;
+        ctx.pipes = pipes;
+        ctx.buffers = bufs;
+        ctx.weight = (NnByte *)sinks.data();
+        ctx.input = inRows;
+        ctx.output = outRows;
+        ctx.inputSize = size2D(F_32, batch, localHeads * headDim);
+        ctx.outputSize = size2D(F_Q80, batch, localHeads * headDim);
+        if (nt == 1u) {
+            fn(1u, 0u, batch, &ctx);
+        } else {
+            std::vector<std::thread> ths;
+            for (NnUint t = 0u; t < nt; t++)
+                ths.emplace_back([&, t]() { fn(nt, t, batch, &ctx); });
+            for (auto &th : ths) th.join();
+        }
+    };
+
+    runOp(1u, outRows1);
+    runOp(20u, outRows20);
+
+    float maxDiff = 0.0f;
+    for (size_t bi = 0u; bi < out1.size(); bi++) {
+        const float d1 = convertF16toF32Impl(out1[bi].d);
+        const float d2 = convertF16toF32Impl(out20[bi].d);
+        for (int j = 0; j < Q80_BLOCK_SIZE; j++) {
+            float v1 = d1 * (float)out1[bi].qs[j];
+            float v2 = d2 * (float)out20[bi].qs[j];
+            maxDiff = std::max(maxDiff, std::fabs(v1 - v2));
+        }
+    }
+    assert(maxDiff < 2e-3f);
+    printf("[PASS] Split-KV H=8 MQA (isTree, batch=3, 640 KV, 20 threads) vs 1-thread ref (maxQ80Diff=%.2e)\n", maxDiff);
+}
+
 int main() {
     initQuants();
     testModelAndOpRegistry();
@@ -1425,6 +1518,7 @@ int main() {
     testEndToEndSyntheticModel();
     testDsparkEndToEnd();
     testDsaEndToEnd();
+    testSwaSplitKvLongContext();
     if (std::getenv("DSV41_BENCH") != nullptr) benchDsv41Fusions();
     printf("ALL DEEPSEEK-V4.1 TESTS PASSED!\n");
     return 0;

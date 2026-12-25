@@ -1819,6 +1819,11 @@ static void dsv4HcPreNormCastForward_F32_F32_Q80(NnUint nThreads, NnUint threadI
 }
 
 // ---- 3. Fused OP_DSV4_SWA_ATT -> Q80 (+ inline inverse RoPE in L1!) ----
+static NnSpinBarrier gSwaSplitBar;
+static std::vector<float> gSwaSplitMax;
+static std::vector<float> gSwaSplitSum;
+static std::vector<float> gSwaSplitOut;
+
 static void dsv4SwaAttForward_F32_F32_Q80(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
     const NnDsv4SwaAttOpConfig *cfg = (const NnDsv4SwaAttOpConfig *)context->opConfig;
     const float *positions = (const float *)context->pipes[cfg->positionPipeIndex];
@@ -1845,6 +1850,244 @@ static void dsv4SwaAttForward_F32_F32_Q80(NnUint nThreads, NnUint threadIndex, N
                 treeCompVec[k] = it->second.compLat[k].data();
         }
     }
+
+    // Split-KV H=8 MQA Tiled Flash-Attention path for decode batches (rows=1..16, localHeads=8, BOTH linear & isTree!):
+    // Loads every SWA + DSA compressed KV vector ONCE across all 8 Q-heads (8x less KV DRAM traffic!) while utilizing all threads!
+    if (cfg->localHeads == 8u && batchSize <= 16u && nThreads > 1u) {
+        NnUint maxPos = 0u;
+        for (NnUint b = 0u; b < batchSize; b++) {
+            const NnUint pb = (NnUint)positions[b];
+            if (pb > maxPos) maxPos = pb;
+        }
+        const NnUint estKv = std::min(win, maxPos + 1u) + (compressKv != nullptr ? std::min(cfg->compressTopK, maxPos + 1u) : 0u);
+        const NnUint splitK = (estKv >= 64u) ? std::max(1u, std::min(16u, nThreads / batchSize)) : 1u;
+        const NnUint nChunks = batchSize * splitK;
+        if (threadIndex == 0u) {
+            const NnSize needMeta = (NnSize)nChunks * 8u;
+            const NnSize needOut = needMeta * headDim;
+            if (gSwaSplitMax.size() < needMeta) gSwaSplitMax.resize(needMeta);
+            if (gSwaSplitSum.size() < needMeta) gSwaSplitSum.resize(needMeta);
+            if (gSwaSplitOut.size() < needOut) gSwaSplitOut.resize(needOut);
+        }
+        gSwaSplitBar.wait(nThreads);
+
+        static thread_local std::vector<float> chunkScores;
+        static thread_local std::vector<const float *> kvPtrs;
+        {
+        SPLIT_THREADS(cStart, cEnd, nChunks, nThreads, threadIndex);
+        for (NnUint cIdx = cStart; cIdx < cEnd; cIdx++) {
+            const NnUint b = cIdx / splitK;
+            const NnUint c = cIdx % splitK;
+            const NnUint pos = (NnUint)positions[b];
+            const NnUint startPos = (pos + 1u > win) ? (pos + 1u - win) : 0u;
+            const NnUint nAttend = (isTree && b >= 1u) ? (pos0 - startPos + 1u) : (pos - startPos + 1u);
+            const NnUint selfSlot = (isTree && b >= 1u) ? ((pos0 + b) % cap) : UINT_MAX;
+            const NnUint nSwa = nAttend + (selfSlot != UINT_MAX ? 1u : 0u);
+            const int32_t *topkRow = (compressTopk != nullptr) ? (compressTopk + (NnSize)b * cfg->compressTopK) : nullptr;
+            NnUint nComp = 0u;
+            if (compressKv != nullptr && topkRow != nullptr && cfg->compressTopK > 0u) {
+                while (nComp < cfg->compressTopK && topkRow[nComp] >= 0) nComp++;
+            }
+            const NnUint nTotal = nSwa + nComp;
+            const NnUint kStart = (nTotal * c) / splitK;
+            const NnUint kEnd = (nTotal * (c + 1u)) / splitK;
+            const NnUint kLen = (kEnd > kStart) ? (kEnd - kStart) : 0u;
+
+            float *dstMax = gSwaSplitMax.data() + (NnSize)cIdx * 8u;
+            float *dstSum = gSwaSplitSum.data() + (NnSize)cIdx * 8u;
+            float *dstOut = gSwaSplitOut.data() + (NnSize)cIdx * 8u * headDim;
+            if (kLen == 0u) {
+                for (NnUint h = 0u; h < 8u; h++) { dstMax[h] = -1e30f; dstSum[h] = 0.0f; }
+                continue;
+            }
+
+            if (chunkScores.size() < (NnSize)8u * kLen) chunkScores.resize((NnSize)8u * kLen);
+            if (kvPtrs.size() < (NnSize)kLen) kvPtrs.resize((NnSize)kLen);
+            const float *treeSelfComp = (isTree && b >= 1u && b <= 3u) ? treeCompVec[b - 1u] : nullptr;
+            for (NnUint kk = 0u; kk < kLen; kk++) {
+                const NnUint g = kStart + kk;
+                if (g < nAttend) {
+                    kvPtrs[kk] = kvCache + (NnSize)((startPos + g) % cap) * headDim;
+                } else if (g < nSwa) {
+                    kvPtrs[kk] = kvCache + (NnSize)selfSlot * headDim;
+                } else {
+                    const int32_t ci = topkRow[g - nSwa];
+                    kvPtrs[kk] = ((NnUint)ci == treeCompGroup && treeSelfComp != nullptr)
+                        ? treeSelfComp
+                        : (compressKv + (NnSize)ci * headDim);
+                }
+            }
+
+            const float *qBase = (const float *)context->input[b];
+            float localMax[8];
+            for (NnUint h = 0u; h < 8u; h++) localMax[h] = -1e30f;
+
+            // Pass 1: Load each KV vector ONCE into L1 and compute Q.K for all 8 heads simultaneously!
+            for (NnUint kk = 0u; kk < kLen; kk++) {
+                const float *kv = kvPtrs[kk];
+#if defined(__AVX2__)
+                __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+                __m256 acc2 = _mm256_setzero_ps(), acc3 = _mm256_setzero_ps();
+                __m256 acc4 = _mm256_setzero_ps(), acc5 = _mm256_setzero_ps();
+                __m256 acc6 = _mm256_setzero_ps(), acc7 = _mm256_setzero_ps();
+                const float *q0 = qBase, *q1 = qBase + headDim, *q2 = qBase + 2u * headDim, *q3 = qBase + 3u * headDim;
+                const float *q4 = qBase + 4u * headDim, *q5 = qBase + 5u * headDim, *q6 = qBase + 6u * headDim, *q7 = qBase + 7u * headDim;
+                NnUint d = 0u;
+                for (; d + 7u < headDim; d += 8u) {
+                    const __m256 v = _mm256_loadu_ps(kv + d);
+                    acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(q0 + d), v, acc0);
+                    acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(q1 + d), v, acc1);
+                    acc2 = _mm256_fmadd_ps(_mm256_loadu_ps(q2 + d), v, acc2);
+                    acc3 = _mm256_fmadd_ps(_mm256_loadu_ps(q3 + d), v, acc3);
+                    acc4 = _mm256_fmadd_ps(_mm256_loadu_ps(q4 + d), v, acc4);
+                    acc5 = _mm256_fmadd_ps(_mm256_loadu_ps(q5 + d), v, acc5);
+                    acc6 = _mm256_fmadd_ps(_mm256_loadu_ps(q6 + d), v, acc6);
+                    acc7 = _mm256_fmadd_ps(_mm256_loadu_ps(q7 + d), v, acc7);
+                }
+                const float dots[8] = {
+                    horizontalSum_avx2(acc0), horizontalSum_avx2(acc1), horizontalSum_avx2(acc2), horizontalSum_avx2(acc3),
+                    horizontalSum_avx2(acc4), horizontalSum_avx2(acc5), horizontalSum_avx2(acc6), horizontalSum_avx2(acc7)
+                };
+                for (NnUint h = 0u; h < 8u; h++) {
+                    float dot = dots[h];
+                    for (NnUint dd = d; dd < headDim; dd++) dot += qBase[(NnSize)h * headDim + dd] * kv[dd];
+                    const float sc = dot * cfg->kqScale;
+                    chunkScores[(NnSize)h * kLen + kk] = sc;
+                    if (sc > localMax[h]) localMax[h] = sc;
+                }
+#else
+                for (NnUint h = 0u; h < 8u; h++) {
+                    const float sc = dsv4DotF32(qBase + (NnSize)h * headDim, kv, headDim) * cfg->kqScale;
+                    chunkScores[(NnSize)h * kLen + kk] = sc;
+                    if (sc > localMax[h]) localMax[h] = sc;
+                }
+#endif
+            }
+
+            // Local exp + sum per head
+            for (NnUint h = 0u; h < 8u; h++) {
+                float *sc = chunkScores.data() + (NnSize)h * kLen;
+                const float mx = localMax[h];
+                float sm = 0.0f;
+                NnUint kk = 0u;
+#if defined(__AVX2__)
+                const __m256 vMx = _mm256_set1_ps(mx);
+                __m256 vSm = _mm256_setzero_ps();
+                for (; kk + 7u < kLen; kk += 8u) {
+                    const __m256 e = nnExpf_avx2(_mm256_sub_ps(_mm256_loadu_ps(sc + kk), vMx));
+                    _mm256_storeu_ps(sc + kk, e);
+                    vSm = _mm256_add_ps(vSm, e);
+                }
+                sm += horizontalSum_avx2(vSm);
+#endif
+                for (; kk < kLen; kk++) {
+                    sc[kk] = std::exp(sc[kk] - mx);
+                    sm += sc[kk];
+                }
+                dstMax[h] = mx;
+                dstSum[h] = sm;
+                std::memset(dstOut + (NnSize)h * headDim, 0, (NnSize)headDim * sizeof(float));
+            }
+
+            // Pass 2: Load each KV vector ONCE (L1/L2 hot!) and accumulate weighted V across all 8 heads!
+            for (NnUint kk = 0u; kk < kLen; kk++) {
+                const float *kv = kvPtrs[kk];
+#if defined(__AVX2__)
+                const __m256 w0 = _mm256_set1_ps(chunkScores[0u * kLen + kk]);
+                const __m256 w1 = _mm256_set1_ps(chunkScores[1u * kLen + kk]);
+                const __m256 w2 = _mm256_set1_ps(chunkScores[2u * kLen + kk]);
+                const __m256 w3 = _mm256_set1_ps(chunkScores[3u * kLen + kk]);
+                const __m256 w4 = _mm256_set1_ps(chunkScores[4u * kLen + kk]);
+                const __m256 w5 = _mm256_set1_ps(chunkScores[5u * kLen + kk]);
+                const __m256 w6 = _mm256_set1_ps(chunkScores[6u * kLen + kk]);
+                const __m256 w7 = _mm256_set1_ps(chunkScores[7u * kLen + kk]);
+                float *o0 = dstOut, *o1 = dstOut + headDim, *o2 = dstOut + 2u * headDim, *o3 = dstOut + 3u * headDim;
+                float *o4 = dstOut + 4u * headDim, *o5 = dstOut + 5u * headDim, *o6 = dstOut + 6u * headDim, *o7 = dstOut + 7u * headDim;
+                NnUint d = 0u;
+                for (; d + 7u < headDim; d += 8u) {
+                    const __m256 vv = _mm256_loadu_ps(kv + d);
+                    _mm256_storeu_ps(o0 + d, _mm256_fmadd_ps(w0, vv, _mm256_loadu_ps(o0 + d)));
+                    _mm256_storeu_ps(o1 + d, _mm256_fmadd_ps(w1, vv, _mm256_loadu_ps(o1 + d)));
+                    _mm256_storeu_ps(o2 + d, _mm256_fmadd_ps(w2, vv, _mm256_loadu_ps(o2 + d)));
+                    _mm256_storeu_ps(o3 + d, _mm256_fmadd_ps(w3, vv, _mm256_loadu_ps(o3 + d)));
+                    _mm256_storeu_ps(o4 + d, _mm256_fmadd_ps(w4, vv, _mm256_loadu_ps(o4 + d)));
+                    _mm256_storeu_ps(o5 + d, _mm256_fmadd_ps(w5, vv, _mm256_loadu_ps(o5 + d)));
+                    _mm256_storeu_ps(o6 + d, _mm256_fmadd_ps(w6, vv, _mm256_loadu_ps(o6 + d)));
+                    _mm256_storeu_ps(o7 + d, _mm256_fmadd_ps(w7, vv, _mm256_loadu_ps(o7 + d)));
+                }
+                for (NnUint h = 0u; h < 8u; h++) {
+                    const float w = chunkScores[(NnSize)h * kLen + kk];
+                    for (NnUint dd = d; dd < headDim; dd++) dstOut[(NnSize)h * headDim + dd] += w * kv[dd];
+                }
+#else
+                for (NnUint h = 0u; h < 8u; h++)
+                    dsv4AxpyF32(dstOut + (NnSize)h * headDim, kv, chunkScores[(NnSize)h * kLen + kk], headDim);
+#endif
+            }
+        }
+        }
+        gSwaSplitBar.wait(nThreads);
+
+        // Merge splitK chunks + learned sink + inline inverse RoPE + Q80 quantize across (batchSize * 8) heads!
+        {
+        const NnUint totalHeads = batchSize * 8u;
+        SPLIT_THREADS(hStart, hEnd, totalHeads, nThreads, threadIndex);
+        static thread_local std::vector<float> mergeOut;
+        if (mergeOut.size() < headDim) mergeOut.resize(headDim);
+        for (NnUint hi = hStart; hi < hEnd; hi++) {
+            const NnUint b = hi / 8u;
+            const NnUint h = hi % 8u;
+            const NnUint pos = (NnUint)positions[b];
+            float gMax = sinks[h];
+            for (NnUint c = 0u; c < splitK; c++) {
+                const NnUint cIdx = b * splitK + c;
+                if (gSwaSplitSum[(NnSize)cIdx * 8u + h] > 0.0f) {
+                    const float mx = gSwaSplitMax[(NnSize)cIdx * 8u + h];
+                    if (mx > gMax) gMax = mx;
+                }
+            }
+            float denom = std::exp(sinks[h] - gMax);
+            float *outH = mergeOut.data();
+            std::memset(outH, 0, (NnSize)headDim * sizeof(float));
+            for (NnUint c = 0u; c < splitK; c++) {
+                const NnUint cIdx = b * splitK + c;
+                const float sm = gSwaSplitSum[(NnSize)cIdx * 8u + h];
+                if (sm <= 0.0f) continue;
+                const float scale = std::exp(gSwaSplitMax[(NnSize)cIdx * 8u + h] - gMax);
+                denom += sm * scale;
+                const float *cOut = gSwaSplitOut.data() + ((NnSize)cIdx * 8u + h) * headDim;
+                dsv4AxpyF32(outH, cOut, scale, headDim);
+            }
+            const float invD = 1.0f / denom;
+#if defined(__AVX2__)
+            const __m256 vInv = _mm256_set1_ps(invD);
+            NnUint d = 0u;
+            for (; d + 7u < headDim; d += 8u)
+                _mm256_storeu_ps(outH + d, _mm256_mul_ps(_mm256_loadu_ps(outH + d), vInv));
+            for (; d < headDim; d++) outH[d] *= invD;
+#else
+            for (NnUint d = 0u; d < headDim; d++) outH[d] *= invD;
+#endif
+            if (ropeCache != nullptr && cfg->rotaryDim > 0u) {
+                assert(pos < cfg->seqLen);
+                const float *cs = ropeCache + (NnSize)pos * cfg->rotaryDim;
+                float *outR = outH + cfg->rotaryOffset;
+                const NnUint half = cfg->rotaryDim / 2u;
+                for (NnUint i = 0u; i < half; i++) {
+                    const float x0 = outR[2u * i], x1 = outR[2u * i + 1u];
+                    const float c = cs[2u * i], sv = cs[2u * i + 1u];
+                    outR[2u * i] = x0 * c + x1 * sv;
+                    outR[2u * i + 1u] = -x0 * sv + x1 * c;
+                }
+            }
+            NnBlockQ80 *dstQ = (NnBlockQ80 *)context->output[b] + (NnSize)h * nbHead;
+            for (NnUint j = 0u; j < nbHead; j++)
+                dsv4QuantizeBlock32_avx2(outH + j * 32u, &dstQ[j]);
+        }
+        }
+        return;
+    }
+
     NnUint hTile = 1u;
     if (!isTree) {
         if (cfg->localHeads % 8u == 0u && batchSize * (cfg->localHeads / 8u) >= nThreads) hTile = 8u;
@@ -2849,7 +3092,8 @@ static void dsv4DsaIndexForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnU
     }
     if (nThreads > 1u) gDsaIdxBar.wait(nThreads);
 
-    // Score compressed positions t in parallel across (b * maxLen)
+    // Score compressed positions t in parallel (split by t so each idxKCache[t] is loaded ONCE for ALL batchSize rows!)
+    // + 8-head AVX2 tiling (loads kVec ONCE per 8 Q-heads instead of 32x)!
     {
         const bool isTree = (batchSize >= 3u && positions[1] == positions[2]);
         NnUint treeIdxGroup = UINT_MAX;
@@ -2862,34 +3106,77 @@ static void dsv4DsaIndexForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnU
                     treeIdxVec[k] = it->second.idxK[k].data();
             }
         }
-        const NnUint totalPairs = batchSize * maxLen;
-        SPLIT_THREADS(pStart, pEnd, totalPairs, nThreads, threadIndex);
-        for (NnUint p = pStart; p < pEnd; p++) {
-            const NnUint b = p / maxLen;
-            const NnUint t = p % maxLen;
-            const NnUint cl = ((NnUint)positions[b] + 1u) / ratio;
-            if (t >= cl || (cfg->usesCandidates && candMaskAll != nullptr && candMaskAll[(NnSize)b * maxCompPos + t] == 0u)) {
-                gDsaScores[(NnSize)b * maxLen + t] = -1e30f;
-                continue;
+        NnUint bLens[64];
+        for (NnUint b = 0u; b < batchSize && b < 64u; b++)
+            bLens[b] = ((NnUint)positions[b] + 1u) / ratio;
+
+        SPLIT_THREADS(tStart, tEnd, maxLen, nThreads, threadIndex);
+        for (NnUint t = tStart; t < tEnd; t++) {
+            const float *kBase = idxKCache + (NnSize)t * hd;
+            for (NnUint b = 0u; b < batchSize; b++) {
+                const NnUint cl = (b < 64u) ? bLens[b] : (((NnUint)positions[b] + 1u) / ratio);
+                if (t >= cl || (cfg->usesCandidates && candMaskAll != nullptr && candMaskAll[(NnSize)b * maxCompPos + t] == 0u)) {
+                    gDsaScores[(NnSize)b * maxLen + t] = -1e30f;
+                    continue;
+                }
+                const float *qBase = (const float *)context->input[b];
+                const float *wRow = idxWeightsAll + (NnSize)b * nH;
+                const float *kVec = (isTree && b >= 1u && b <= 3u && t == treeIdxGroup && treeIdxVec[b - 1u] != nullptr)
+                    ? treeIdxVec[b - 1u]
+                    : kBase;
+                float acc = 0.0f;
+                NnUint h = 0u;
+#if defined(__AVX2__)
+                if (hd % 8u == 0u) {
+                    for (; h + 7u < nH; h += 8u) {
+                        __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+                        __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+                        __m256 a4 = _mm256_setzero_ps(), a5 = _mm256_setzero_ps();
+                        __m256 a6 = _mm256_setzero_ps(), a7 = _mm256_setzero_ps();
+                        const float *q0 = qBase + (NnSize)(h + 0u) * hd;
+                        const float *q1 = qBase + (NnSize)(h + 1u) * hd;
+                        const float *q2 = qBase + (NnSize)(h + 2u) * hd;
+                        const float *q3 = qBase + (NnSize)(h + 3u) * hd;
+                        const float *q4 = qBase + (NnSize)(h + 4u) * hd;
+                        const float *q5 = qBase + (NnSize)(h + 5u) * hd;
+                        const float *q6 = qBase + (NnSize)(h + 6u) * hd;
+                        const float *q7 = qBase + (NnSize)(h + 7u) * hd;
+                        for (NnUint d = 0u; d < hd; d += 8u) {
+                            const __m256 kv = _mm256_loadu_ps(kVec + d);
+                            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(q0 + d), kv, a0);
+                            a1 = _mm256_fmadd_ps(_mm256_loadu_ps(q1 + d), kv, a1);
+                            a2 = _mm256_fmadd_ps(_mm256_loadu_ps(q2 + d), kv, a2);
+                            a3 = _mm256_fmadd_ps(_mm256_loadu_ps(q3 + d), kv, a3);
+                            a4 = _mm256_fmadd_ps(_mm256_loadu_ps(q4 + d), kv, a4);
+                            a5 = _mm256_fmadd_ps(_mm256_loadu_ps(q5 + d), kv, a5);
+                            a6 = _mm256_fmadd_ps(_mm256_loadu_ps(q6 + d), kv, a6);
+                            a7 = _mm256_fmadd_ps(_mm256_loadu_ps(q7 + d), kv, a7);
+                        }
+                        const float d0 = horizontalSum_avx2(a0); if (d0 > 0.0f) acc += d0 * wRow[h + 0u];
+                        const float d1 = horizontalSum_avx2(a1); if (d1 > 0.0f) acc += d1 * wRow[h + 1u];
+                        const float d2 = horizontalSum_avx2(a2); if (d2 > 0.0f) acc += d2 * wRow[h + 2u];
+                        const float d3 = horizontalSum_avx2(a3); if (d3 > 0.0f) acc += d3 * wRow[h + 3u];
+                        const float d4 = horizontalSum_avx2(a4); if (d4 > 0.0f) acc += d4 * wRow[h + 4u];
+                        const float d5 = horizontalSum_avx2(a5); if (d5 > 0.0f) acc += d5 * wRow[h + 5u];
+                        const float d6 = horizontalSum_avx2(a6); if (d6 > 0.0f) acc += d6 * wRow[h + 6u];
+                        const float d7 = horizontalSum_avx2(a7); if (d7 > 0.0f) acc += d7 * wRow[h + 7u];
+                    }
+                }
+#endif
+                for (; h < nH; h++) {
+                    const float dot = dsv4DotF32(qBase + (NnSize)h * hd, kVec, hd);
+                    if (dot > 0.0f) acc += dot * wRow[h];
+                }
+                gDsaScores[(NnSize)b * maxLen + t] = acc * wScale;
             }
-            const float *qBase = (const float *)context->input[b];
-            const float *wRow = idxWeightsAll + (NnSize)b * nH;
-            const float *kVec = (isTree && b >= 1u && b <= 3u && t == treeIdxGroup && treeIdxVec[b - 1u] != nullptr)
-                ? treeIdxVec[b - 1u]
-                : (idxKCache + (NnSize)t * hd);
-            float acc = 0.0f;
-            for (NnUint h = 0u; h < nH; h++) {
-                const float dot = dsv4DotF32(qBase + (NnSize)h * hd, kVec, hd);
-                if (dot > 0.0f) acc += dot * (wRow[h] * wScale);
-            }
-            gDsaScores[(NnSize)b * maxLen + t] = acc;
         }
     }
     if (nThreads > 1u) gDsaIdxBar.wait(nThreads);
 
-    // Select top-K per batch row (split across batchSize)
+    // Select top-K per batch row (split across batchSize, zero heap allocs via thread_local)
     SPLIT_THREADS(bStart, bEnd, batchSize, nThreads, threadIndex);
-    std::vector<std::pair<float, int32_t>> cand;
+    static thread_local std::vector<std::pair<float, int32_t>> cand;
+    static thread_local std::vector<std::pair<float, NnUint>> bScores;
     for (NnUint b = bStart; b < bEnd; b++) {
         const NnUint cl = ((NnUint)positions[b] + 1u) / ratio;
         int32_t *out = (int32_t *)context->output[b];
@@ -2901,7 +3188,7 @@ static void dsv4DsaIndexForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnU
             } else {
                 const NnUint bsz = cfg->candBlockSize;
                 const NnUint nBlocks = (cl + bsz - 1u) / bsz;
-                std::vector<std::pair<float, NnUint>> bScores(nBlocks);
+                bScores.resize(nBlocks);
                 const NnUint lastBlk = (cl - 1u) / bsz;
                 for (NnUint bi = 0u; bi < nBlocks; bi++) {
                     if (bi == lastBlk) { bScores[bi] = { 1e30f, bi }; continue; }
