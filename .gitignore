@@ -19,3 +19,4 @@ systemone-api
 *.exe
 *.spv
 build-models/
+allreduce-bench

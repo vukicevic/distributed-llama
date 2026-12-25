@@ -98,11 +98,15 @@ public:
     std::vector<NnUint> pairHostHigh;
     std::vector<NnUint> pairRemoteSocks;
     std::vector<NnUint> pairRemoteHostIdx;
+    std::vector<NnUint> pairHostSock;
     std::atomic<NnUint> pairShmReady;
     std::atomic<NnUint> pairAddDone;
     std::atomic<NnUint> pairPhase1Ready;
     std::atomic<NnUint> pairPhase2Done;
     std::atomic<NnUint> pairPhase3Ready;
+    std::atomic<NnUint> pairBarCount;
+    std::atomic<NnUint> pairBarGen;
+    void pairBarrier(NnUint nActive);
     std::vector<NnByte> pairLowRecvBuf;
     std::vector<NnByte> pairHostBuf;
     // Persistent async comm pool for split-half compute-communication overlap
@@ -224,5 +228,6 @@ private:
 
 bool logitsArgmaxEnabled();
 NnUint logitsTopKCount();
+void nnSetAllReduceMode(int mode, NnUint minBatch);
 
 #endif

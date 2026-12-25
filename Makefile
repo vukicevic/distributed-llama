@@ -104,3 +104,6 @@ dllama-api: src/dllama-api.cpp src/metrics.hpp src/dashboard.hpp src/spec-drafte
 	$(CXX) $(CXXFLAGS) $(filter-out %.spv, $(filter-out %.hpp,$^)) -o $@ $(LIBS)
 systemone-api: src/systemone-api.cpp nn-quants.o nn-core.o nn-executor.o nn-network.o llamafile-sgemm.o nn-cpu-ops.o nn-cpu.o tokenizer.o graph.o $(MODEL_OBJS) app.o http.o ${DEPS}
 	$(CXX) $(CXXFLAGS) $(filter-out %.spv, $^) -o $@ $(LIBS)
+
+allreduce-bench: src/allreduce-bench.cpp nn-quants.o nn-core.o nn-network.o
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(LIBS)

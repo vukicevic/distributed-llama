@@ -829,6 +829,7 @@ void NnNetwork::initPairedReduce(NnUint myNodeIndex) {
     pairHostHigh.clear();
     pairRemoteSocks.clear();
     pairRemoteHostIdx.clear();
+    pairHostSock.clear();
 
     const NnUint nNodes = nSockets + 1u;
     if (nNodes < 4u || (nNodes % 2u) != 0u || boardReady())
@@ -878,14 +879,17 @@ void NnNetwork::initPairedReduce(NnUint myNodeIndex) {
         }
     }
     const NnUint nHosts = (NnUint)pairHostLow.size();
+    pairHostSock.assign(nHosts, ~0u);
     for (NnUint h = 0u; h < nHosts; h++) {
         const NnUint roleNode = pairIsHigh ? pairHostHigh[h] : pairHostLow[h];
         if (roleNode == myNodeIndex) {
             pairMyHostIdx = h;
+            pairHostSock[h] = ~0u;
         } else {
             const NnUint sock = (roleNode > myNodeIndex) ? (roleNode - 1u) : roleNode;
             pairRemoteSocks.push_back(sock);
             pairRemoteHostIdx.push_back(h);
+            pairHostSock[h] = sock;
         }
     }
     if (myNodeIndex == 0u)
@@ -928,6 +932,8 @@ NnNetwork::NnNetwork(std::vector<NnSocket> *sockets) {
     this->pairPhase1Ready.store(0u);
     this->pairPhase2Done.store(0u);
     this->pairPhase3Ready.store(0u);
+    this->pairBarCount.store(0u);
+    this->pairBarGen.store(0u);
     this->asyncCommInited = false;
     this->asyncCommShutdown = false;
     this->asyncCommNThreads = 0u;
@@ -1548,6 +1554,53 @@ static inline void q80AddNBlocks(NnBlockQ80 *dst, const NnBlockQ80 *const *srcs,
 #endif
 }
 
+static std::atomic<int> gAllReduceModeOverride(-1);
+static std::atomic<NnUint> gButterflyMinBatchOverride(0u);
+
+void nnSetAllReduceMode(int mode, NnUint minBatch) {
+    gAllReduceModeOverride.store(mode, std::memory_order_release);
+    gButterflyMinBatchOverride.store(minBatch, std::memory_order_release);
+}
+
+static int getAllReduceMode(NnUint batchSize, NnUint nHosts, NnUint totalBlk) {
+    if (nHosts < 4u || (nHosts & (nHosts - 1u)) != 0u || nHosts > 16u || totalBlk < nHosts)
+        return 0;
+    int ov = gAllReduceModeOverride.load(std::memory_order_acquire);
+    if (ov >= 0) {
+        NnUint mb = gButterflyMinBatchOverride.load(std::memory_order_acquire);
+        return (batchSize >= mb) ? ov : 0;
+    }
+    static const int envMode = []() -> int {
+        const char *v = std::getenv("DLLAMA_ALLREDUCE_MODE");
+        if (v == nullptr || v[0] == 0 || std::strcmp(v, "auto") == 0)
+            return 2; // Rabenseifner (4-step butterfly) for large prefill batches >= envMinBatch
+        if (std::strcmp(v, "0") == 0 || std::strcmp(v, "all2all") == 0)
+            return 0;
+        if (std::strcmp(v, "1") == 0 || std::strcmp(v, "butterfly") == 0 || std::strcmp(v, "2step") == 0)
+            return 1;
+        if (std::strcmp(v, "2") == 0 || std::strcmp(v, "rabenseifner") == 0 || std::strcmp(v, "4step") == 0)
+            return 2;
+        return 0;
+    }();
+    static const NnUint envMinBatch = []() -> NnUint {
+        const char *v = std::getenv("DLLAMA_BUTTERFLY_MIN_BATCH");
+        return (v != nullptr && v[0] != 0) ? (NnUint)std::atoi(v) : 24u;
+    }();
+    return (envMode > 0 && batchSize >= envMinBatch) ? envMode : 0;
+}
+
+void NnNetwork::pairBarrier(NnUint nActive) {
+    if (nActive <= 1u) return;
+    const NnUint g = pairBarGen.load(std::memory_order_relaxed);
+    if (pairBarCount.fetch_add(1u, std::memory_order_acq_rel) + 1u == nActive) {
+        pairBarCount.store(0u, std::memory_order_relaxed);
+        pairBarGen.store(g + 1u, std::memory_order_release);
+    } else {
+        while (pairBarGen.load(std::memory_order_acquire) == g)
+            shmRelax();
+    }
+}
+
 bool NnNetwork::canPairedReduce(const NnPipeConfig *pipeConfig, NnUint nNodes, NnUint batchSize) const {
     if (!pairedReduce || pipeConfig->size.floatType != F_Q80) return false;
     static const NnUint minBatch = [] {
@@ -1666,9 +1719,158 @@ void NnNetwork::syncNodeSlicesPairedReduceSub(NnUint nodeIndex, NnUint nNodes, N
         }
     }
 
+    // Select AllReduce topology:
+    //   0 = 1-step all-to-all (best for small latency-bound batches)
+    //   1 = 2-step butterfly / recursive doubling (2*M wire, 2 RTT, zero in-cast)
+    //   2 = 4-step butterfly / Rabenseifner reduce-scatter + allgather (1.5*M wire, 4 RTT)
+    const int arMode = getAllReduceMode(batchSize, nHosts, totalBlk);
+    const bool stats = syncStatsEnabled();
+    if (do4to1 && (arMode == 1 || arMode == 2)) {
+        NnByte *workBuf = myHostDst;
+        NnByte *peerBuf = pairLowRecvBuf.data();
+        const NnSize blkBytes = sizeof(NnBlockQ80);
+        NnUint logP = 0u;
+        while ((1u << logP) < nHosts) logP++;
+
+        auto exchangeFullDuplex = [&](NnUint sock, const NnByte *sPtr, NnSize sLen, NnByte *rPtr, NnSize rLen) {
+            // Single-thread interleaved non-blocking send+recv avoids kernel lock_sock(sk) contention
+            // while keeping the TCP link 100% full-duplex (send fills kernel sk_wmem, NIC transmits during recv).
+            if (threadIndex != 0u) return;
+            const unsigned long long t0 = stats ? syncNowNs() : 0u;
+            const int fd = sockets[sock];
+            sentBytes[sock] += sLen;
+            recvBytes[sock] += rLen;
+            NnSize sRem = sLen, rRem = rLen;
+            const char *sp = (const char *)sPtr;
+            char *rp = (char *)rPtr;
+            while (sRem > 0u) {
+                ssize_t s = send(fd, sp, sRem, 0);
+                if (s > 0) {
+                    sp += s;
+                    sRem -= (NnSize)s;
+                } else if (s < 0 && isEagainError()) {
+                    if (rRem > 0u) {
+                        ssize_t r = recv(fd, rp, rRem, 0);
+                        if (r > 0) { rp += r; rRem -= (NnSize)r; }
+                        else if (r == 0) throw NnTransferSocketException(0, "Socket closed");
+                        else if (!isEagainError()) throw NnTransferSocketException(SOCKET_LAST_ERRCODE, SOCKET_LAST_ERROR);
+                    }
+                } else if (s == 0) {
+                    throw NnTransferSocketException(0, "Socket closed");
+                } else {
+                    throw NnTransferSocketException(SOCKET_LAST_ERRCODE, SOCKET_LAST_ERROR);
+                }
+            }
+            const unsigned long long t1 = stats ? syncNowNs() : 0u;
+            while (rRem > 0u) {
+                ssize_t r = recv(fd, rp, rRem, 0);
+                if (r > 0) {
+                    rp += r;
+                    rRem -= (NnSize)r;
+                } else if (r < 0 && isEagainError()) {
+                    continue;
+                } else if (r == 0) {
+                    throw NnTransferSocketException(0, "Socket closed");
+                } else {
+                    throw NnTransferSocketException(SOCKET_LAST_ERRCODE, SOCKET_LAST_ERROR);
+                }
+            }
+            if (stats) {
+                gSyncWaitNs[sock] += syncNowNs() - t0;
+                gSyncSendNs[sock] += t1 - t0;
+                gSyncCount[sock] += 1u;
+            }
+        };
+
+        if (arMode == 1) {
+            // 2-step Butterfly (Recursive Doubling): log2(P) steps, 2*M bytes per NIC
+            for (NnUint s = 0u; s < logP; s++) {
+                const NnUint peer = pairMyHostIdx ^ (1u << s);
+                const NnUint sock = pairHostSock[peer];
+                exchangeFullDuplex(sock, workBuf, msgBytes, peerBuf, msgBytes);
+                pairBarrier(nActive);
+                if (s == 0u && threadIndex == 0u)
+                    pairPhase1Ready.store(0u, std::memory_order_relaxed);
+                if (kEnd > kStart) {
+                    q80AddBlocks(
+                        (NnBlockQ80 *)workBuf + kStart,
+                        (const NnBlockQ80 *)workBuf + kStart,
+                        (const NnBlockQ80 *)peerBuf + kStart,
+                        kEnd - kStart);
+                }
+                pairBarrier(nActive);
+            }
+        } else {
+            // 4-step Butterfly (Rabenseifner Reduce-Scatter + AllGather): 1.5*M bytes per NIC
+            NnUint chunkOff[17];
+            for (NnUint i = 0u; i <= nHosts; i++)
+                chunkOff[i] = (totalBlk * i) / nHosts;
+
+            NnUint segS = 0u, segE = nHosts;
+            for (NnUint mask = nHosts >> 1; mask >= 1u; mask >>= 1) {
+                const NnUint mid = (segS + segE) >> 1;
+                const NnUint peer = pairMyHostIdx ^ mask;
+                const NnUint sock = pairHostSock[peer];
+                const bool keepLow = (pairMyHostIdx & mask) == 0u;
+                const NnUint keepS = keepLow ? segS : mid;
+                const NnUint keepE = keepLow ? mid : segE;
+                const NnUint sendS = keepLow ? mid : segS;
+                const NnUint sendE = keepLow ? segE : mid;
+                const NnUint keepOff = chunkOff[keepS], keepCnt = chunkOff[keepE] - keepOff;
+                const NnUint sendOff = chunkOff[sendS], sendCnt = chunkOff[sendE] - sendOff;
+
+                exchangeFullDuplex(sock, workBuf + (NnSize)sendOff * blkBytes, (NnSize)sendCnt * blkBytes,
+                    peerBuf, (NnSize)keepCnt * blkBytes);
+                pairBarrier(nActive);
+                if (mask == (nHosts >> 1) && threadIndex == 0u)
+                    pairPhase1Ready.store(0u, std::memory_order_relaxed);
+
+                const NnUint rSlice = keepCnt / nActive;
+                const NnUint rRest = keepCnt % nActive;
+                const NnUint rStart = threadIndex * rSlice + (threadIndex < rRest ? threadIndex : rRest);
+                const NnUint rCnt = rSlice + (threadIndex < rRest ? 1u : 0u);
+                if (rCnt > 0u) {
+                    q80AddBlocks(
+                        (NnBlockQ80 *)workBuf + keepOff + rStart,
+                        (const NnBlockQ80 *)workBuf + keepOff + rStart,
+                        (const NnBlockQ80 *)peerBuf + rStart,
+                        rCnt);
+                }
+                pairBarrier(nActive);
+                segS = keepS;
+                segE = keepE;
+            }
+
+            for (NnUint mask = 1u; mask < nHosts; mask <<= 1) {
+                const NnUint peer = pairMyHostIdx ^ mask;
+                const NnUint sock = pairHostSock[peer];
+                const NnUint myS = pairMyHostIdx & ~(mask - 1u);
+                const NnUint myE = myS + mask;
+                const NnUint prS = peer & ~(mask - 1u);
+                const NnUint prE = prS + mask;
+                const NnUint myOff = chunkOff[myS], myCnt = chunkOff[myE] - myOff;
+                const NnUint prOff = chunkOff[prS], prCnt = chunkOff[prE] - prOff;
+
+                exchangeFullDuplex(sock, workBuf + (NnSize)myOff * blkBytes, (NnSize)myCnt * blkBytes,
+                    workBuf + (NnSize)prOff * blkBytes, (NnSize)prCnt * blkBytes);
+                pairBarrier(nActive);
+            }
+        }
+
+        if (threadIndex != 0u) return;
+        shmWrite(localShm, workBuf, msgBytes);
+        for (NnUint b = 0u; b < batchSize; b++) {
+            std::memcpy(&pipe[(NnSize)b * batchBytes + subOff], &workBuf[(NnSize)b * subBytes], subBytes);
+            for (NnUint sl = 1u; sl < nNodes; sl++) {
+                NnBlockQ80 *dstZ = (NnBlockQ80 *)&pipe[(NnSize)b * batchBytes + (NnSize)sl * sliceBytes + subOff];
+                for (NnUint j = 0u; j < blockCount; j++) dstZ[j].d = 0;
+            }
+        }
+        return;
+    }
+
     // Phase 2: parallel TCP exchange across nActive NUMA-0 threads (1 socket per thread on 4 hosts!)
     const NnByte *myHostSrc = &pairHostBuf[(NnSize)pairMyHostIdx * msgBytes];
-    const bool stats = syncStatsEnabled();
     for (NnUint r = threadIndex; r < nRemote; r += nActive) {
         const NnUint sock = pairRemoteSocks[r];
         const unsigned long long t0 = stats ? syncNowNs() : 0u;
