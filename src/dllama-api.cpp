@@ -161,8 +161,14 @@ private:
     LlmHeader *header;
     EosDetector *eosDetector;
     ChatTemplateGenerator *templateGenerator;
-    std::vector<int> kvTokens; // exact tokens committed in model KV/DSA/Engram caches [0 .. size-1]
-    pos_t kvSnapPos;           // exact tokens committed in saved SWA+DSpark 2x ring snapshot
+    struct KvSlotMeta {
+        std::vector<int> tokens; // exact tokens committed in this slot [0 .. size-1]
+        pos_t snapPos = 0;       // prefill-end 2x ring snapshot position (0 = none)
+        uint64_t lastUsed = 0;   // monotonic LRU clock
+    };
+    std::vector<KvSlotMeta> kvSlots;
+    int activeKvSlot;
+    uint64_t kvLruClock;
     std::mutex inferenceMutex;
     SpecDrafter *drafter;
     MetricsCollector *metrics;
@@ -177,7 +183,16 @@ public:
         this->metrics = metrics;
         this->executor = executor;
         this->network = network;
-        this->kvSnapPos = 0;
+        const LlmModel &initModel = resolveLlmModel(header->magic);
+        NnUint nSlots = 1u;
+        if (initModel.supportsKvSnapshot(header)) {
+            const char *se = std::getenv("DLLAMA_KV_CACHE_SLOTS");
+            int reqSlots = se != nullptr ? std::atoi(se) : 8;
+            nSlots = (NnUint)std::max(1, std::min(32, reqSlots));
+        }
+        this->kvSlots.resize(nSlots);
+        this->activeKvSlot = 0;
+        this->kvLruClock = 0;
         this->statePos = 0;
         this->lastReasoningEffort = -2;
         this->inference = inference;
@@ -218,45 +233,96 @@ public:
         if (promptEndPos > header->seqLen)
             promptEndPos = header->seqLen;
 
-        // Exact token-level longest common prefix match against committed KV/DSA/Engram state
+        // Multi-slot LRU token-level longest common prefix match across all KV cache slots
         const LlmModel &model = resolveLlmModel(header->magic);
         const NnUint safeWin = model.kvRollbackWindow(header);
         const NnUint align = std::max(1u, model.kvPrefixAlign(header));
         const bool hasSnap = model.supportsKvSnapshot(header);
-        const pos_t kvLen = (pos_t)kvTokens.size();
 
-        pos_t lcp = 0;
-        while (lcp < kvLen && lcp < promptEndPos && kvTokens[lcp] == promptTokens[lcp])
-            lcp++;
-
+        int bestSlot = -1;
         pos_t startPos = 0;
         bool needSnapRestore = false;
-        if (lcp > 0) {
-            const pos_t lLive = (lcp == kvLen) ? lcp : ((lcp / align) * align);
-            if (lLive > 0 && (kvLen - lLive) <= safeWin) {
-                startPos = lLive;
-                needSnapRestore = false;
-            } else if (hasSnap && kvSnapPos > 0) {
-                pos_t lSnap = std::min(lcp, kvSnapPos);
+        for (int s = 0; s < (int)kvSlots.size(); s++) {
+            const KvSlotMeta &sm = kvSlots[s];
+            const pos_t sLen = (pos_t)sm.tokens.size();
+            if (sLen == 0) continue;
+            pos_t lcp = 0;
+            while (lcp < sLen && lcp < promptEndPos && sm.tokens[lcp] == promptTokens[lcp])
+                lcp++;
+            if (lcp == 0) continue;
+            pos_t candPos = 0;
+            bool candSnap = false;
+            const pos_t lLive = (lcp == sLen) ? lcp : ((lcp / align) * align);
+            if (lLive > 0 && (sLen - lLive) <= safeWin) {
+                candPos = lLive;
+                candSnap = false;
+            } else if (hasSnap && sm.snapPos > 0) {
+                pos_t lSnap = std::min(lcp, sm.snapPos);
                 lSnap = (lSnap / align) * align;
-                if (lSnap >= promptEndPos && promptEndPos > align)
-                    lSnap = ((promptEndPos - align) / align) * align;
-                if (lSnap > 0 && lSnap < promptEndPos && (kvSnapPos - lSnap) <= safeWin) {
-                    startPos = lSnap;
-                    needSnapRestore = true;
+                if (lSnap > 0 && (sm.snapPos - lSnap) <= safeWin) {
+                    candPos = lSnap;
+                    candSnap = true;
                 }
             }
+            if (candPos > startPos || (candPos == startPos && candPos > 0 && s == activeKvSlot)) {
+                startPos = candPos;
+                needSnapRestore = candSnap;
+                bestSlot = s;
+            }
         }
-        bool cacheHit = (startPos > 0);
+
+        // On cold miss (or trivial <= 4 token template header match while empty/LRU slot exists), pick empty or LRU victim
+        const bool meaningfulHit = (bestSlot >= 0 && startPos > 4u);
+        if (!meaningfulHit) {
+            if (kvSlots.size() > 1u) {
+                int victim = 0;
+                uint64_t bestAge = UINT64_MAX;
+                for (int s = 0; s < (int)kvSlots.size(); s++) {
+                    if (kvSlots[s].tokens.empty()) { victim = s; break; }
+                    if (kvSlots[s].lastUsed < bestAge) { bestAge = kvSlots[s].lastUsed; victim = s; }
+                }
+                bestSlot = victim;
+                startPos = 0;
+                needSnapRestore = false;
+            } else {
+                bestSlot = 0;
+            }
+        }
+
+        const int prevActiveSlot = activeKvSlot;
+        const bool switchedSlot = (bestSlot != prevActiveSlot);
         if (drafter->hasPendingTreeCommit())
             drafter->clearPendingTreeCommit();
 
+        // Synchronize KV slot state across root + all workers (save old active slot, load bestSlot / restore ring snapshot)
+        if (hasSnap) {
+            if (switchedSlot) {
+                const NnUint saveId = (prevActiveSlot >= 0 && !kvSlots[prevActiveSlot].tokens.empty())
+                    ? (NnUint)prevActiveSlot : UINT_MAX;
+                const NnUint saveLen = (saveId != UINT_MAX) ? (NnUint)kvSlots[prevActiveSlot].tokens.size() : 0u;
+                const NnUint loadId = (startPos > 0) ? (NnUint)bestSlot : UINT_MAX;
+                const NnUint flags = needSnapRestore ? DSV4_KV_SLOT_FLAG_LOAD_SNAP : 0u;
+                inference->syncKvSlot(saveId, saveLen, loadId, flags, (NnUint)bestSlot);
+                activeKvSlot = bestSlot;
+            } else if (needSnapRestore) {
+                inference->syncKvSlot(UINT_MAX, 0u, UINT_MAX, DSV4_KV_SLOT_FLAG_LOAD_SNAP, (NnUint)bestSlot);
+            }
+        } else {
+            activeKvSlot = bestSlot;
+        }
+
+        KvSlotMeta &curSlot = kvSlots[activeKvSlot];
+        std::vector<int> &kvTokens = curSlot.tokens;
+        curSlot.lastUsed = ++kvLruClock;
+
+        bool cacheHit = (startPos > 0);
         metrics->beginPrefill(startPos, cacheHit);
         if (cacheHit) {
-            printf("⚡ KV prefix reuse: %u / %d tokens (%s, delta=%d)\n",
-                startPos, nPromptTokens, needSnapRestore ? "snapshot" : "live", (int)(promptEndPos - startPos));
+            printf("⚡ KV slot #%d reuse: %u / %d tokens (%s%s, delta=%d)\n",
+                activeKvSlot, startPos, nPromptTokens, needSnapRestore ? "snapshot" : "live",
+                switchedSlot ? ", switched" : "", (int)(promptEndPos - startPos));
         } else {
-            printf("🔹\033[34m%s", inputPrompt.content);
+            printf("🔹[slot #%d]\033[34m%s", activeKvSlot, inputPrompt.content);
         }
         fflush(stdout);
 
@@ -282,7 +348,7 @@ public:
         }
 
         kvTokens.resize(startPos);
-        if (kvSnapPos > startPos) kvSnapPos = 0;
+        if (curSlot.snapPos > startPos) curSlot.snapPos = 0;
 
         NnUint pos = startPos;
         int token = promptTokens[startPos];
@@ -296,11 +362,6 @@ public:
                 ? (NnUint)remainingTokens
                 : args->nBatches;
 
-            NnUint snapOp = 0u;
-            if (needSnapRestore) { snapOp |= 2u; needSnapRestore = false; }
-            if (hasSnap && pos + batchSize == promptEndPos) snapOp |= 1u;
-
-            inference->setKvSnapOp(snapOp);
             inference->setBatchSize(batchSize);
             inference->setPosition(pos);
             for (NnUint j = 0; j < batchSize; j++) {
@@ -309,11 +370,14 @@ public:
             }
 
             inference->forward();
-            if ((snapOp & 1u) != 0u) kvSnapPos = pos + batchSize;
 
             i += batchSize;
             pos += batchSize;
             token = promptTokens[i];
+        }
+        if (hasSnap && promptEndPos > 0) {
+            inference->syncKvSlot(UINT_MAX, 0u, UINT_MAX, DSV4_KV_SLOT_FLAG_SAVE_SNAP, (NnUint)activeKvSlot);
+            curSlot.snapPos = promptEndPos;
         }
         const auto tPrefill1 = std::chrono::steady_clock::now();
         const double prefillMs = std::chrono::duration<double, std::milli>(tPrefill1 - tPrefill0).count();
@@ -425,9 +489,10 @@ public:
         statePos = pos;
 
         ChatMessage reply("assistant", buffer);
+        curSlot.lastUsed = ++kvLruClock;
         if (pos >= header->seqLen) {
             kvTokens.clear();
-            kvSnapPos = 0;
+            curSlot.snapPos = 0;
         }
 
         if (params.stream) {

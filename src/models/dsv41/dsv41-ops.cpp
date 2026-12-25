@@ -421,14 +421,120 @@ static void dsv4RopeForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnUint 
     }
 }
 
+enum Dsv4KvBufKind {
+    DSV4_KV_BUF_RING = 0,       // SWA / DSpark 2x ring [cap, width] F32 (also snapshotted on prefill-end)
+    DSV4_KV_BUF_FULL_F32 = 1,   // DSA partial-group state [cap, width] F32
+    DSV4_KV_BUF_LINEAR_F32 = 2, // DSA compKv / idxK [maxSlots, width] F32 (save only up to ceil(len/ratio))
+    DSV4_KV_BUF_LINEAR_I32 = 3, // Engram history [seqLen] int32 (save only up to len)
+};
+
+struct Dsv4KvBufDesc {
+    Dsv4KvBufKind kind;
+    void *ptr;
+    NnUint maxSlots;
+    NnUint width;
+    NnUint ratio;
+};
+
+struct Dsv4KvSlotStorage {
+    std::vector<std::vector<NnByte>> data;     // indexed parallel to gDsv4KvRegistry
+    std::vector<std::vector<NnByte>> ringSnap; // indexed parallel to gDsv4KvRegistry (populated for RING entries)
+};
+
+static std::mutex gDsv4KvRegMu;
+static std::vector<Dsv4KvBufDesc> gDsv4KvRegistry;
+static std::unordered_map<NnUint, Dsv4KvSlotStorage> gDsv4KvSlots;
+
+static void dsv4KvRegisterBuffer(Dsv4KvBufKind kind, void *ptr, NnUint maxSlots, NnUint width, NnUint ratio) {
+    if (ptr == nullptr) return;
+    std::lock_guard<std::mutex> lk(gDsv4KvRegMu);
+    for (const auto &d : gDsv4KvRegistry) {
+        if (d.ptr == ptr) return;
+    }
+    gDsv4KvRegistry.push_back(Dsv4KvBufDesc{ kind, ptr, maxSlots, width, ratio });
+}
+
+void dsv4ClearKvRegistry() {
+    std::lock_guard<std::mutex> lk(gDsv4KvRegMu);
+    gDsv4KvRegistry.clear();
+    gDsv4KvSlots.clear();
+}
+
+void dsv4ExecuteKvSlotOp(NnUint saveSlot, NnUint saveLen, NnUint loadSlot, NnUint flags, NnUint snapSlot) {
+    std::lock_guard<std::mutex> lk(gDsv4KvRegMu);
+    const size_t nBufs = gDsv4KvRegistry.size();
+    if (nBufs == 0u) return;
+
+    // 1. Save full active state into saveSlot (scales linearly with saveLen, NOT full seqLen!)
+    if (saveSlot != UINT_MAX) {
+        Dsv4KvSlotStorage &st = gDsv4KvSlots[saveSlot];
+        if (st.data.size() < nBufs) st.data.resize(nBufs);
+        for (size_t i = 0u; i < nBufs; i++) {
+            const Dsv4KvBufDesc &d = gDsv4KvRegistry[i];
+            NnSize bytes = 0u;
+            if (d.kind == DSV4_KV_BUF_RING || d.kind == DSV4_KV_BUF_FULL_F32) {
+                bytes = (NnSize)d.maxSlots * d.width * sizeof(float);
+            } else if (d.kind == DSV4_KV_BUF_LINEAR_F32) {
+                const NnUint r = d.ratio > 0u ? d.ratio : 1u;
+                const NnUint used = std::min(d.maxSlots, (saveLen + r - 1u) / r);
+                bytes = (NnSize)used * d.width * sizeof(float);
+            } else if (d.kind == DSV4_KV_BUF_LINEAR_I32) {
+                const NnUint used = std::min(d.maxSlots, saveLen);
+                bytes = (NnSize)used * sizeof(std::int32_t);
+            }
+            st.data[i].resize(bytes);
+            if (bytes > 0u)
+                std::memcpy(st.data[i].data(), d.ptr, bytes);
+        }
+    }
+
+    // 2. Save prefill-end 2x ring snapshot into snapSlot (for <think>-stripped multi-turn reuse)
+    if ((flags & DSV4_KV_SLOT_FLAG_SAVE_SNAP) != 0u && snapSlot != UINT_MAX) {
+        Dsv4KvSlotStorage &st = gDsv4KvSlots[snapSlot];
+        if (st.ringSnap.size() < nBufs) st.ringSnap.resize(nBufs);
+        for (size_t i = 0u; i < nBufs; i++) {
+            const Dsv4KvBufDesc &d = gDsv4KvRegistry[i];
+            if (d.kind != DSV4_KV_BUF_RING) continue;
+            const NnSize bytes = (NnSize)d.maxSlots * d.width * sizeof(float);
+            st.ringSnap[i].resize(bytes);
+            std::memcpy(st.ringSnap[i].data(), d.ptr, bytes);
+        }
+    }
+
+    // 3. Load full slot (or ring-only snapshot restore when loadSlot == UINT_MAX && LOAD_SNAP)
+    const bool loadSnap = (flags & DSV4_KV_SLOT_FLAG_LOAD_SNAP) != 0u;
+    if (loadSlot != UINT_MAX) {
+        auto it = gDsv4KvSlots.find(loadSlot);
+        if (it != gDsv4KvSlots.end()) {
+            const Dsv4KvSlotStorage &st = it->second;
+            for (size_t i = 0u; i < nBufs; i++) {
+                const Dsv4KvBufDesc &d = gDsv4KvRegistry[i];
+                if (d.kind == DSV4_KV_BUF_RING && loadSnap && i < st.ringSnap.size() && !st.ringSnap[i].empty()) {
+                    std::memcpy(d.ptr, st.ringSnap[i].data(), st.ringSnap[i].size());
+                } else if (i < st.data.size() && !st.data[i].empty()) {
+                    std::memcpy(d.ptr, st.data[i].data(), st.data[i].size());
+                }
+            }
+        }
+    } else if (loadSnap && snapSlot != UINT_MAX) {
+        auto it = gDsv4KvSlots.find(snapSlot);
+        if (it != gDsv4KvSlots.end()) {
+            const Dsv4KvSlotStorage &st = it->second;
+            for (size_t i = 0u; i < nBufs; i++) {
+                const Dsv4KvBufDesc &d = gDsv4KvRegistry[i];
+                if (d.kind == DSV4_KV_BUF_RING && i < st.ringSnap.size() && !st.ringSnap[i].empty())
+                    std::memcpy(d.ptr, st.ringSnap[i].data(), st.ringSnap[i].size());
+            }
+        }
+    }
+}
+
 static void initDsv4KvWriteForward(NnCpuOpContext *context) {
     const NnDsv4KvWriteOpConfig *cfg = (const NnDsv4KvWriteOpConfig *)context->opConfig;
     const NnUint cap = cfg->ringCapacity ? cfg->ringCapacity : cfg->windowSize;
     ASSERT_EQ((NnUint)context->outputSize.length, cap * context->inputSize.x);
+    dsv4KvRegisterBuffer(DSV4_KV_BUF_RING, context->output[0], cap, context->inputSize.x, 1u);
 }
-
-static NnSpinBarrier gKvSnapBar;
-static std::unordered_map<const float *, std::vector<float>> gKvRingSnap;
 
 static void dsv4KvWriteForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
     const NnDsv4KvWriteOpConfig *cfg = (const NnDsv4KvWriteOpConfig *)context->opConfig;
@@ -436,45 +542,22 @@ static void dsv4KvWriteForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnUi
     const NnUint headDim = context->inputSize.x;
     const NnUint cap = cfg->ringCapacity ? cfg->ringCapacity : cfg->windowSize;
     float *cache = (float *)context->output[0];
-
-    if ((gDsv4KvSnapOp & 2u) != 0u) {
-        if (threadIndex == 0u) {
-            auto it = gKvRingSnap.find(cache);
-            const NnSize nElems = (NnSize)cap * headDim;
-            if (it != gKvRingSnap.end() && it->second.size() == nElems)
-                std::memcpy(cache, it->second.data(), nElems * sizeof(float));
-        }
-        if (nThreads > 1u) gKvSnapBar.wait(nThreads);
-    }
-
     SPLIT_THREADS(start, end, headDim, nThreads, threadIndex);
-    if (start < end) {
-        if (gDsv4TreeCommitBranch > 1u) {
-            const NnUint dstSlot = gDsv4TreeCommitPos % cap;
-            const NnUint srcSlot = (gDsv4TreeCommitPos + gDsv4TreeCommitBranch - 1u) % cap;
-            std::memcpy(cache + (NnSize)dstSlot * headDim + start,
-                        cache + (NnSize)srcSlot * headDim + start,
-                        (NnSize)(end - start) * sizeof(float));
-        }
-        const bool isTree = (batchSize >= 3u && positions[1] == positions[2]);
-        const NnUint pos0 = (NnUint)positions[0];
-        for (NnUint b = 0u; b < batchSize; b++) {
-            const NnUint pos = (NnUint)positions[b];
-            const NnUint slot = (isTree && b >= 1u) ? ((pos0 + b) % cap) : (pos % cap);
-            const float *src = (const float *)context->input[b];
-            std::memcpy(cache + (NnSize)slot * headDim + start, src + start, (NnSize)(end - start) * sizeof(float));
-        }
+    if (start >= end) return;
+    if (gDsv4TreeCommitBranch > 1u) {
+        const NnUint dstSlot = gDsv4TreeCommitPos % cap;
+        const NnUint srcSlot = (gDsv4TreeCommitPos + gDsv4TreeCommitBranch - 1u) % cap;
+        std::memcpy(cache + (NnSize)dstSlot * headDim + start,
+                    cache + (NnSize)srcSlot * headDim + start,
+                    (NnSize)(end - start) * sizeof(float));
     }
-
-    if ((gDsv4KvSnapOp & 1u) != 0u) {
-        if (nThreads > 1u) gKvSnapBar.wait(nThreads);
-        if (threadIndex == 0u) {
-            const NnSize nElems = (NnSize)cap * headDim;
-            std::vector<float> &snap = gKvRingSnap[cache];
-            snap.resize(nElems);
-            std::memcpy(snap.data(), cache, nElems * sizeof(float));
-        }
-        if (nThreads > 1u) gKvSnapBar.wait(nThreads);
+    const bool isTree = (batchSize >= 3u && positions[1] == positions[2]);
+    const NnUint pos0 = (NnUint)positions[0];
+    for (NnUint b = 0u; b < batchSize; b++) {
+        const NnUint pos = (NnUint)positions[b];
+        const NnUint slot = (isTree && b >= 1u) ? ((pos0 + b) % cap) : (pos % cap);
+        const float *src = (const float *)context->input[b];
+        std::memcpy(cache + (NnSize)slot * headDim + start, src + start, (NnSize)(end - start) * sizeof(float));
     }
 }
 
@@ -1069,6 +1152,8 @@ static void initDsv4EngramEmbedForward(NnCpuOpContext *context) {
     const NnUint nHeads = (cfg->nGram - 1u) * cfg->headsPerGram;
     ASSERT_EQ(context->inputSize.x, 1u);
     ASSERT_EQ(context->outputSize.x, nHeads * cfg->headDim);
+    if (cfg->historyBufferIndex != ~0u)
+        dsv4KvRegisterBuffer(DSV4_KV_BUF_LINEAR_I32, context->buffers[cfg->historyBufferIndex], UINT_MAX, 1u, 1u);
 }
 
 struct EngramRamShard {
@@ -2471,6 +2556,13 @@ static void initDsv4DsaCompressForward(NnCpuOpContext *context) {
     ASSERT_EQ(context->inputSize.x, cfg->headDim);
     ASSERT_EQ(context->outputSize.x, cfg->headDim);
     ASSERT_EQ(context->weightSize.x, cfg->headDim);
+    const NnUint ratio = cfg->compressRatio > 0u ? cfg->compressRatio : 1u;
+    const NnUint maxSlots = std::max(1u, (cfg->seqLen + ratio - 1u) / ratio);
+    dsv4KvRegisterBuffer(DSV4_KV_BUF_LINEAR_F32, context->buffers[cfg->compressKvCacheBufferIndex], maxSlots, cfg->headDim, ratio);
+    if (ratio > 1u && cfg->kvStateBufferIndex != ~0u)
+        dsv4KvRegisterBuffer(DSV4_KV_BUF_FULL_F32, context->buffers[cfg->kvStateBufferIndex], cfg->stateRingCap, cfg->headDim, 1u);
+    if (ratio > 1u && cfg->scoreStateBufferIndex != ~0u)
+        dsv4KvRegisterBuffer(DSV4_KV_BUF_FULL_F32, context->buffers[cfg->scoreStateBufferIndex], cfg->stateRingCap, cfg->headDim, 1u);
 }
 
 static void dsv4DsaCompressForward_F32_F32_Q80(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
@@ -2621,6 +2713,9 @@ static void initDsv4DsaIndexKWriteForward(NnCpuOpContext *context) {
     const NnDsv4DsaIndexKWriteOpConfig *cfg = (const NnDsv4DsaIndexKWriteOpConfig *)context->opConfig;
     ASSERT_EQ(context->inputSize.x, cfg->indexHeadDim);
     ASSERT_EQ(context->weightSize.x, cfg->indexHeadDim);
+    const NnUint ratio = cfg->compressRatio > 0u ? cfg->compressRatio : 1u;
+    const NnUint maxSlots = std::max(1u, (cfg->seqLen + ratio - 1u) / ratio);
+    dsv4KvRegisterBuffer(DSV4_KV_BUF_LINEAR_F32, context->buffers[cfg->indexKCacheBufferIndex], maxSlots, cfg->indexHeadDim, ratio);
 }
 
 struct Dsv4TreeDsaIdxSave {

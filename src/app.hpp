@@ -58,7 +58,11 @@ typedef struct {
     NnUint treeCommitBranch; // 0 = none, 1..3 = commit winning branch w from previous tree at treeCommitPos
     NnUint treeCommitPos;
     NnUint treeCommitToken;
-    NnUint kvSnapOp; // bit 1 = save SWA/DSpark 2x rings after write, bit 2 = restore before write
+    NnUint kvSaveSlot;       // UINT_MAX = none
+    NnUint kvSaveLen;        // committed token count to save
+    NnUint kvLoadSlot;       // UINT_MAX = none
+    NnUint kvSlotFlags;      // DSV4_KV_SLOT_FLAG_*
+    NnUint kvSnapSlot;       // UINT_MAX = none
 } LlmControlPacket;
 
 class RootLlmInference {
@@ -81,7 +85,7 @@ public:
     void setProgram(NnUint program);
     void setTreeMode(NnUint mode);
     void setTreeCommit(NnUint branch, NnUint commitPos, NnUint commitTok);
-    void setKvSnapOp(NnUint op);
+    void syncKvSlot(NnUint saveSlot, NnUint saveLen, NnUint loadSlot, NnUint flags, NnUint snapSlot);
     void forward();
     void finish();
 };

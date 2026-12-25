@@ -237,8 +237,19 @@ void RootLlmInference::setTreeCommit(NnUint branch, NnUint commitPos, NnUint com
     controlPacket.treeCommitToken = commitTok;
 }
 
-void RootLlmInference::setKvSnapOp(NnUint op) {
-    controlPacket.kvSnapOp = op;
+void RootLlmInference::syncKvSlot(NnUint saveSlot, NnUint saveLen, NnUint loadSlot, NnUint flags, NnUint snapSlot) {
+    LlmControlPacket pkt;
+    std::memset(&pkt, 0, sizeof(pkt));
+    pkt.batchSize = 1u;
+    pkt.program = LLM_PROGRAM_KV_SLOT;
+    pkt.kvSaveSlot = saveSlot;
+    pkt.kvSaveLen = saveLen;
+    pkt.kvLoadSlot = loadSlot;
+    pkt.kvSlotFlags = flags;
+    pkt.kvSnapSlot = snapSlot;
+    if (network != nullptr)
+        network->writeAll(&pkt, sizeof(LlmControlPacket));
+    dsv4ExecuteKvSlotOp(saveSlot, saveLen, loadSlot, flags, snapSlot);
 }
 
 void RootLlmInference::setPosition(NnUint position) {
@@ -267,16 +278,12 @@ void RootLlmInference::forward() {
     gDsv4TreeCommitBranch = controlPacket.treeCommitBranch;
     gDsv4TreeCommitPos = controlPacket.treeCommitPos;
     gDsv4TreeCommitToken = controlPacket.treeCommitToken;
-    gDsv4KvSnapOp = controlPacket.kvSnapOp;
-    gDsv4KvSnapOp = controlPacket.kvSnapOp;
     if (network != nullptr)
         network->writeAll(&controlPacket, sizeof(LlmControlPacket));
     executor->forward(controlPacket.program);
     if (controlPacket.program == 0u) {
         controlPacket.treeCommitBranch = 0u;
         gDsv4TreeCommitBranch = 0u;
-        controlPacket.kvSnapOp = 0u;
-        gDsv4KvSnapOp = 0u;
     }
 }
 
@@ -303,6 +310,12 @@ bool WorkerLlmInference::tryReadControlPacket() {
     if (controlPacket.batchSize == 0) {
         printf("🛑 Stop signal\n");
         isFinished = true;
+        return true;
+    }
+    if (controlPacket.program == LLM_PROGRAM_KV_SLOT) {
+        dsv4ExecuteKvSlotOp(controlPacket.kvSaveSlot, controlPacket.kvSaveLen,
+            controlPacket.kvLoadSlot, controlPacket.kvSlotFlags, controlPacket.kvSnapSlot);
+        program = LLM_PROGRAM_KV_SLOT;
         return true;
     }
     gDsv4TreeCommitBranch = controlPacket.treeCommitBranch;
@@ -450,6 +463,10 @@ void runWorkerApp(AppCliArgs *args) {
                 }
                 if (inference.isFinished)
                     break;
+                if (inference.program == LLM_PROGRAM_KV_SLOT) {
+                    isFirstAttempt = true;
+                    continue;
+                }
 
                 if (args->netTurbo && !isTurboEnabled) {
                     network->setTurbo(true);

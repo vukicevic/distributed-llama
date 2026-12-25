@@ -1324,12 +1324,13 @@ static void testDsaEndToEnd() {
             splitPos, winBranch, maxTreeDiff, maxPostDiff);
     }
 
-    // 4. Bit-exact multi-turn KV prefix reuse via SWA 2x ring snapshot across >window <think> overwrite!
+    // 4. Bit-exact multi-slot LRU KV switching + SWA 2x ring snapshot across >window <think> + unrelated Chat B overwrite!
     {
         const int altTail[8] = { 4, 18, 27, 33, 6, 44, 12, 21 };
         auto makeExec = [&](std::unique_ptr<LlmHeader> &hOut, std::unique_ptr<LlmGraph> &gOut,
                             std::unique_ptr<NnNetExecution> &eOut, std::vector<NnExecutorDevice> &dOut,
                             std::unique_ptr<NnFakeNodeSynchronizer> &sOut, std::unique_ptr<NnExecutor> &exOut) {
+            dsv4ClearKvRegistry();
             hOut = loadLlmHeader(model, LLM_MAGIC_DSV41, mainPath, seqLen, F_Q80);
             gOut = model.buildGraph(hOut.get(), 1u, nBatches);
             eOut.reset(new NnNetExecution(4u, &gOut->netConfig));
@@ -1342,7 +1343,6 @@ static void testDsaEndToEnd() {
 
         std::vector<float> refOut;
         {
-            gDsv4KvSnapOp = 0u;
             std::unique_ptr<LlmHeader> h; std::unique_ptr<LlmGraph> g;
             std::unique_ptr<NnNetExecution> exec; std::vector<NnExecutorDevice> devs;
             std::unique_ptr<NnFakeNodeSynchronizer> sync; std::unique_ptr<NnExecutor> ex;
@@ -1361,7 +1361,6 @@ static void testDsaEndToEnd() {
 
         std::vector<float> snapOut;
         {
-            gDsv4KvSnapOp = 0u;
             std::unique_ptr<LlmHeader> h; std::unique_ptr<LlmGraph> g;
             std::unique_ptr<NnNetExecution> exec; std::vector<NnExecutorDevice> devs;
             std::unique_ptr<NnFakeNodeSynchronizer> sync; std::unique_ptr<NnExecutor> ex;
@@ -1369,27 +1368,35 @@ static void testDsaEndToEnd() {
             float *posPipe = (float *)exec->pipes[g->positionPipeIndex];
             float *tokPipe = (float *)exec->pipes[g->tokenPipeIndex];
             float *outPipe = (float *)exec->pipes[g->outputPipeIndex];
+            // Chat A (Slot 0): prefill 0..9 + save prefill-end ring snapshot
             exec->setBatchSize(4u);
             for (NnUint p = 0u; p < 8u; p += 4u) {
                 for (NnUint b = 0u; b < 4u; b++) { posPipe[b] = (float)(p + b); tokPipe[b] = (float)seq[p + b]; }
                 ex->forward(0u);
             }
-            gDsv4KvSnapOp = 1u;
             exec->setBatchSize(2u);
             posPipe[0] = 8.0f; tokPipe[0] = (float)seq[8];
             posPipe[1] = 9.0f; tokPipe[1] = (float)seq[9];
             ex->forward(0u);
-            gDsv4KvSnapOp = 0u;
+            dsv4ExecuteKvSlotOp(UINT_MAX, 0u, UINT_MAX, DSV4_KV_SLOT_FLAG_SAVE_SNAP, 0u);
+            // Chat A generates 22 <think> tokens (10..31) -> wraps 16-slot ring!
             exec->setBatchSize(1u);
             for (NnUint p = 10u; p < 32u; p++) {
                 posPipe[0] = (float)p; tokPipe[0] = (float)((p * 7u + 3u) % vocab);
                 ex->forward(0u);
             }
-            gDsv4KvSnapOp = 2u;
+            // Switch to unrelated Chat B (Slot 1): save Slot 0, then overwrite ALL SWA + DSA + Engram buffers with 24 bogus tokens!
+            dsv4ExecuteKvSlotOp(0u, 32u, UINT_MAX, 0u, 1u);
+            exec->setBatchSize(4u);
+            for (NnUint p = 0u; p < 24u; p += 4u) {
+                for (NnUint b = 0u; b < 4u; b++) { posPipe[b] = (float)(p + b); tokPipe[b] = (float)((p + b + 19u) % vocab); }
+                ex->forward(0u);
+            }
+            // Switch BACK to Chat A (Slot 0) with LOAD_SNAP, roll back to even pos=8, run altTail[0..7]!
+            dsv4ExecuteKvSlotOp(1u, 24u, 0u, DSV4_KV_SLOT_FLAG_LOAD_SNAP, 0u);
             exec->setBatchSize(4u);
             for (NnUint b = 0u; b < 4u; b++) { posPipe[b] = (float)(8u + b); tokPipe[b] = (float)altTail[b]; }
             ex->forward(0u);
-            gDsv4KvSnapOp = 0u;
             for (NnUint b = 0u; b < 4u; b++) { posPipe[b] = (float)(12u + b); tokPipe[b] = (float)altTail[4u + b]; }
             ex->forward(0u);
             snapOut.assign(outPipe + (NnSize)3u * vocab, outPipe + (NnSize)4u * vocab);
@@ -1400,7 +1407,8 @@ static void testDsaEndToEnd() {
             maxSnapDiff = std::max(maxSnapDiff, std::fabs(snapOut[v] - refOut[v]));
         }
         assert(maxSnapDiff < 1e-4f);
-        printf("[PASS] Multi-turn SWA 2x ring snapshot + DSA rollback across >2x window overwrite (diff=%.2e)\n", maxSnapDiff);
+        printf("[PASS] Multi-slot LRU switch (Chat A -> Chat B -> Chat A) + SWA ring snapshot + DSA rollback (diff=%.2e)\n", maxSnapDiff);
+        dsv4ClearKvRegistry();
     }
 
     unsetenv("DLLAMA_DSA_MODEL");

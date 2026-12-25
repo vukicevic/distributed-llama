@@ -19,38 +19,73 @@
 #if defined(__linux__)
 #include <mutex>
 #include <cstdlib>
+#include <cstdio>
+#ifndef MAP_HUGE_SHIFT
+#define MAP_HUGE_SHIFT 26
+#endif
+#ifndef MAP_HUGE_1GB
+#define MAP_HUGE_1GB (30 << MAP_HUGE_SHIFT)
+#endif
 struct ThpArena {
     std::mutex mu;
     std::vector<std::pair<void *, NnSize>> slabs;
     NnByte *cur = nullptr;
     NnSize rem = 0;
     bool enabled;
+    bool try1gb;
+    NnUint slabs1gb = 0u;
     ThpArena() {
         const char *e = std::getenv("DLLAMA_NO_THP");
         enabled = !(e != nullptr && e[0] == '1');
+        const char *h1 = std::getenv("DLLAMA_HUGEPAGE_1GB");
+        try1gb = (h1 != nullptr && h1[0] == '1');
     }
     NnByte *alloc(NnSize size) {
         if (!enabled || size < 65536u) return nullptr;
         const NnSize aligned = (size + BUFFER_ALIGNMENT - 1u) & ~((NnSize)BUFFER_ALIGNMENT - 1u);
         std::lock_guard<std::mutex> lock(mu);
         if (aligned > rem) {
-            const NnSize hp = (NnSize)2u << 20;
-            const NnSize slabMin = (NnSize)16u << 20;
-            const NnSize rawSize = ((std::max(aligned, slabMin) + hp - 1u) & ~(hp - 1u));
-            // Over-allocate by 2 MB so the usable base is guaranteed 2 MB aligned for THP
-            void *p = mmap(nullptr, rawSize + hp, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if (p == MAP_FAILED) return nullptr;
-            uintptr_t addr = (uintptr_t)p;
-            uintptr_t alignedAddr = (addr + hp - 1u) & ~(hp - 1u);
-            if (alignedAddr > addr) munmap(p, alignedAddr - addr);
-            uintptr_t tail = (addr + rawSize + hp) - (alignedAddr + rawSize);
-            if (tail > 0) munmap((void *)(alignedAddr + rawSize), tail);
-            void *base = (void *)alignedAddr;
-            madvise(base, rawSize, MADV_HUGEPAGE);
-            mlock(base, rawSize);
-            slabs.push_back(std::make_pair(base, rawSize));
-            cur = (NnByte *)base;
-            rem = rawSize;
+            bool got1gb = false;
+#if defined(MAP_HUGETLB)
+            if (try1gb) {
+                const NnSize hp1g = (NnSize)1u << 30;
+                const NnSize raw1g = ((aligned + hp1g - 1u) & ~(hp1g - 1u));
+                void *p1g = mmap(nullptr, raw1g, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_HUGE_1GB, -1, 0);
+                if (p1g != MAP_FAILED) {
+                    if (slabs1gb == 0u)
+                        printf("🧠 Using 1 GB HugeTLB slabs for weight/buffer arena\n");
+                    slabs1gb++;
+                    slabs.push_back(std::make_pair(p1g, raw1g));
+                    cur = (NnByte *)p1g;
+                    rem = raw1g;
+                    got1gb = true;
+                } else {
+                    if (slabs1gb > 0u)
+                        printf("🧠 Allocated %u x 1 GB HugeTLB slabs; spilling remainder to 2 MB THP\n", slabs1gb);
+                    try1gb = false;
+                }
+            }
+#endif
+            if (!got1gb) {
+                const NnSize hp = (NnSize)2u << 20;
+                const NnSize slabMin = (NnSize)16u << 20;
+                const NnSize rawSize = ((std::max(aligned, slabMin) + hp - 1u) & ~(hp - 1u));
+                // Over-allocate by 2 MB so the usable base is guaranteed 2 MB aligned for THP
+                void *p = mmap(nullptr, rawSize + hp, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                if (p == MAP_FAILED) return nullptr;
+                uintptr_t addr = (uintptr_t)p;
+                uintptr_t alignedAddr = (addr + hp - 1u) & ~(hp - 1u);
+                if (alignedAddr > addr) munmap(p, alignedAddr - addr);
+                uintptr_t tail = (addr + rawSize + hp) - (alignedAddr + rawSize);
+                if (tail > 0) munmap((void *)(alignedAddr + rawSize), tail);
+                void *base = (void *)alignedAddr;
+                madvise(base, rawSize, MADV_HUGEPAGE);
+                mlock(base, rawSize);
+                slabs.push_back(std::make_pair(base, rawSize));
+                cur = (NnByte *)base;
+                rem = rawSize;
+            }
         }
         NnByte *out = cur;
         cur += aligned;

@@ -17,6 +17,8 @@ export DLLAMA_ENGRAM_RAM=1,4,5,1,4,5
 export DLLAMA_ROUTER_Q80=1
 export DLLAMA_DENSE_Q4=q40_wqa
 export DLLAMA_TOPK_LOGITS=64
+export DLLAMA_HUGEPAGE_1GB=1
+export DLLAMA_KV_CACHE_SLOTS=8
 export DLLAMA_DSA_MODEL=$M/dllama_dsa_dsv41_q80.m
 export DLLAMA_DSPARK_MODEL=$M/dllama_dspark_dsv41_mxfp4_q80.m
 export DLLAMA_DSPARK_CONF_FILE=/tmp/dspark_conf.txt
@@ -46,7 +48,7 @@ nohup srun --overlap --jobid=$J -w hpc-a --export=ALL \
   --tokenizer $M/dllama_tokenizer_dsv41.t \
   --buffer-float-type q80 \
   --nthreads 20 \
-  --max-seq-len 131072 \
+  --max-seq-len 262144 \
   --temperature 1.0 --topp 0.95 \
   --spec-draft 5 \
   --host 0.0.0.0 --port 9999 \
