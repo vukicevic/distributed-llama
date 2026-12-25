@@ -13,7 +13,7 @@ run_node() {
     fi
 }
 
-PIN_IRQS_CMD='for line in $(grep -E "ens3f0|cluster0" /proc/interrupts | awk "{gsub(\":\",\"\",\$1); print \$1 \":\" \$NF}"); do irq=${line%%:*}; q=${line##*:}; [ -w "/proc/irq/$irq/smp_affinity_list" ] || continue; if [[ "$q" == *-15 ]]; then echo 20 > "/proc/irq/$irq/smp_affinity_list" 2>/dev/null || true; else echo 20-21 > "/proc/irq/$irq/smp_affinity_list" 2>/dev/null || true; fi; done'
+PIN_IRQS_CMD='python3 -c "import os; [open(f\"/proc/irq/{l.split()[0].rstrip(chr(58))}/smp_affinity_list\",\"w\").write(\"20\" if l.split()[-1].endswith(\"-15\") else \"20-21\") for l in open(\"/proc/interrupts\") if (\"ens3f0\" in l or \"cluster0\" in l) and os.path.exists(f\"/proc/irq/{l.split()[0].rstrip(chr(58))}/smp_affinity_list\")]" 2>/dev/null || true'
 
 if [ "$MODE" = "off" ] || [ "$MODE" = "--off" ]; then
     echo "Restoring standard TCP config (MTU 9000, 63 queues, rx-usecs 1)..."
