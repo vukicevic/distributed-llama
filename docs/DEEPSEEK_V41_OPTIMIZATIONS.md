@@ -1,6 +1,6 @@
 # DeepSeek-V4.1-Flash Distributed CPU Optimization Guide
 
-This document summarizes the architecture, optimizations, tuning knobs, and measured benchmarks for running **DeepSeek-V4.1-Flash** (40 layers, 128K context, MoE `MXFP4`, DSA compressed KV + indexer, split in-RAM Engram, and 3-layer DSpark speculative drafting) on a 4-node / 8-socket Broadwell-EP CPU cluster.
+This document summarizes the architecture, optimizations, tuning knobs, and measured benchmarks for running **DeepSeek-V4.1-Flash** (40 layers, 256K context, MoE `MXFP4`, DSA compressed KV + indexer, split in-RAM Engram, and 3-layer DSpark speculative drafting) on a 4-node / 8-socket Broadwell-EP CPU cluster.
 
 ---
 
@@ -21,7 +21,7 @@ This document summarizes the architecture, optimizations, tuning knobs, and meas
 ### A. Parallel Weight Loading & Memory Layout
 * **Parallelized Streaming & Repacking (`aa019a5`, `fadfd91`, `c08a222`):** 4-thread `pread` + `MADV_SEQUENTIAL`, double-buffered 16-thread AVX2 repacking (`Q40x8`, `Q80x8`, `MXFP4x8`), parallel multi-socket weight sends, and once-per-host SHM broadcast relay (cuts cold 40L load to ~5.5–6 min).
 * **Split In-RAM Engram (`db46001`, `048a7fc`, `6b046e1`):** Distributes Engram embedding tables across 6 sockets in RAM (`DLLAMA_ENGRAM_RAM=1,4,5,1,4,5`) backed by 2 MB THP (`MADV_HUGEPAGE`), synced via `SYNC_FROM_NODE` with batch token indices in `LlmControlPacket`.
-* **2 MB Hugepages (`nn-cpu.cpp`):** 2 MB-aligned `mmap` + `madvise(MADV_HUGEPAGE)` slab arena backs >99% of model RAM (`~40.2 / 40.6 GB` `AnonHugePages` per socket).
+* **2 MB Hugepages (`nn-cpu.cpp`):** 2 MB-aligned `mmap` + `madvise(MADV_HUGEPAGE)` slab arena backs >99% of model RAM (`~40.2 / 40.6 GB` `AnonHugePages` per socket), with opt-in local-NUMA-guarded `1 GB` HugeTLB slabs (`DLLAMA_HUGEPAGE_1GB=1`, `d172bc4`) that gracefully spill any remainder to 2 MB THP.
 
 ### B. Compute Kernels & On-the-Fly Quantization
 * **Register-Tiled AVX2 `MultiPre` (`ddc97cb`, `2f3b8aa`):** Templated `MultiPre<M>` (`Q40x8`, `Q80x8`, `MXFP4x8`) for batched verification and L2-chunked `batch=32` prefill; `M=1` dispatches to 2×8 interleaved `Core` kernels (`426171d`).
@@ -47,7 +47,8 @@ This document summarizes the architecture, optimizations, tuning knobs, and meas
 * **Extended O(1) Suffix Lookup (`3183c0a`, `b108bd3`):** Hash-indexed longest-suffix lookup over current conversation history (`m=2 → 3`, `m=3..4 → 5`, `m=5 → 8`, `m>=6 → /tmp/suffix_max.txt`, up to `k=15` with `BATCH_MODE_SPEC_OR_LAST > 16`), verified by DSpark step 0. Peak measured setting: **`suffix_max = 8`**.
 * **Bit-Exact 2/3-Branch Mini-Tree Verification (`b108bd3`):** Evaluates flat candidate branches `[tok, t0, t1(, t2)]` at `[pos, pos+1, pos+1(, pos+1)]` in one verify forward with isolated per-branch SWA KV slots, DSA compressed KV & indexer K vectors (`ratio=1` & `ratio=2`), and Engram history, committing the winning branch on the next forward (`0.00e+00` diff in unit tests). Peak measured setting on CPU MoE: **`tree_mode = force2`** (2 branches on uncertain steps; 3rd branch regresses due to MoE expert fan-out cost).
 
-### E. Multi-Turn Prefix & KV Cache Reuse (`8a55f1b`)
+### E. Multi-Slot LRU Prefix & KV Cache Reuse (`8a55f1b`, `554a96e`)
+* **8-Slot LRU KV Cache Pool (`DLLAMA_KV_CACHE_SLOTS=8`, `554a96e`):** Keeps up to 8 simultaneous conversations in RAM across root and all 7 workers (saving SWA 2x rings, DSpark 2x rings, active DSA compressed KV/indexer K scaled to actual conversation length, Engram history, and per-slot `<think>` ring snapshots via zero-compute `LLM_PROGRAM_KV_SLOT` broadcast), so Open WebUI background title/tag jobs and switching between multiple open chats never evict active conversations.
 * **Exact Token-Level LCP Matching (`src/dllama-api.cpp`):** Always renders and tokenizes the full conversation (`fullTokens`) and matches token-by-token against committed `kvTokens`, replacing fragile string-level `NaiveCache`.
 * **Live 2× Ring Reuse:** When rollback distance `<= min(slidingWindow, dsparkSlidingWindow)` (128 tokens) with even DSA `ratio=2` alignment, skips directly to `startPos = lcp`.
 * **2× Ring Snapshot for `<think>`-Stripped Turns (`gDsv4KvSnapOp`):** Automatically snapshots the ~11.3 MB/socket SWA + DSpark 2× rings at the end of prefill. When a thinking turn emits >128 tokens and clients (Open WebUI / Chat UI) strip `<think>...</think>` on the next turn, restores the snapshot in `<0.3 ms` while preserving linear DSA compressed KV, DSA indexer K, and Engram history (`0.00e+00` diff in unit tests).
@@ -85,7 +86,7 @@ This document summarizes the architecture, optimizations, tuning knobs, and meas
 ### Decode & Prefill Throughput
 | Workload | Throughput | Notes |
 |---|---:|---|
-| 1,700-token Prefill (`batch=32`) | **72.2 tok/s** | Up from 59.2 tok/s (+22.0%); exact `ZEBRA-7391-QUARTZ` recall |
+| 1,700-token Prefill (`batch=32`) | **73.0 tok/s** | Up from 59.2 tok/s (+23.3%, 256K context + 223x1GB HugeTLB); exact recall |
 | Prose (`EXPLAIN`, `temp=1.0`) | **28–31 tok/s** | `tree_mode=force2` yields **+4.0%** on uncertain prose (`26.55 → 27.62 tok/s`, `tok/fwd 1.91 → 2.12`) |
 | Thinking (`THINK`, `effort=low`) | **35–37 tok/s** | Exact math recall (`10:36 AM`) |
 | Code Generation (`CODE`) | **37–41 tok/s** | ~3.4–4.1 `tok/fwd` |
@@ -113,6 +114,8 @@ This document summarizes the architecture, optimizations, tuning knobs, and meas
 | `/tmp/dspark_conf.txt` (`DLLAMA_DSPARK_CONF_FILE`) | `auto` | Live confidence mode (`auto` or fixed threshold e.g. `0.50`) |
 | `/tmp/suffix_max.txt` (`DLLAMA_SUFFIX_MAX_FILE`) | `8` | Live extended O(1) suffix max draft length (`0..15`) |
 | `/tmp/tree_mode.txt` | `force2` | Live mini-tree verification mode (`0`, `auto`, `force2`, `force3`) |
+| `DLLAMA_KV_CACHE_SLOTS` | `8` | Multi-slot LRU KV prefix cache slots (default 8, 1..32) |
+| `DLLAMA_HUGEPAGE_1GB` | `1` | Use local-NUMA 1 GB HugeTLB slabs when available, spilling to 2 MB THP |
 
 ---
 
@@ -126,6 +129,6 @@ make clean && make -j16 dllama dllama-api dsv41-ops-test
 ./dsv41-ops-test
 DLLAMA_DENSE_Q4=q40_wqa ./dsv41-ops-test
 
-# Launch 40L 128K cluster on an active Slurm allocation (named llm-dl)
+# Launch 40L 256K cluster on an active Slurm allocation (named llm-dl)
 bash scripts/launch-dsv41-cluster.sh
 ```
