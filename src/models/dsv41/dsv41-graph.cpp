@@ -631,8 +631,8 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
                 const NnUint sl = (NnUint)h->dsaKvSources[s];
                 const NnUint r = (h->compressRatios[sl] > 0) ? (NnUint)h->compressRatios[sl] : 1u;
                 const NnUint nSlots = std::max(1u, (h->seqLen + r - 1u) / r);
-                dsaCompKvCacheBufs[s] = nodeBuilder.addBuffer("dsa_comp_kv_cache", size2D(F_32, nSlots, h->headDim), true);
-                dsaIdxKCacheBufs[s] = nodeBuilder.addBuffer("dsa_idx_k_cache", size2D(F_32, nSlots, h->dsaIndexHeadDim), true);
+                dsaCompKvCacheBufs[s] = nodeBuilder.addBuffer("dsa_comp_kv_cache", size2D(F_16, nSlots, h->headDim), true);
+                dsaIdxKCacheBufs[s] = nodeBuilder.addBuffer("dsa_idx_k_cache", size2D(F_16, nSlots, h->dsaIndexHeadDim), true);
                 if (r > 1u) {
                     dsaKvStateBufs[s] = nodeBuilder.addBuffer("dsa_kv_state", size2D(F_32, 16u, h->headDim), true);
                     dsaScoreStateBufs[s] = nodeBuilder.addBuffer("dsa_score_state", size2D(F_32, 16u, h->headDim), true);
@@ -671,7 +671,7 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
             dsparkShOutBuf = nodeBuilder.addBuffer("dspark_sh_out", size2D(F_32, nBatches, h->dim));
             dsparkKvCacheBufs.resize(h->dsparkNLayers);
             for (NnUint dl = 0u; dl < h->dsparkNLayers; dl++)
-                dsparkKvCacheBufs[dl] = nodeBuilder.addBuffer("dspark_kv_cache", size2D(F_32, dsparkRingCap, h->headDim));
+                dsparkKvCacheBufs[dl] = nodeBuilder.addBuffer("dspark_kv_cache", size2D(F_16, dsparkRingCap, h->headDim));
         }
 
         // Segment 0: Embedding + Engram lookup (root-only disk pread OR split in-RAM across owner nodes)
@@ -826,7 +826,7 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
                     h->seqLen, ropeTheta, ropeOrig, h->ropeYarnFactor, h->ropeYarnBetaFast, h->ropeYarnBetaSlow, 0u });
 
             // KV MQA: wkv -> norm -> RoPE -> rollback-safe 2x ring write
-            const NnUint kvCacheBuf = nodeBuilder.addBuffer("swa_kv_cache", size2D(F_32, mainRingCap, h->headDim));
+            const NnUint kvCacheBuf = nodeBuilder.addBuffer("swa_kv_cache", size2D(F_16, mainRingCap, h->headDim));
             att.addOp(OP_MATMUL, "block_wkv", il, BUF(curQBuf), BUF(kvBuf), g.wkvSize, plainMatmul);
             att.addOp(OP_INV_RMS, "block_kv_inv_rms", il, BUF(kvBuf), BUF(invRmsBuf),
                 size0(), NnInvRmsOpConfig{ h->normEpsilon, 1u });

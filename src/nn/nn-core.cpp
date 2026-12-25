@@ -54,6 +54,10 @@ NnOpQuantType getOpQuantType(NnFloatType input, NnFloatType weight, NnFloatType 
         if (weight == F_Q80)
             return F32_Q80_F32;
     }
+    if (input == F_32 && output == F_16) {
+        if (weight == F_UNK || weight == F_32)
+            return F32_F32_F16;
+    }
     if (input == F_32 && output == F_Q80) {
         if (weight == F_UNK || weight == F_32)
             return F32_F32_Q80;

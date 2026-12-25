@@ -172,8 +172,8 @@ static void testRopeAndSwa() {
     for (NnUint i = 0; i < nHeads * headDim; i++)
         assertClose(qWork[i], qOrig[i], 1e-5f, "rope_inv_roundtrip");
 
-    // SWA-8 wrap test with learned sinks
-    std::vector<float> kvCache(win * headDim, 0.0f);
+    // SWA-8 wrap test with learned sinks (FP16 KV cache!)
+    std::vector<NnFp16> kvCache(win * headDim, 0u);
     std::vector<std::vector<float>> allKv(15, std::vector<float>(headDim));
     NnDsv4KvWriteOpConfig kwCfg{ 0u, win };
     NnByte *kvCachePtr = (NnByte *)kvCache.data();
@@ -184,8 +184,8 @@ static void testRopeAndSwa() {
         std::memset(&ctx, 0, sizeof(ctx));
         ctx.opConfig = &kwCfg; ctx.nBatches = 1u; ctx.pipes = pipes;
         ctx.input = &kvInP; ctx.inputSize = size2D(F_32, 1u, headDim);
-        ctx.output = &kvCachePtr; ctx.outputSize = size2D(F_32, win, headDim);
-        runThreaded(4u, 1u, &ctx, getCpuOpForward(OP_DSV4_KV_WRITE, F32_F32_F32));
+        ctx.output = &kvCachePtr; ctx.outputSize = size2D(F_16, win, headDim);
+        runThreaded(4u, 1u, &ctx, getCpuOpForward(OP_DSV4_KV_WRITE, F32_F32_F16));
     }
     // Attend at pos=14 -> should see positions [7..14] (8 tokens) + sink!
     std::vector<float> sinks = { 0.5f, -1.0f, 3.0f, 0.0f };
@@ -214,7 +214,7 @@ static void testRopeAndSwa() {
         for (NnUint d = 0; d < headDim; d++) {
             float ref = 0.0f;
             for (NnUint t = 0; t < 8u; t++) ref += (sc[t] / den) * allKv[7u + t][d];
-            assertClose(attOut[h * headDim + d], ref, 1e-5f, "swa_att_sinks");
+            assertClose(attOut[h * headDim + d], ref, 1e-3f, "swa_att_sinks_fp16");
         }
     }
     printf("[PASS] YaRN RoPE/deRoPE round-trip + SWA ring wrap + learned sinks\n");
@@ -1426,13 +1426,13 @@ static void testSwaSplitKvLongContext() {
     std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
 
     std::vector<float> qBuf(batch * localHeads * headDim);
-    std::vector<float> kvCache(cap * headDim);
-    std::vector<float> compKv(seqLen * headDim);
+    std::vector<NnFp16> kvCache(cap * headDim);
+    std::vector<NnFp16> compKv(seqLen * headDim);
     std::vector<int32_t> topk(batch * topK);
     std::vector<float> sinks(localHeads);
     for (float &v : qBuf) v = dist(rng);
-    for (float &v : kvCache) v = dist(rng);
-    for (float &v : compKv) v = dist(rng);
+    for (NnFp16 &v : kvCache) v = CONVERT_F32_TO_F16(dist(rng));
+    for (NnFp16 &v : compKv) v = CONVERT_F32_TO_F16(dist(rng));
     for (float &v : sinks) v = dist(rng);
     for (NnUint b = 0u; b < batch; b++)
         for (NnUint k = 0u; k < topK; k++)

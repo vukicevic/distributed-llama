@@ -141,10 +141,11 @@ enum NnOpQuantType {
     Q80_Q40_F32,
     Q80_MXFP4_F32,
     Q80_F32_F32,
+    F32_F32_F16,
 };
 
 #define N_OP_CODES (OP_DSV4_DSA_INDEX + 1)
-#define N_OP_QUANTS (Q80_F32_F32 + 1)
+#define N_OP_QUANTS (F32_F32_F16 + 1)
 
 enum NnPointerSource {
     SRC_PIPE,

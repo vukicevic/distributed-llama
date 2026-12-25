@@ -422,11 +422,53 @@ static void dsv4RopeForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnUint 
 }
 
 enum Dsv4KvBufKind {
-    DSV4_KV_BUF_RING = 0,       // SWA / DSpark 2x ring [cap, width] F32 (also snapshotted on prefill-end)
+    DSV4_KV_BUF_RING = 0,       // SWA / DSpark 2x ring [cap, width] F16 (also snapshotted on prefill-end)
     DSV4_KV_BUF_FULL_F32 = 1,   // DSA partial-group state [cap, width] F32
-    DSV4_KV_BUF_LINEAR_F32 = 2, // DSA compKv / idxK [maxSlots, width] F32 (save only up to ceil(len/ratio))
+    DSV4_KV_BUF_LINEAR_F16 = 2, // DSA compKv / idxK [maxSlots, width] F16 (save only up to ceil(len/ratio))
     DSV4_KV_BUF_LINEAR_I32 = 3, // Engram history [seqLen] int32 (save only up to len)
 };
+
+static inline void dsv4StoreF16(NnFp16 *dst, const float *src, NnUint n) {
+    NnUint i = 0u;
+#if defined(__AVX2__) && defined(__F16C__)
+    for (; i + 7u < n; i += 8u) {
+        __m128i h = _mm256_cvtps_ph(_mm256_loadu_ps(src + i), _MM_FROUND_TO_NEAREST_INT);
+        _mm_storeu_si128((__m128i *)(dst + i), h);
+    }
+#endif
+    for (; i < n; i++) dst[i] = CONVERT_F32_TO_F16(src[i]);
+}
+
+static inline float dsv4DotF32F16(const float *a, const NnFp16 *b, NnUint n) {
+    float dot = 0.0f;
+#if defined(__AVX2__) && defined(__F16C__)
+    __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+    NnUint d = 0u;
+    for (; d + 15u < n; d += 16u) {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + d), _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(b + d))), acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + d + 8u), _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(b + d + 8u))), acc1);
+    }
+    dot = horizontalSum_avx2(_mm256_add_ps(acc0, acc1));
+    for (; d < n; d++) dot += a[d] * CONVERT_F16_TO_F32(b[d]);
+#else
+    for (NnUint d = 0u; d < n; d++) dot += a[d] * CONVERT_F16_TO_F32(b[d]);
+#endif
+    return dot;
+}
+
+static inline void dsv4AxpyF32F16(float *out, const NnFp16 *v, float w, NnUint n) {
+#if defined(__AVX2__) && defined(__F16C__)
+    const __m256 vw = _mm256_set1_ps(w);
+    NnUint d = 0u;
+    for (; d + 7u < n; d += 8u) {
+        __m256 fv = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(v + d)));
+        _mm256_storeu_ps(out + d, _mm256_fmadd_ps(vw, fv, _mm256_loadu_ps(out + d)));
+    }
+    for (; d < n; d++) out[d] += w * CONVERT_F16_TO_F32(v[d]);
+#else
+    for (NnUint d = 0u; d < n; d++) out[d] += w * CONVERT_F16_TO_F32(v[d]);
+#endif
+}
 
 struct Dsv4KvBufDesc {
     Dsv4KvBufKind kind;
@@ -472,12 +514,14 @@ void dsv4ExecuteKvSlotOp(NnUint saveSlot, NnUint saveLen, NnUint loadSlot, NnUin
         for (size_t i = 0u; i < nBufs; i++) {
             const Dsv4KvBufDesc &d = gDsv4KvRegistry[i];
             NnSize bytes = 0u;
-            if (d.kind == DSV4_KV_BUF_RING || d.kind == DSV4_KV_BUF_FULL_F32) {
+            if (d.kind == DSV4_KV_BUF_RING) {
+                bytes = (NnSize)d.maxSlots * d.width * sizeof(NnFp16);
+            } else if (d.kind == DSV4_KV_BUF_FULL_F32) {
                 bytes = (NnSize)d.maxSlots * d.width * sizeof(float);
-            } else if (d.kind == DSV4_KV_BUF_LINEAR_F32) {
+            } else if (d.kind == DSV4_KV_BUF_LINEAR_F16) {
                 const NnUint r = d.ratio > 0u ? d.ratio : 1u;
                 const NnUint used = std::min(d.maxSlots, (saveLen + r - 1u) / r);
-                bytes = (NnSize)used * d.width * sizeof(float);
+                bytes = (NnSize)used * d.width * sizeof(NnFp16);
             } else if (d.kind == DSV4_KV_BUF_LINEAR_I32) {
                 const NnUint used = std::min(d.maxSlots, saveLen);
                 bytes = (NnSize)used * sizeof(std::int32_t);
@@ -495,7 +539,7 @@ void dsv4ExecuteKvSlotOp(NnUint saveSlot, NnUint saveLen, NnUint loadSlot, NnUin
         for (size_t i = 0u; i < nBufs; i++) {
             const Dsv4KvBufDesc &d = gDsv4KvRegistry[i];
             if (d.kind != DSV4_KV_BUF_RING) continue;
-            const NnSize bytes = (NnSize)d.maxSlots * d.width * sizeof(float);
+            const NnSize bytes = (NnSize)d.maxSlots * d.width * sizeof(NnFp16);
             st.ringSnap[i].resize(bytes);
             std::memcpy(st.ringSnap[i].data(), d.ptr, bytes);
         }
@@ -536,12 +580,12 @@ static void initDsv4KvWriteForward(NnCpuOpContext *context) {
     dsv4KvRegisterBuffer(DSV4_KV_BUF_RING, context->output[0], cap, context->inputSize.x, 1u);
 }
 
-static void dsv4KvWriteForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
+static void dsv4KvWriteForward_F32_F16(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
     const NnDsv4KvWriteOpConfig *cfg = (const NnDsv4KvWriteOpConfig *)context->opConfig;
     const float *positions = (const float *)context->pipes[cfg->positionPipeIndex];
     const NnUint headDim = context->inputSize.x;
     const NnUint cap = cfg->ringCapacity ? cfg->ringCapacity : cfg->windowSize;
-    float *cache = (float *)context->output[0];
+    NnFp16 *cache = (NnFp16 *)context->output[0];
     SPLIT_THREADS(start, end, headDim, nThreads, threadIndex);
     if (start >= end) return;
     if (gDsv4TreeCommitBranch > 1u) {
@@ -549,7 +593,7 @@ static void dsv4KvWriteForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnUi
         const NnUint srcSlot = (gDsv4TreeCommitPos + gDsv4TreeCommitBranch - 1u) % cap;
         std::memcpy(cache + (NnSize)dstSlot * headDim + start,
                     cache + (NnSize)srcSlot * headDim + start,
-                    (NnSize)(end - start) * sizeof(float));
+                    (NnSize)(end - start) * sizeof(NnFp16));
     }
     const bool isTree = (batchSize >= 3u && positions[1] == positions[2]);
     const NnUint pos0 = (NnUint)positions[0];
@@ -557,7 +601,7 @@ static void dsv4KvWriteForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnUi
         const NnUint pos = (NnUint)positions[b];
         const NnUint slot = (isTree && b >= 1u) ? ((pos0 + b) % cap) : (pos % cap);
         const float *src = (const float *)context->input[b];
-        std::memcpy(cache + (NnSize)slot * headDim + start, src + start, (NnSize)(end - start) * sizeof(float));
+        dsv4StoreF16(cache + (NnSize)slot * headDim + start, src + start, end - start);
     }
 }
 
@@ -603,29 +647,29 @@ struct Dsv4TreeDsaCompSave {
     NnUint compGroupIdx;
     std::vector<float> kv[3];
     std::vector<float> gate[3];
-    std::vector<float> compLat[3];
+    std::vector<NnFp16> compLat[3];
     Dsv4TreeDsaCompSave() : pos(UINT_MAX), nBranches(0u), compGroupIdx(UINT_MAX) {}
 };
-static std::unordered_map<const float *, Dsv4TreeDsaCompSave> gTreeDsaCompSave;
+static std::unordered_map<const NnFp16 *, Dsv4TreeDsaCompSave> gTreeDsaCompSave;
 
 static inline void dsv4SwaDsaHeadCore(
-    const float *q, const float *kvCache, const float *compressKv, const int32_t *topkRow,
+    const float *q, const NnFp16 *kvCache, const NnFp16 *compressKv, const int32_t *topkRow,
     NnUint startPos, NnUint nAttend, NnUint cap, NnUint compressTopK,
     NnUint headDim, float kqScale, float sinkVal,
     float *scores, int32_t *validComp, float *out, NnUint selfSlot = UINT_MAX,
-    NnUint treeCompGroup = UINT_MAX, const float *treeCompSelf = nullptr
+    NnUint treeCompGroup = UINT_MAX, const NnFp16 *treeCompSelf = nullptr
 ) {
     float maxScore = sinkVal;
     for (NnUint t = 0u; t < nAttend; t++) {
-        const float *k = kvCache + (NnSize)((startPos + t) % cap) * headDim;
-        const float sc = dsv4DotF32(q, k, headDim) * kqScale;
+        const NnFp16 *k = kvCache + (NnSize)((startPos + t) % cap) * headDim;
+        const float sc = dsv4DotF32F16(q, k, headDim) * kqScale;
         scores[t] = sc;
         if (sc > maxScore) maxScore = sc;
     }
     NnUint nSwa = nAttend;
     if (selfSlot != UINT_MAX) {
-        const float *ks = kvCache + (NnSize)selfSlot * headDim;
-        const float sc = dsv4DotF32(q, ks, headDim) * kqScale;
+        const NnFp16 *ks = kvCache + (NnSize)selfSlot * headDim;
+        const float sc = dsv4DotF32F16(q, ks, headDim) * kqScale;
         scores[nSwa++] = sc;
         if (sc > maxScore) maxScore = sc;
     }
@@ -635,8 +679,8 @@ static inline void dsv4SwaDsaHeadCore(
             const int32_t ci = topkRow[k];
             if (ci < 0) break;
             validComp[nComp] = ci;
-            const float *ck = ((NnUint)ci == treeCompGroup && treeCompSelf != nullptr) ? treeCompSelf : (compressKv + (NnSize)ci * headDim);
-            const float sc = dsv4DotF32(q, ck, headDim) * kqScale;
+            const NnFp16 *ck = ((NnUint)ci == treeCompGroup && treeCompSelf != nullptr) ? treeCompSelf : (compressKv + (NnSize)ci * headDim);
+            const float sc = dsv4DotF32F16(q, ck, headDim) * kqScale;
             scores[nSwa + nComp] = sc;
             if (sc > maxScore) maxScore = sc;
             nComp++;
@@ -662,19 +706,19 @@ static inline void dsv4SwaDsaHeadCore(
     const float invDenom = 1.0f / denom;
     std::memset(out, 0, (NnSize)headDim * sizeof(float));
     for (NnUint j = 0u; j < nAttend; j++)
-        dsv4AxpyF32(out, kvCache + (NnSize)((startPos + j) % cap) * headDim, scores[j] * invDenom, headDim);
+        dsv4AxpyF32F16(out, kvCache + (NnSize)((startPos + j) % cap) * headDim, scores[j] * invDenom, headDim);
     if (selfSlot != UINT_MAX)
-        dsv4AxpyF32(out, kvCache + (NnSize)selfSlot * headDim, scores[nAttend] * invDenom, headDim);
+        dsv4AxpyF32F16(out, kvCache + (NnSize)selfSlot * headDim, scores[nAttend] * invDenom, headDim);
     for (NnUint k = 0u; k < nComp; k++) {
-        const float *ck = ((NnUint)validComp[k] == treeCompGroup && treeCompSelf != nullptr) ? treeCompSelf : (compressKv + (NnSize)validComp[k] * headDim);
-        dsv4AxpyF32(out, ck, scores[nSwa + k] * invDenom, headDim);
+        const NnFp16 *ck = ((NnUint)validComp[k] == treeCompGroup && treeCompSelf != nullptr) ? treeCompSelf : (compressKv + (NnSize)validComp[k] * headDim);
+        dsv4AxpyF32F16(out, ck, scores[nSwa + k] * invDenom, headDim);
     }
 }
 
 // MQA multi-head tiled SWA+DSA attention: loads each KV vector ONCE into L1 and computes H Q-heads simultaneously!
 template<NnUint H>
 static inline void dsv4SwaDsaMultiHeadCore(
-    const float *qBase, const float *kvCache, const float *compressKv, const int32_t *topkRow,
+    const float *qBase, const NnFp16 *kvCache, const NnFp16 *compressKv, const int32_t *topkRow,
     NnUint startPos, NnUint nAttend, NnUint cap, NnUint compressTopK,
     NnUint headDim, float kqScale, const float *sinksH,
     float *scoresStride, NnUint scoreCap, int32_t *validComp, float *outBase
@@ -683,26 +727,26 @@ static inline void dsv4SwaDsaMultiHeadCore(
     for (NnUint h = 0u; h < H; h++) maxScore[h] = sinksH[h];
 
     for (NnUint t = 0u; t < nAttend; t++) {
-        const float *k = kvCache + (NnSize)((startPos + t) % cap) * headDim;
-#if defined(__AVX2__)
+        const NnFp16 *k = kvCache + (NnSize)((startPos + t) % cap) * headDim;
+#if defined(__AVX2__) && defined(__F16C__)
         __m256 acc[H];
         for (NnUint h = 0u; h < H; h++) acc[h] = _mm256_setzero_ps();
         NnUint d = 0u;
         for (; d + 7u < headDim; d += 8u) {
-            const __m256 kv = _mm256_loadu_ps(k + d);
+            const __m256 kv = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k + d)));
             for (NnUint h = 0u; h < H; h++)
                 acc[h] = _mm256_fmadd_ps(_mm256_loadu_ps(qBase + (NnSize)h * headDim + d), kv, acc[h]);
         }
         for (NnUint h = 0u; h < H; h++) {
             float dot = horizontalSum_avx2(acc[h]);
-            for (NnUint dd = d; dd < headDim; dd++) dot += qBase[(NnSize)h * headDim + dd] * k[dd];
+            for (NnUint dd = d; dd < headDim; dd++) dot += qBase[(NnSize)h * headDim + dd] * CONVERT_F16_TO_F32(k[dd]);
             const float sc = dot * kqScale;
             scoresStride[(NnSize)h * scoreCap + t] = sc;
             if (sc > maxScore[h]) maxScore[h] = sc;
         }
 #else
         for (NnUint h = 0u; h < H; h++) {
-            const float sc = dsv4DotF32(qBase + (NnSize)h * headDim, k, headDim) * kqScale;
+            const float sc = dsv4DotF32F16(qBase + (NnSize)h * headDim, k, headDim) * kqScale;
             scoresStride[(NnSize)h * scoreCap + t] = sc;
             if (sc > maxScore[h]) maxScore[h] = sc;
         }
@@ -715,26 +759,26 @@ static inline void dsv4SwaDsaMultiHeadCore(
             const int32_t ci = topkRow[ciIdx];
             if (ci < 0) break;
             validComp[nComp] = ci;
-            const float *ck = compressKv + (NnSize)ci * headDim;
-#if defined(__AVX2__)
+            const NnFp16 *ck = compressKv + (NnSize)ci * headDim;
+#if defined(__AVX2__) && defined(__F16C__)
             __m256 acc[H];
             for (NnUint h = 0u; h < H; h++) acc[h] = _mm256_setzero_ps();
             NnUint d = 0u;
             for (; d + 7u < headDim; d += 8u) {
-                const __m256 kv = _mm256_loadu_ps(ck + d);
+                const __m256 kv = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(ck + d)));
                 for (NnUint h = 0u; h < H; h++)
                     acc[h] = _mm256_fmadd_ps(_mm256_loadu_ps(qBase + (NnSize)h * headDim + d), kv, acc[h]);
             }
             for (NnUint h = 0u; h < H; h++) {
                 float dot = horizontalSum_avx2(acc[h]);
-                for (NnUint dd = d; dd < headDim; dd++) dot += qBase[(NnSize)h * headDim + dd] * ck[dd];
+                for (NnUint dd = d; dd < headDim; dd++) dot += qBase[(NnSize)h * headDim + dd] * CONVERT_F16_TO_F32(ck[dd]);
                 const float sc = dot * kqScale;
                 scoresStride[(NnSize)h * scoreCap + nAttend + nComp] = sc;
                 if (sc > maxScore[h]) maxScore[h] = sc;
             }
 #else
             for (NnUint h = 0u; h < H; h++) {
-                const float sc = dsv4DotF32(qBase + (NnSize)h * headDim, ck, headDim) * kqScale;
+                const float sc = dsv4DotF32F16(qBase + (NnSize)h * headDim, ck, headDim) * kqScale;
                 scoresStride[(NnSize)h * scoreCap + nAttend + nComp] = sc;
                 if (sc > maxScore[h]) maxScore[h] = sc;
             }
@@ -768,13 +812,13 @@ static inline void dsv4SwaDsaMultiHeadCore(
     }
 
     for (NnUint t = 0u; t < nAttend; t++) {
-        const float *v = kvCache + (NnSize)((startPos + t) % cap) * headDim;
-#if defined(__AVX2__)
+        const NnFp16 *v = kvCache + (NnSize)((startPos + t) % cap) * headDim;
+#if defined(__AVX2__) && defined(__F16C__)
         __m256 vw[H];
         for (NnUint h = 0u; h < H; h++) vw[h] = _mm256_set1_ps(scoresStride[(NnSize)h * scoreCap + t] * invDenom[h]);
         NnUint d = 0u;
         for (; d + 7u < headDim; d += 8u) {
-            const __m256 vv = _mm256_loadu_ps(v + d);
+            const __m256 vv = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(v + d)));
             for (NnUint h = 0u; h < H; h++) {
                 float *oh = outBase + (NnSize)h * headDim + d;
                 _mm256_storeu_ps(oh, _mm256_fmadd_ps(vw[h], vv, _mm256_loadu_ps(oh)));
@@ -782,21 +826,21 @@ static inline void dsv4SwaDsaMultiHeadCore(
         }
         for (NnUint h = 0u; h < H; h++) {
             const float w = scoresStride[(NnSize)h * scoreCap + t] * invDenom[h];
-            for (NnUint dd = d; dd < headDim; dd++) outBase[(NnSize)h * headDim + dd] += w * v[dd];
+            for (NnUint dd = d; dd < headDim; dd++) outBase[(NnSize)h * headDim + dd] += w * CONVERT_F16_TO_F32(v[dd]);
         }
 #else
         for (NnUint h = 0u; h < H; h++)
-            dsv4AxpyF32(outBase + (NnSize)h * headDim, v, scoresStride[(NnSize)h * scoreCap + t] * invDenom[h], headDim);
+            dsv4AxpyF32F16(outBase + (NnSize)h * headDim, v, scoresStride[(NnSize)h * scoreCap + t] * invDenom[h], headDim);
 #endif
     }
     for (NnUint k = 0u; k < nComp; k++) {
-        const float *cv = compressKv + (NnSize)validComp[k] * headDim;
-#if defined(__AVX2__)
+        const NnFp16 *cv = compressKv + (NnSize)validComp[k] * headDim;
+#if defined(__AVX2__) && defined(__F16C__)
         __m256 vw[H];
         for (NnUint h = 0u; h < H; h++) vw[h] = _mm256_set1_ps(scoresStride[(NnSize)h * scoreCap + nAttend + k] * invDenom[h]);
         NnUint d = 0u;
         for (; d + 7u < headDim; d += 8u) {
-            const __m256 vv = _mm256_loadu_ps(cv + d);
+            const __m256 vv = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(cv + d)));
             for (NnUint h = 0u; h < H; h++) {
                 float *oh = outBase + (NnSize)h * headDim + d;
                 _mm256_storeu_ps(oh, _mm256_fmadd_ps(vw[h], vv, _mm256_loadu_ps(oh)));
@@ -804,11 +848,11 @@ static inline void dsv4SwaDsaMultiHeadCore(
         }
         for (NnUint h = 0u; h < H; h++) {
             const float w = scoresStride[(NnSize)h * scoreCap + nAttend + k] * invDenom[h];
-            for (NnUint dd = d; dd < headDim; dd++) outBase[(NnSize)h * headDim + dd] += w * cv[dd];
+            for (NnUint dd = d; dd < headDim; dd++) outBase[(NnSize)h * headDim + dd] += w * CONVERT_F16_TO_F32(cv[dd]);
         }
 #else
         for (NnUint h = 0u; h < H; h++)
-            dsv4AxpyF32(outBase + (NnSize)h * headDim, cv, scoresStride[(NnSize)h * scoreCap + nAttend + k] * invDenom[h], headDim);
+            dsv4AxpyF32F16(outBase + (NnSize)h * headDim, cv, scoresStride[(NnSize)h * scoreCap + nAttend + k] * invDenom[h], headDim);
 #endif
     }
 }
@@ -816,9 +860,9 @@ static inline void dsv4SwaDsaMultiHeadCore(
 static void dsv4SwaAttForward_F32_F32_F32(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
     const NnDsv4SwaAttOpConfig *cfg = (const NnDsv4SwaAttOpConfig *)context->opConfig;
     const float *positions = (const float *)context->pipes[cfg->positionPipeIndex];
-    const float *kvCache = (const float *)context->buffers[cfg->kvCacheBufferIndex];
-    const float *compressKv = (cfg->compressTopK > 0u && cfg->compressKvBufferIndex != ~0u)
-        ? (const float *)context->buffers[cfg->compressKvBufferIndex] : nullptr;
+    const NnFp16 *kvCache = (const NnFp16 *)context->buffers[cfg->kvCacheBufferIndex];
+    const NnFp16 *compressKv = (cfg->compressTopK > 0u && cfg->compressKvBufferIndex != ~0u)
+        ? (const NnFp16 *)context->buffers[cfg->compressKvBufferIndex] : nullptr;
     const int32_t *compressTopk = (compressKv != nullptr && cfg->compressTopkBufferIndex != ~0u)
         ? (const int32_t *)context->buffers[cfg->compressTopkBufferIndex] : nullptr;
     const float *sinks = (const float *)context->weight;
@@ -840,7 +884,7 @@ static void dsv4SwaAttForward_F32_F32_F32(NnUint nThreads, NnUint threadIndex, N
     const bool isTree = (batchSize >= 3u && positions[1] == positions[2]);
     const NnUint pos0 = (NnUint)positions[0];
     NnUint treeCompGroup = UINT_MAX;
-    const float *treeCompVec[3] = { nullptr, nullptr, nullptr };
+    const NnFp16 *treeCompVec[3] = { nullptr, nullptr, nullptr };
     if (isTree && compressKv != nullptr) {
         auto it = gTreeDsaCompSave.find(compressKv);
         if (it != gTreeDsaCompSave.end() && it->second.pos == (NnUint)positions[1] && it->second.compGroupIdx != UINT_MAX) {
@@ -856,7 +900,7 @@ static void dsv4SwaAttForward_F32_F32_F32(NnUint nThreads, NnUint threadIndex, N
         const NnUint startPos = (pos + 1u > win) ? (pos + 1u - win) : 0u;
         const NnUint nAttend = (isTree && b >= 1u) ? (pos0 - startPos + 1u) : (pos - startPos + 1u);
         const NnUint selfSlot = (isTree && b >= 1u) ? ((pos0 + b) % cap) : UINT_MAX;
-        const float *treeSelfComp = (isTree && b >= 1u && b <= 3u) ? treeCompVec[b - 1u] : nullptr;
+        const NnFp16 *treeSelfComp = (isTree && b >= 1u && b <= 3u) ? treeCompVec[b - 1u] : nullptr;
         const float *q = (const float *)context->input[b] + (NnSize)h * headDim;
         float *out = (float *)context->output[b] + (NnSize)h * headDim;
         const int32_t *topkRow = (compressTopk != nullptr) ? (compressTopk + (NnSize)b * cfg->compressTopK) : nullptr;
@@ -1827,9 +1871,9 @@ static std::vector<float> gSwaSplitOut;
 static void dsv4SwaAttForward_F32_F32_Q80(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
     const NnDsv4SwaAttOpConfig *cfg = (const NnDsv4SwaAttOpConfig *)context->opConfig;
     const float *positions = (const float *)context->pipes[cfg->positionPipeIndex];
-    const float *kvCache = (const float *)context->buffers[cfg->kvCacheBufferIndex];
-    const float *compressKv = (cfg->compressTopK > 0u && cfg->compressKvBufferIndex != ~0u)
-        ? (const float *)context->buffers[cfg->compressKvBufferIndex] : nullptr;
+    const NnFp16 *kvCache = (const NnFp16 *)context->buffers[cfg->kvCacheBufferIndex];
+    const NnFp16 *compressKv = (cfg->compressTopK > 0u && cfg->compressKvBufferIndex != ~0u)
+        ? (const NnFp16 *)context->buffers[cfg->compressKvBufferIndex] : nullptr;
     const int32_t *compressTopk = (compressKv != nullptr && cfg->compressTopkBufferIndex != ~0u)
         ? (const int32_t *)context->buffers[cfg->compressTopkBufferIndex] : nullptr;
     const float *ropeCache = (cfg->ropeCacheBufferIndex != ~0u) ? (const float *)context->buffers[cfg->ropeCacheBufferIndex] : nullptr;
@@ -1841,7 +1885,7 @@ static void dsv4SwaAttForward_F32_F32_Q80(NnUint nThreads, NnUint threadIndex, N
     const bool isTree = (batchSize >= 3u && positions[1] == positions[2]);
     const NnUint pos0 = (NnUint)positions[0];
     NnUint treeCompGroup = UINT_MAX;
-    const float *treeCompVec[3] = { nullptr, nullptr, nullptr };
+    const NnFp16 *treeCompVec[3] = { nullptr, nullptr, nullptr };
     if (isTree && compressKv != nullptr) {
         auto it = gTreeDsaCompSave.find(compressKv);
         if (it != gTreeDsaCompSave.end() && it->second.pos == (NnUint)positions[1] && it->second.compGroupIdx != UINT_MAX) {
@@ -1872,7 +1916,7 @@ static void dsv4SwaAttForward_F32_F32_Q80(NnUint nThreads, NnUint threadIndex, N
         gSwaSplitBar.wait(nThreads);
 
         static thread_local std::vector<float> chunkScores;
-        static thread_local std::vector<const float *> kvPtrs;
+        static thread_local std::vector<const NnFp16 *> kvPtrs;
         {
         SPLIT_THREADS(cStart, cEnd, nChunks, nThreads, threadIndex);
         for (NnUint cIdx = cStart; cIdx < cEnd; cIdx++) {
@@ -1903,7 +1947,7 @@ static void dsv4SwaAttForward_F32_F32_Q80(NnUint nThreads, NnUint threadIndex, N
 
             if (chunkScores.size() < (NnSize)8u * kLen) chunkScores.resize((NnSize)8u * kLen);
             if (kvPtrs.size() < (NnSize)kLen) kvPtrs.resize((NnSize)kLen);
-            const float *treeSelfComp = (isTree && b >= 1u && b <= 3u) ? treeCompVec[b - 1u] : nullptr;
+            const NnFp16 *treeSelfComp = (isTree && b >= 1u && b <= 3u) ? treeCompVec[b - 1u] : nullptr;
             for (NnUint kk = 0u; kk < kLen; kk++) {
                 const NnUint g = kStart + kk;
                 if (g < nAttend) {
@@ -1922,10 +1966,10 @@ static void dsv4SwaAttForward_F32_F32_Q80(NnUint nThreads, NnUint threadIndex, N
             float localMax[8];
             for (NnUint h = 0u; h < 8u; h++) localMax[h] = -1e30f;
 
-            // Pass 1: Load each KV vector ONCE into L1 and compute Q.K for all 8 heads simultaneously!
+            // Pass 1: Load each FP16 KV vector ONCE (2x less DRAM!) via F16C and compute Q.K for all 8 heads simultaneously!
             for (NnUint kk = 0u; kk < kLen; kk++) {
-                const float *kv = kvPtrs[kk];
-#if defined(__AVX2__)
+                const NnFp16 *kv = kvPtrs[kk];
+#if defined(__AVX2__) && defined(__F16C__)
                 __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
                 __m256 acc2 = _mm256_setzero_ps(), acc3 = _mm256_setzero_ps();
                 __m256 acc4 = _mm256_setzero_ps(), acc5 = _mm256_setzero_ps();
@@ -1934,7 +1978,7 @@ static void dsv4SwaAttForward_F32_F32_Q80(NnUint nThreads, NnUint threadIndex, N
                 const float *q4 = qBase + 4u * headDim, *q5 = qBase + 5u * headDim, *q6 = qBase + 6u * headDim, *q7 = qBase + 7u * headDim;
                 NnUint d = 0u;
                 for (; d + 7u < headDim; d += 8u) {
-                    const __m256 v = _mm256_loadu_ps(kv + d);
+                    const __m256 v = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(kv + d)));
                     acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(q0 + d), v, acc0);
                     acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(q1 + d), v, acc1);
                     acc2 = _mm256_fmadd_ps(_mm256_loadu_ps(q2 + d), v, acc2);
@@ -1950,14 +1994,14 @@ static void dsv4SwaAttForward_F32_F32_Q80(NnUint nThreads, NnUint threadIndex, N
                 };
                 for (NnUint h = 0u; h < 8u; h++) {
                     float dot = dots[h];
-                    for (NnUint dd = d; dd < headDim; dd++) dot += qBase[(NnSize)h * headDim + dd] * kv[dd];
+                    for (NnUint dd = d; dd < headDim; dd++) dot += qBase[(NnSize)h * headDim + dd] * CONVERT_F16_TO_F32(kv[dd]);
                     const float sc = dot * cfg->kqScale;
                     chunkScores[(NnSize)h * kLen + kk] = sc;
                     if (sc > localMax[h]) localMax[h] = sc;
                 }
 #else
                 for (NnUint h = 0u; h < 8u; h++) {
-                    const float sc = dsv4DotF32(qBase + (NnSize)h * headDim, kv, headDim) * cfg->kqScale;
+                    const float sc = dsv4DotF32F16(qBase + (NnSize)h * headDim, kv, headDim) * cfg->kqScale;
                     chunkScores[(NnSize)h * kLen + kk] = sc;
                     if (sc > localMax[h]) localMax[h] = sc;
                 }
@@ -1989,10 +2033,10 @@ static void dsv4SwaAttForward_F32_F32_Q80(NnUint nThreads, NnUint threadIndex, N
                 std::memset(dstOut + (NnSize)h * headDim, 0, (NnSize)headDim * sizeof(float));
             }
 
-            // Pass 2: Load each KV vector ONCE (L1/L2 hot!) and accumulate weighted V across all 8 heads!
+            // Pass 2: Load each FP16 KV vector ONCE (L1/L2 hot!) via F16C and accumulate weighted V across all 8 heads!
             for (NnUint kk = 0u; kk < kLen; kk++) {
-                const float *kv = kvPtrs[kk];
-#if defined(__AVX2__)
+                const NnFp16 *kv = kvPtrs[kk];
+#if defined(__AVX2__) && defined(__F16C__)
                 const __m256 w0 = _mm256_set1_ps(chunkScores[0u * kLen + kk]);
                 const __m256 w1 = _mm256_set1_ps(chunkScores[1u * kLen + kk]);
                 const __m256 w2 = _mm256_set1_ps(chunkScores[2u * kLen + kk]);
@@ -2005,7 +2049,7 @@ static void dsv4SwaAttForward_F32_F32_Q80(NnUint nThreads, NnUint threadIndex, N
                 float *o4 = dstOut + 4u * headDim, *o5 = dstOut + 5u * headDim, *o6 = dstOut + 6u * headDim, *o7 = dstOut + 7u * headDim;
                 NnUint d = 0u;
                 for (; d + 7u < headDim; d += 8u) {
-                    const __m256 vv = _mm256_loadu_ps(kv + d);
+                    const __m256 vv = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(kv + d)));
                     _mm256_storeu_ps(o0 + d, _mm256_fmadd_ps(w0, vv, _mm256_loadu_ps(o0 + d)));
                     _mm256_storeu_ps(o1 + d, _mm256_fmadd_ps(w1, vv, _mm256_loadu_ps(o1 + d)));
                     _mm256_storeu_ps(o2 + d, _mm256_fmadd_ps(w2, vv, _mm256_loadu_ps(o2 + d)));
@@ -2017,11 +2061,11 @@ static void dsv4SwaAttForward_F32_F32_Q80(NnUint nThreads, NnUint threadIndex, N
                 }
                 for (NnUint h = 0u; h < 8u; h++) {
                     const float w = chunkScores[(NnSize)h * kLen + kk];
-                    for (NnUint dd = d; dd < headDim; dd++) dstOut[(NnSize)h * headDim + dd] += w * kv[dd];
+                    for (NnUint dd = d; dd < headDim; dd++) dstOut[(NnSize)h * headDim + dd] += w * CONVERT_F16_TO_F32(kv[dd]);
                 }
 #else
                 for (NnUint h = 0u; h < 8u; h++)
-                    dsv4AxpyF32(dstOut + (NnSize)h * headDim, kv, chunkScores[(NnSize)h * kLen + kk], headDim);
+                    dsv4AxpyF32F16(dstOut + (NnSize)h * headDim, kv, chunkScores[(NnSize)h * kLen + kk], headDim);
 #endif
             }
         }
@@ -2132,7 +2176,7 @@ static void dsv4SwaAttForward_F32_F32_Q80(NnUint nThreads, NnUint threadIndex, N
             dsv4SwaDsaMultiHeadCore<2u>(qBase, kvCache, compressKv, topkRow, startPos, nAttend, cap, cfg->compressTopK,
                 headDim, cfg->kqScale, &sinks[h0], scores, scoreCap, validComp, out);
         else {
-            const float *treeSelfComp = (isTree && b >= 1u && b <= 3u) ? treeCompVec[b - 1u] : nullptr;
+            const NnFp16 *treeSelfComp = (isTree && b >= 1u && b <= 3u) ? treeCompVec[b - 1u] : nullptr;
             dsv4SwaDsaHeadCore(qBase, kvCache, compressKv, topkRow, startPos, nAttend, cap, cfg->compressTopK,
                 headDim, cfg->kqScale, sinks[h0], scores, validComp, out, selfSlot,
                 treeSelfComp != nullptr ? treeCompGroup : UINT_MAX, treeSelfComp);
@@ -2485,7 +2529,7 @@ static void initDsv4DsparkAttForward(NnCpuOpContext *context) {
 }
 
 static inline void dsv4DsparkAttHeadCore(
-    const float *q, const float *kvCache, const float *blockKv,
+    const float *q, const NnFp16 *kvCache, const float *blockKv,
     NnUint startPos, NnUint nHist, NnUint cap, NnUint batchSize,
     NnUint headDim, float kqScale, float sinkVal,
     float *scores, float *out
@@ -2493,22 +2537,9 @@ static inline void dsv4DsparkAttHeadCore(
     const NnUint nTotal = nHist + batchSize;
     float maxScore = sinkVal;
     for (NnUint t = 0u; t < nTotal; t++) {
-        const float *k = (t < nHist)
-            ? (kvCache + (NnSize)((startPos + t) % cap) * headDim)
-            : (blockKv + (NnSize)(t - nHist) * headDim);
-        float dot = 0.0f;
-#if defined(__AVX2__)
-        __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
-        NnUint d = 0u;
-        for (; d + 15u < headDim; d += 16u) {
-            acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(q + d), _mm256_loadu_ps(k + d), acc0);
-            acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(q + d + 8u), _mm256_loadu_ps(k + d + 8u), acc1);
-        }
-        dot = horizontalSum_avx2(_mm256_add_ps(acc0, acc1));
-        for (; d < headDim; d++) dot += q[d] * k[d];
-#else
-        for (NnUint d = 0u; d < headDim; d++) dot += q[d] * k[d];
-#endif
+        const float dot = (t < nHist)
+            ? dsv4DotF32F16(q, kvCache + (NnSize)((startPos + t) % cap) * headDim, headDim)
+            : dsv4DotF32(q, blockKv + (NnSize)(t - nHist) * headDim, headDim);
         const float sc = dot * kqScale;
         scores[t] = sc;
         if (sc > maxScore) maxScore = sc;
@@ -2522,18 +2553,10 @@ static inline void dsv4DsparkAttHeadCore(
     std::memset(out, 0, (NnSize)headDim * sizeof(float));
     for (NnUint t = 0u; t < nTotal; t++) {
         const float w = scores[t] * invDenom;
-        const float *v = (t < nHist)
-            ? (kvCache + (NnSize)((startPos + t) % cap) * headDim)
-            : (blockKv + (NnSize)(t - nHist) * headDim);
-#if defined(__AVX2__)
-        const __m256 vw = _mm256_set1_ps(w);
-        NnUint d = 0u;
-        for (; d + 7u < headDim; d += 8u)
-            _mm256_storeu_ps(out + d, _mm256_fmadd_ps(vw, _mm256_loadu_ps(v + d), _mm256_loadu_ps(out + d)));
-        for (; d < headDim; d++) out[d] += w * v[d];
-#else
-        for (NnUint d = 0u; d < headDim; d++) out[d] += w * v[d];
-#endif
+        if (t < nHist)
+            dsv4AxpyF32F16(out, kvCache + (NnSize)((startPos + t) % cap) * headDim, w, headDim);
+        else
+            dsv4AxpyF32(out, blockKv + (NnSize)(t - nHist) * headDim, w, headDim);
     }
 }
 
@@ -2542,7 +2565,7 @@ static NnSpinBarrier gDsparkTreeCommitBar;
 static void dsv4DsparkAttForward_F32_F32_F32(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
     const NnDsv4DsparkAttOpConfig *cfg = (const NnDsv4DsparkAttOpConfig *)context->opConfig;
     const float *positions = (const float *)context->pipes[cfg->positionPipeIndex];
-    float *kvCacheMut = (float *)context->buffers[cfg->kvCacheBufferIndex];
+    NnFp16 *kvCacheMut = (NnFp16 *)context->buffers[cfg->kvCacheBufferIndex];
     if (gDsv4TreeCommitBranch > 1u) {
         const NnUint capC = cfg->ringCapacity ? cfg->ringCapacity : cfg->windowSize;
         if (threadIndex == 0u) {
@@ -2550,11 +2573,11 @@ static void dsv4DsparkAttForward_F32_F32_F32(NnUint nThreads, NnUint threadIndex
             const NnUint srcSlot = (gDsv4TreeCommitPos + gDsv4TreeCommitBranch - 1u) % capC;
             std::memcpy(kvCacheMut + (NnSize)dstSlot * cfg->headDim,
                         kvCacheMut + (NnSize)srcSlot * cfg->headDim,
-                        (NnSize)cfg->headDim * sizeof(float));
+                        (NnSize)cfg->headDim * sizeof(NnFp16));
         }
         gDsparkTreeCommitBar.wait(nThreads);
     }
-    const float *kvCache = kvCacheMut;
+    const NnFp16 *kvCache = kvCacheMut;
     const float *blockKv = (const float *)context->buffers[cfg->blockKvBufferIndex];
     const float *ropeCache = (cfg->ropeCacheBufferIndex != ~0u) ? (const float *)context->buffers[cfg->ropeCacheBufferIndex] : nullptr;
     const float *sinks = (const float *)context->weight;
@@ -2596,7 +2619,7 @@ static void dsv4DsparkAttForward_F32_F32_F32(NnUint nThreads, NnUint threadIndex
 static void dsv4DsparkAttForward_F32_F32_Q80(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
     const NnDsv4DsparkAttOpConfig *cfg = (const NnDsv4DsparkAttOpConfig *)context->opConfig;
     const float *positions = (const float *)context->pipes[cfg->positionPipeIndex];
-    float *kvCacheMut = (float *)context->buffers[cfg->kvCacheBufferIndex];
+    NnFp16 *kvCacheMut = (NnFp16 *)context->buffers[cfg->kvCacheBufferIndex];
     if (gDsv4TreeCommitBranch > 1u) {
         const NnUint capC = cfg->ringCapacity ? cfg->ringCapacity : cfg->windowSize;
         if (threadIndex == 0u) {
@@ -2604,11 +2627,11 @@ static void dsv4DsparkAttForward_F32_F32_Q80(NnUint nThreads, NnUint threadIndex
             const NnUint srcSlot = (gDsv4TreeCommitPos + gDsv4TreeCommitBranch - 1u) % capC;
             std::memcpy(kvCacheMut + (NnSize)dstSlot * cfg->headDim,
                         kvCacheMut + (NnSize)srcSlot * cfg->headDim,
-                        (NnSize)cfg->headDim * sizeof(float));
+                        (NnSize)cfg->headDim * sizeof(NnFp16));
         }
         gDsparkTreeCommitBar.wait(nThreads);
     }
-    const float *kvCache = kvCacheMut;
+    const NnFp16 *kvCache = kvCacheMut;
     const float *blockKv = (const float *)context->buffers[cfg->blockKvBufferIndex];
     const float *ropeCache = (cfg->ropeCacheBufferIndex != ~0u) ? (const float *)context->buffers[cfg->ropeCacheBufferIndex] : nullptr;
     const float *sinks = (const float *)context->weight;
@@ -2801,7 +2824,7 @@ static void initDsv4DsaCompressForward(NnCpuOpContext *context) {
     ASSERT_EQ(context->weightSize.x, cfg->headDim);
     const NnUint ratio = cfg->compressRatio > 0u ? cfg->compressRatio : 1u;
     const NnUint maxSlots = std::max(1u, (cfg->seqLen + ratio - 1u) / ratio);
-    dsv4KvRegisterBuffer(DSV4_KV_BUF_LINEAR_F32, context->buffers[cfg->compressKvCacheBufferIndex], maxSlots, cfg->headDim, ratio);
+    dsv4KvRegisterBuffer(DSV4_KV_BUF_LINEAR_F16, context->buffers[cfg->compressKvCacheBufferIndex], maxSlots, cfg->headDim, ratio);
     if (ratio > 1u && cfg->kvStateBufferIndex != ~0u)
         dsv4KvRegisterBuffer(DSV4_KV_BUF_FULL_F32, context->buffers[cfg->kvStateBufferIndex], cfg->stateRingCap, cfg->headDim, 1u);
     if (ratio > 1u && cfg->scoreStateBufferIndex != ~0u)
@@ -2815,7 +2838,7 @@ static void dsv4DsaCompressForward_F32_F32_Q80(NnUint nThreads, NnUint threadInd
     const float *positions = (const float *)context->pipes[cfg->positionPipeIndex];
     const float *wNorm = (const float *)context->weight;
     const float *ropeCache = (const float *)context->buffers[cfg->ropeCacheBufferIndex];
-    float *compKvCache = (float *)context->buffers[cfg->compressKvCacheBufferIndex];
+    NnFp16 *compKvCache = (NnFp16 *)context->buffers[cfg->compressKvCacheBufferIndex];
     const float *gateBuf = (cfg->compressRatio > 1u && cfg->gateBufferIndex != ~0u)
         ? (const float *)context->buffers[cfg->gateBufferIndex] : nullptr;
     float *kvState = (cfg->compressRatio > 1u && cfg->kvStateBufferIndex != ~0u)
@@ -2832,7 +2855,7 @@ static void dsv4DsaCompressForward_F32_F32_Q80(NnUint nThreads, NnUint threadInd
     float *lat = tmp;
     if (hd > 512u) { tmpHeap.resize(hd); lat = tmpHeap.data(); }
 
-    auto applyOne = [&](NnUint pos, const float *kvIn, const float *gateIn, NnBlockQ80 *outQ, bool writeState, std::vector<float> *saveCompLat) {
+    auto applyOne = [&](NnUint pos, const float *kvIn, const float *gateIn, NnBlockQ80 *outQ, bool writeState, std::vector<NnFp16> *saveCompLat) {
         if (ratio == 1u) {
             float sumSq = 0.0f;
             for (NnUint d = 0u; d < hd; d++) sumSq += kvIn[d] * kvIn[d];
@@ -2844,9 +2867,11 @@ static void dsv4DsaCompressForward_F32_F32_Q80(NnUint nThreads, NnUint threadInd
                 assert(pos < cfg->seqLen);
                 dsv4ApplyRope1(lat, ropeCache, pos, cfg->rotaryDim, cfg->rotaryOffset);
                 if (writeState)
-                    std::memcpy(compKvCache + (NnSize)pos * hd, lat, (NnSize)hd * sizeof(float));
-                else
-                    saveCompLat->assign(lat, lat + hd);
+                    dsv4StoreF16(compKvCache + (NnSize)pos * hd, lat, hd);
+                else {
+                    saveCompLat->resize(hd);
+                    dsv4StoreF16(saveCompLat->data(), lat, hd);
+                }
             }
         } else {
             const NnUint slot = pos % cap;
@@ -2904,9 +2929,11 @@ static void dsv4DsaCompressForward_F32_F32_Q80(NnUint nThreads, NnUint threadInd
                     assert(ropePos < cfg->seqLen);
                     dsv4ApplyRope1(lat, ropeCache, ropePos, cfg->rotaryDim, cfg->rotaryOffset);
                     if (writeState)
-                        std::memcpy(compKvCache + (NnSize)groupIdx * hd, lat, (NnSize)hd * sizeof(float));
-                    else
-                        saveCompLat->assign(lat, lat + hd);
+                        dsv4StoreF16(compKvCache + (NnSize)groupIdx * hd, lat, hd);
+                    else {
+                        saveCompLat->resize(hd);
+                        dsv4StoreF16(saveCompLat->data(), lat, hd);
+                    }
                 }
             } else if (outQ != nullptr) {
                 std::memset(outQ, 0, (NnSize)nb * sizeof(NnBlockQ80));
@@ -2938,7 +2965,7 @@ static void dsv4DsaCompressForward_F32_F32_Q80(NnUint nThreads, NnUint threadInd
                 sv.nBranches = 0u;
                 sv.compGroupIdx = ((pos + 1u) % ratio == 0u) ? (pos / ratio) : UINT_MAX;
             }
-            std::vector<float> *latDst = nullptr;
+            std::vector<NnFp16> *latDst = nullptr;
             if (b <= 3u) {
                 sv.nBranches = b;
                 sv.kv[b - 1u].assign(kvIn, kvIn + hd);
@@ -2958,17 +2985,17 @@ static void initDsv4DsaIndexKWriteForward(NnCpuOpContext *context) {
     ASSERT_EQ(context->weightSize.x, cfg->indexHeadDim);
     const NnUint ratio = cfg->compressRatio > 0u ? cfg->compressRatio : 1u;
     const NnUint maxSlots = std::max(1u, (cfg->seqLen + ratio - 1u) / ratio);
-    dsv4KvRegisterBuffer(DSV4_KV_BUF_LINEAR_F32, context->buffers[cfg->indexKCacheBufferIndex], maxSlots, cfg->indexHeadDim, ratio);
+    dsv4KvRegisterBuffer(DSV4_KV_BUF_LINEAR_F16, context->buffers[cfg->indexKCacheBufferIndex], maxSlots, cfg->indexHeadDim, ratio);
 }
 
 struct Dsv4TreeDsaIdxSave {
     NnUint pos;
     NnUint nBranches;
     NnUint idxGroupIdx;
-    std::vector<float> idxK[3];
+    std::vector<NnFp16> idxK[3];
     Dsv4TreeDsaIdxSave() : pos(UINT_MAX), nBranches(0u), idxGroupIdx(UINT_MAX) {}
 };
-static std::unordered_map<const float *, Dsv4TreeDsaIdxSave> gTreeDsaIdxSave;
+static std::unordered_map<const NnFp16 *, Dsv4TreeDsaIdxSave> gTreeDsaIdxSave;
 
 static void dsv4DsaIndexKWriteForward_F32_F32_F32(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
     (void)nThreads;
@@ -2977,19 +3004,25 @@ static void dsv4DsaIndexKWriteForward_F32_F32_F32(NnUint nThreads, NnUint thread
     const float *positions = (const float *)context->pipes[cfg->positionPipeIndex];
     const float *wNorm = (const float *)context->weight;
     const float *ropeCache = (const float *)context->buffers[cfg->ropeCacheBufferIndex];
-    float *idxKCache = (float *)context->buffers[cfg->indexKCacheBufferIndex];
+    NnFp16 *idxKCache = (NnFp16 *)context->buffers[cfg->indexKCacheBufferIndex];
     const NnUint d = cfg->indexHeadDim;
     const NnUint ratio = cfg->compressRatio;
 
-    auto computeOne = [&](NnUint pos, const float *in, float *dst) {
+    float tmpStack[256];
+    std::vector<float> tmpHeap;
+    float *tmp = tmpStack;
+    if (d > 256u) { tmpHeap.resize(d); tmp = tmpHeap.data(); }
+
+    auto computeOne = [&](NnUint pos, const float *in, NnFp16 *dst) {
         const NnUint groupIdx = pos / ratio;
         const NnUint ropePos = groupIdx * ratio;
         float sumSq = 0.0f;
         for (NnUint i = 0u; i < d; i++) sumSq += in[i] * in[i];
         const float invRms = 1.0f / std::sqrt(sumSq / (float)d + cfg->normEps);
-        for (NnUint i = 0u; i < d; i++) dst[i] = in[i] * invRms * wNorm[i];
+        for (NnUint i = 0u; i < d; i++) tmp[i] = in[i] * invRms * wNorm[i];
         assert(ropePos < cfg->seqLen);
-        dsv4ApplyRope1(dst, ropeCache, ropePos, cfg->rotaryDim, cfg->rotaryOffset);
+        dsv4ApplyRope1(tmp, ropeCache, ropePos, cfg->rotaryDim, cfg->rotaryOffset);
+        dsv4StoreF16(dst, tmp, d);
     };
 
     if (gDsv4TreeCommitBranch > 0u) {
@@ -2997,7 +3030,7 @@ static void dsv4DsaIndexKWriteForward_F32_F32_F32(NnUint nThreads, NnUint thread
         if (it != gTreeDsaIdxSave.end() && it->second.pos == gDsv4TreeCommitPos && gDsv4TreeCommitBranch <= it->second.nBranches) {
             if (it->second.idxGroupIdx != UINT_MAX) {
                 const NnUint bi = gDsv4TreeCommitBranch - 1u;
-                std::memcpy(idxKCache + (NnSize)it->second.idxGroupIdx * d, it->second.idxK[bi].data(), (NnSize)d * sizeof(float));
+                std::memcpy(idxKCache + (NnSize)it->second.idxGroupIdx * d, it->second.idxK[bi].data(), (NnSize)d * sizeof(NnFp16));
             }
             it->second.pos = UINT_MAX;
         }
@@ -3041,7 +3074,7 @@ static void dsv4DsaIndexForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnU
     const NnDsv4DsaIndexOpConfig *cfg = (const NnDsv4DsaIndexOpConfig *)context->opConfig;
     const float *positions = (const float *)context->pipes[cfg->positionPipeIndex];
     const float *idxWeightsAll = (const float *)context->buffers[cfg->weightsBufferIndex];
-    const float *idxKCache = (const float *)context->buffers[cfg->indexKCacheBufferIndex];
+    const NnFp16 *idxKCache = (const NnFp16 *)context->buffers[cfg->indexKCacheBufferIndex];
     const float *ropeCache = (const float *)context->buffers[cfg->ropeCacheBufferIndex];
     uint8_t *candMaskAll = (cfg->candMaskBufferIndex != ~0u) ? (uint8_t *)context->buffers[cfg->candMaskBufferIndex] : nullptr;
 
@@ -3097,7 +3130,7 @@ static void dsv4DsaIndexForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnU
     {
         const bool isTree = (batchSize >= 3u && positions[1] == positions[2]);
         NnUint treeIdxGroup = UINT_MAX;
-        const float *treeIdxVec[3] = { nullptr, nullptr, nullptr };
+        const NnFp16 *treeIdxVec[3] = { nullptr, nullptr, nullptr };
         if (isTree) {
             auto it = gTreeDsaIdxSave.find(idxKCache);
             if (it != gTreeDsaIdxSave.end() && it->second.pos == (NnUint)positions[1] && it->second.idxGroupIdx != UINT_MAX) {
@@ -3112,7 +3145,7 @@ static void dsv4DsaIndexForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnU
 
         SPLIT_THREADS(tStart, tEnd, maxLen, nThreads, threadIndex);
         for (NnUint t = tStart; t < tEnd; t++) {
-            const float *kBase = idxKCache + (NnSize)t * hd;
+            const NnFp16 *kBase = idxKCache + (NnSize)t * hd;
             for (NnUint b = 0u; b < batchSize; b++) {
                 const NnUint cl = (b < 64u) ? bLens[b] : (((NnUint)positions[b] + 1u) / ratio);
                 if (t >= cl || (cfg->usesCandidates && candMaskAll != nullptr && candMaskAll[(NnSize)b * maxCompPos + t] == 0u)) {
@@ -3121,12 +3154,12 @@ static void dsv4DsaIndexForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnU
                 }
                 const float *qBase = (const float *)context->input[b];
                 const float *wRow = idxWeightsAll + (NnSize)b * nH;
-                const float *kVec = (isTree && b >= 1u && b <= 3u && t == treeIdxGroup && treeIdxVec[b - 1u] != nullptr)
+                const NnFp16 *kVec = (isTree && b >= 1u && b <= 3u && t == treeIdxGroup && treeIdxVec[b - 1u] != nullptr)
                     ? treeIdxVec[b - 1u]
                     : kBase;
                 float acc = 0.0f;
                 NnUint h = 0u;
-#if defined(__AVX2__)
+#if defined(__AVX2__) && defined(__F16C__)
                 if (hd % 8u == 0u) {
                     for (; h + 7u < nH; h += 8u) {
                         __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
@@ -3142,7 +3175,7 @@ static void dsv4DsaIndexForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnU
                         const float *q6 = qBase + (NnSize)(h + 6u) * hd;
                         const float *q7 = qBase + (NnSize)(h + 7u) * hd;
                         for (NnUint d = 0u; d < hd; d += 8u) {
-                            const __m256 kv = _mm256_loadu_ps(kVec + d);
+                            const __m256 kv = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(kVec + d)));
                             a0 = _mm256_fmadd_ps(_mm256_loadu_ps(q0 + d), kv, a0);
                             a1 = _mm256_fmadd_ps(_mm256_loadu_ps(q1 + d), kv, a1);
                             a2 = _mm256_fmadd_ps(_mm256_loadu_ps(q2 + d), kv, a2);
@@ -3164,7 +3197,7 @@ static void dsv4DsaIndexForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnU
                 }
 #endif
                 for (; h < nH; h++) {
-                    const float dot = dsv4DotF32(qBase + (NnSize)h * hd, kVec, hd);
+                    const float dot = dsv4DotF32F16(qBase + (NnSize)h * hd, kVec, hd);
                     if (dot > 0.0f) acc += dot * wRow[h];
                 }
                 gDsaScores[(NnSize)b * maxLen + t] = acc * wScale;
@@ -3626,7 +3659,7 @@ struct Dsv41OpsRegistrar {
         registerCpuOp(OP_DSV4_HC_POST, F32_F32_F32, initDsv4HcPostForward, dsv4HcPostForward_F32_F32);
         registerCpuOp(OP_DSV4_HC_POST, Q80_Q80_F32, initDsv4HcPostForward, dsv4HcPostForward_Q80_F32);
         registerCpuOp(OP_DSV4_ROPE, F32_F32_F32, initDsv4RopeForward, dsv4RopeForward_F32_F32);
-        registerCpuOp(OP_DSV4_KV_WRITE, F32_F32_F32, initDsv4KvWriteForward, dsv4KvWriteForward_F32_F32);
+        registerCpuOp(OP_DSV4_KV_WRITE, F32_F32_F16, initDsv4KvWriteForward, dsv4KvWriteForward_F32_F16);
         registerCpuOp(OP_DSV4_SWA_ATT, F32_F32_F32, initDsv4SwaAttForward, dsv4SwaAttForward_F32_F32_F32);
         registerCpuOp(OP_DSV4_SWA_ATT, F32_F32_Q80, initDsv4SwaAttForward, dsv4SwaAttForward_F32_F32_Q80);
         registerCpuOp(OP_DSV4_GROUP_MATMUL, Q80_Q80_F32, initDsv4GroupMatmulForward, dsv4GroupMatmulForward_Q80_Q80_F32);
