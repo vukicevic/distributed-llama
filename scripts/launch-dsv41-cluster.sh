@@ -38,8 +38,9 @@ rm -f /tmp/dsv41_w_*.log /tmp/dsv41_api.log
 for w in $WORKERS; do
   IFS=: read h m t <<< "$w"
   P=$((P+1))
-  nohup srun --overlap --jobid=$J -w hpc-$h --export=ALL \
-    numactl --cpunodebind=$m --membind=$m \
+  if [ "$m" = "0" ]; then PIN="0-19"; else PIN="22-41"; fi
+  nohup srun --overlap --jobid=$J -w hpc-$h --export=ALL,DLLAMA_PIN=$PIN \
+    numactl --physcpubind=$PIN --membind=$m \
     $BIN_DIR/dllama worker --port $P --nthreads $t \
     > /tmp/dsv41_w_${h}_${m}.log 2>&1 < /dev/null &
   W="$W $(ip $h):$P"
@@ -47,8 +48,8 @@ done
 
 sleep 3
 echo "Started 7 workers:$W"
-nohup srun --overlap --jobid=$J -w hpc-a --export=ALL \
-  numactl --cpunodebind=0 --membind=0 \
+nohup srun --overlap --jobid=$J -w hpc-a --export=ALL,DLLAMA_PIN=0-19 \
+  numactl --physcpubind=0-19 --membind=0 \
   $BIN_DIR/dllama-api \
   --model $M/dllama_model_dsv41_flash_mxfp4_q80.m \
   --tokenizer $M/dllama_tokenizer_dsv41.t \
