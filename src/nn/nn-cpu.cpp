@@ -20,12 +20,27 @@
 #include <mutex>
 #include <cstdlib>
 #include <cstdio>
+#include <sched.h>
+#include <sys/syscall.h>
 #ifndef MAP_HUGE_SHIFT
 #define MAP_HUGE_SHIFT 26
 #endif
 #ifndef MAP_HUGE_1GB
 #define MAP_HUGE_1GB (30 << MAP_HUGE_SHIFT)
 #endif
+static long localNumaFree1GbPages() {
+    unsigned cpu = 0u, node = 0u;
+    if (syscall(SYS_getcpu, &cpu, &node, nullptr) != 0)
+        return 0;
+    char path[128];
+    snprintf(path, sizeof(path), "/sys/devices/system/node/node%u/hugepages/hugepages-1048576kB/free_hugepages", node);
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    long n = 0;
+    if (fscanf(f, "%ld", &n) != 1) n = 0;
+    fclose(f);
+    return n;
+}
 struct ThpArena {
     std::mutex mu;
     std::vector<std::pair<void *, NnSize>> slabs;
@@ -50,19 +65,26 @@ struct ThpArena {
             if (try1gb) {
                 const NnSize hp1g = (NnSize)1u << 30;
                 const NnSize raw1g = ((aligned + hp1g - 1u) & ~(hp1g - 1u));
-                void *p1g = mmap(nullptr, raw1g, PROT_READ | PROT_WRITE,
-                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_HUGE_1GB, -1, 0);
-                if (p1g != MAP_FAILED) {
-                    if (slabs1gb == 0u)
-                        printf("🧠 Using 1 GB HugeTLB slabs for weight/buffer arena\n");
-                    slabs1gb++;
-                    slabs.push_back(std::make_pair(p1g, raw1g));
-                    cur = (NnByte *)p1g;
-                    rem = raw1g;
-                    got1gb = true;
-                } else {
+                const long needPages = (long)(raw1g >> 30);
+                // Check local NUMA node free 1GB hugepages BEFORE mmap to prevent lazy SIGBUS under numactl --membind!
+                if (localNumaFree1GbPages() >= needPages) {
+                    void *p1g = mmap(nullptr, raw1g, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_HUGE_1GB, -1, 0);
+                    if (p1g != MAP_FAILED) {
+                        for (long pg = 0; pg < needPages; pg++)
+                            ((volatile NnByte *)p1g)[(NnSize)pg << 30] = 0;
+                        if (slabs1gb == 0u)
+                            printf("🧠 Using 1 GB HugeTLB slabs for weight/buffer arena\n");
+                        slabs1gb += (NnUint)needPages;
+                        slabs.push_back(std::make_pair(p1g, raw1g));
+                        cur = (NnByte *)p1g;
+                        rem = raw1g;
+                        got1gb = true;
+                    }
+                }
+                if (!got1gb) {
                     if (slabs1gb > 0u)
-                        printf("🧠 Allocated %u x 1 GB HugeTLB slabs; spilling remainder to 2 MB THP\n", slabs1gb);
+                        printf("🧠 Allocated %u x 1 GB HugeTLB slabs on local NUMA node; spilling remainder to 2 MB THP\n", slabs1gb);
                     try1gb = false;
                 }
             }
