@@ -8,6 +8,7 @@
 #include <vector>
 #include <chrono>
 #include "app.hpp"
+#include "structured-output.hpp"
 
 struct SpecStepStats {
     NnUint batchRows;
@@ -120,6 +121,7 @@ public:
         this->inference = inference;
         this->header = header;
         this->sampler = sampler;
+        this->soMatcher = nullptr;
         this->greedy = args->temperature == 0.0f;
         this->nBatches = args->nBatches;
         this->nNodes = network != nullptr ? network->nSockets + 1u : 1u;
@@ -178,6 +180,7 @@ public:
     }
 
     bool enabled() const { return maxDraft > 0u || compactLogits || topKLogits > 0u; }
+    void setStructuredOutput(StructuredOutputMatcher *m) { soMatcher = m; }
     bool hasPendingTreeCommit() const { return pendingTreeCommitBranch > 0u; }
     NnUint getPendingTreeCommitPos() const { return pendingTreeCommitPos; }
     void clearPendingTreeCommit() { pendingTreeCommitBranch = 0u; }
@@ -277,11 +280,13 @@ public:
                 NnUint bestK = 0u;
                 double bestTps = 1.0 / (emaDraftBaseMs + estRowMs(1u, autoCurve));
                 bool suffixOverride = false;
+                const size_t draftCkpt = (soMatcher != nullptr) ? soMatcher->checkpoint() : 0u;
                 int prevTok = token;
                 DraftDist step0Dist;
                 step0Dist.n = 0u;
                 float step0Conf = 1.0f;
                 for (NnUint i = 0u; i < nSteps; i++) {
+                    if (soMatcher != nullptr && soMatcher->isFinished()) break;
                     inference->setPosition(i);
                     inference->setToken(0u, prevTok);
                     inference->forward();
@@ -289,24 +294,39 @@ public:
                     const float conf = (inference->dsparkConfPipe != nullptr) ? inference->dsparkConfPipe[0] : 1.0f;
                     DraftDist dd;
                     dd.n = 0u;
+                    const bool soActive = (soMatcher != nullptr && soMatcher->isConstrained() && !soMatcher->isFinished());
                     if (useSampledDraft) {
-                        dd.n = sampler->getTopKProbs(inference->outputPipe, nNodes, topKLogits, dd.tokens, dd.probs);
+                        if (soActive) {
+                            dd.n = soMatcher->getConstrainedProbs(
+                                inference->outputPipe, nNodes, topKLogits, compactLogits,
+                                sampler, false, dd.tokens, dd.probs, 256u);
+                        } else {
+                            dd.n = sampler->getTopKProbs(inference->outputPipe, nNodes, topKLogits, dd.tokens, dd.probs);
+                        }
                         prevTok = sampleFromDist(dd);
                     } else {
-                        prevTok = argmax(0u);
+                        if (soActive) {
+                            prevTok = soMatcher->sampleToken(
+                                inference->outputPipe, nNodes, topKLogits, compactLogits, sampler, true);
+                        } else {
+                            prevTok = argmax(0u);
+                        }
                     }
                     if (i == 0u) {
                         step0Dist = dd;
                         step0Conf = conf;
                     }
-                    // Extended suffix match confirmed by DSpark step 0
-                    if (i == 0u && !found.empty() && found[0] == prevTok &&
+                    // Extended suffix match confirmed by DSpark step 0 (only when unconstrained)
+                    if (!soActive && i == 0u && !found.empty() && found[0] == prevTok &&
                         (found.size() >= nSteps || (lookupMatchLen >= 5u && found.size() >= 3u))) {
                         draft = found;
                         if (dd.n > 0u)
                             draftDists.push_back(dd);
                         suffixOverride = true;
                         break;
+                    }
+                    if (soMatcher != nullptr) {
+                        soMatcher->acceptToken(prevTok);
                     }
                     if (autoMode && autoCurve) {
                         const double calibStep = (i < 8u && stepConfCnt[i] >= 12u)
@@ -354,6 +374,9 @@ public:
                         if (dd.n > 0u)
                             draftDists.push_back(dd);
                     }
+                }
+                if (soMatcher != nullptr) {
+                    soMatcher->rollback(draftCkpt);
                 }
                 if (autoMode && autoCurve && !suffixOverride && draft.size() > bestK) {
                     draft.resize(bestK);
@@ -418,6 +441,18 @@ public:
             inference->setProgram(0u);
         }
 
+        if (soMatcher != nullptr && soMatcher->isConstrained() && dsparkBlockSize == 0u && !draft.empty()) {
+            const size_t ck = soMatcher->checkpoint();
+            size_t keep = 0u;
+            while (keep < draft.size() && soMatcher->acceptToken(draft[keep])) {
+                keep++;
+                if (soMatcher->isFinished()) break;
+            }
+            soMatcher->rollback(ck);
+            draft.resize(keep);
+            if (draftDists.size() > keep) draftDists.resize(keep);
+        }
+
         const auto tVerify0 = std::chrono::steady_clock::now();
         const NnUint batch = 1u + (NnUint)draft.size();
         inference->setTreeMode(treeBranches > 0u ? 1u : 0u);
@@ -435,26 +470,33 @@ public:
         NnUint a = 0u;
         if (treeBranches > 0u) {
             // 100% lossless mini-tree verification: sample exact next0 ~ P_0, accept matching branch b in [1..treeBranches]!
-            const int next0 = pick(0u);
+            const int next0 = pickConstrained(0u);
+            if (soMatcher != nullptr) soMatcher->acceptToken(next0);
             out.push_back(next0);
-            for (NnUint b = 1u; b <= treeBranches; b++) {
-                if (draft[b - 1u] == next0) {
-                    const int next1 = pick(b);
-                    out.push_back(next1);
-                    pendingTreeCommitBranch = b;
-                    pendingTreeCommitPos = pos + 1u;
-                    pendingTreeCommitToken = (NnUint)next0;
-                    a = 1u;
-                    break;
+            if (!(soMatcher != nullptr && soMatcher->isFinished())) {
+                for (NnUint b = 1u; b <= treeBranches; b++) {
+                    if (draft[b - 1u] == next0) {
+                        const int next1 = pickConstrained(b);
+                        if (soMatcher != nullptr) soMatcher->acceptToken(next1);
+                        out.push_back(next1);
+                        pendingTreeCommitBranch = b;
+                        pendingTreeCommitPos = pos + 1u;
+                        pendingTreeCommitToken = (NnUint)next0;
+                        a = 1u;
+                        break;
+                    }
                 }
             }
         } else {
             for (;;) {
+                const bool soActive = (soMatcher != nullptr && soMatcher->isConstrained() && !soMatcher->isFinished());
                 if (a < draft.size() && useSampledDraft && a < draftDists.size() && draftDists[a].n > 0u) {
                     const float *rowLogits = inference->outputPipe + (NnSize)a * header->vocabSize;
                     int pToks[256];
                     float pProbs[256];
-                    const unsigned int pN = sampler->getTopKProbs(rowLogits, nNodes, topKLogits, pToks, pProbs);
+                    const unsigned int pN = soActive
+                        ? soMatcher->getConstrainedProbs(rowLogits, nNodes, topKLogits, compactLogits, sampler, false, pToks, pProbs, 256u)
+                        : sampler->getTopKProbs(rowLogits, nNodes, topKLogits, pToks, pProbs);
                     const DraftDist &q = draftDists[a];
                     const int dTok = draft[a];
                     float pVal = 0.0f;
@@ -467,8 +509,10 @@ public:
                     }
                     const float u = sampler->sampleFloat();
                     if (qVal > 0.0f && u * qVal < pVal) {
+                        if (soMatcher != nullptr) soMatcher->acceptToken(dTok);
                         out.push_back(dTok);
                         a++;
+                        if (soMatcher != nullptr && soMatcher->isFinished()) break;
                         continue;
                     }
                     float resProbs[256];
@@ -499,11 +543,14 @@ public:
                             if (r < cdf) { nextTok = pToks[j]; break; }
                         }
                     }
+                    if (soMatcher != nullptr) soMatcher->acceptToken(nextTok);
                     out.push_back(nextTok);
                     break;
                 }
-                const int next = pick(a);
+                const int next = pickConstrained(a);
+                if (soMatcher != nullptr) soMatcher->acceptToken(next);
                 out.push_back(next);
+                if (soMatcher != nullptr && soMatcher->isFinished()) break;
                 if (a < draft.size() && draft[a] == next)
                     a++;
                 else
@@ -592,6 +639,7 @@ private:
     NnExecutor *executor;
     LlmHeader *header;
     Sampler *sampler;
+    StructuredOutputMatcher *soMatcher;
     bool greedy;
     bool compactLogits;
     NnUint topKLogits;
@@ -715,6 +763,15 @@ private:
         if (topKLogits > 0u)
             return sampler->sampleDistributedTopK(rowLogits, nNodes, topKLogits);
         return sampler->sample(rowLogits);
+    }
+
+    int pickConstrained(NnUint row) {
+        if (soMatcher != nullptr && soMatcher->isConstrained() && !soMatcher->isFinished()) {
+            const float *rowLogits = inference->outputPipe + (NnSize)row * header->vocabSize;
+            const bool isGr = greedy || (sampler != nullptr && sampler->getTemp() <= 0.0f);
+            return soMatcher->sampleToken(rowLogits, nNodes, topKLogits, compactLogits, sampler, isGr);
+        }
+        return pick(row);
     }
 };
 

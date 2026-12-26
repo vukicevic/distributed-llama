@@ -164,6 +164,7 @@ private:
     struct KvSlotMeta {
         std::vector<int> tokens; // exact tokens committed in this slot [0 .. size-1]
         pos_t snapPos = 0;       // prefill-end 2x ring snapshot position (0 = none)
+        pos_t yocoSwaMinPos = 0; // lowest pos with valid consumer-layer (20..39) SWA KV
         uint64_t lastUsed = 0;   // monotonic LRU clock
     };
     std::vector<KvSlotMeta> kvSlots;
@@ -174,6 +175,7 @@ private:
     MetricsCollector *metrics;
     NnExecutor *executor;
     NnNetwork *network;
+    VocabTrie vocabTrie;
     pos_t statePos; // position the model state is at (after the last request)
     int lastReasoningEffort;
 
@@ -195,6 +197,11 @@ public:
         this->kvLruClock = 0;
         this->statePos = 0;
         this->lastReasoningEffort = -2;
+        const auto tTrie0 = std::chrono::steady_clock::now();
+        this->vocabTrie.build(tokenizer);
+        const double trieMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tTrie0).count();
+        printf("🔤 Built structured-output VocabTrie (%u vocab, %zu nodes) in %.1f ms\n",
+            tokenizer->vocabSize, this->vocabTrie.getNodes().size(), trieMs);
         this->inference = inference;
         this->tokenizer = tokenizer;
         this->sampler = sampler;
@@ -220,6 +227,44 @@ public:
         }
 
         GeneratedChat inputPrompt = templateGenerator->generate(nInputItems, inputItems, true, true, params.reasoning_effort);
+
+        // Compile structured output grammar upfront before mutating KV state or starting stream
+        std::unique_ptr<StructuredOutputMatcher> soMatcher;
+        if (params.structured_output.enabled()) {
+            Grammar soGrammar;
+            std::string soErr;
+            if (!compileStructuredOutput(params.structured_output, soGrammar, soErr)) {
+                json errBody = {{"error", {{"message", "Invalid structured output schema: " + soErr}, {"type", "invalid_request_error"}}}};
+                request.writeJson(errBody.dump(), 400);
+                return;
+            }
+            std::vector<int> triggerIds;
+            if (params.structured_output.hasExplicitTriggers) {
+                triggerIds = params.structured_output.triggerTokenIds;
+            } else if (inputPrompt.publicPrompt != nullptr && std::strstr(inputPrompt.publicPrompt, "<think>") != nullptr) {
+                // Auto-trigger structured output after </think> when thinking mode is active
+                int closeThinkId = -1;
+                for (unsigned int tid = 0u; tid < tokenizer->vocabSize; tid++) {
+                    if (tokenizer->getVocabLength((int)tid) == 8u && std::memcmp(tokenizer->vocab[tid], "</think>", 8u) == 0) {
+                        closeThinkId = (int)tid;
+                        break;
+                    }
+                }
+                if (closeThinkId >= 0) {
+                    triggerIds.push_back(closeThinkId);
+                } else {
+                    int tmpToks[16];
+                    int nTmp = 0;
+                    char closeStr[] = "</think>";
+                    tokenizer->encode(closeStr, tmpToks, &nTmp, false, true);
+                    for (int k = 0; k < nTmp; k++) triggerIds.push_back(tmpToks[k]);
+                }
+            }
+            soMatcher.reset(new StructuredOutputMatcher(
+                soGrammar, &vocabTrie, triggerIds, params.structured_output.boundTokenId));
+            printf("🧩 Structured output enabled (type=%d, rules=%zu, triggers=%zu)\n",
+                (int)params.structured_output.type, soGrammar.rules.size(), triggerIds.size());
+        }
         int nPromptTokens = 0;
         std::unique_ptr<int[]> promptTokensPtr(new int[inputPrompt.length + 2]);
         int *promptTokens = promptTokensPtr.get();
@@ -253,13 +298,13 @@ public:
             pos_t candPos = 0;
             bool candSnap = false;
             const pos_t lLive = (lcp == sLen) ? lcp : ((lcp / align) * align);
-            if (lLive > 0 && (sLen - lLive) <= safeWin) {
+            if (lLive > 0 && (sLen - lLive) <= safeWin && lLive >= sm.yocoSwaMinPos) {
                 candPos = lLive;
                 candSnap = false;
             } else if (hasSnap && sm.snapPos > 0) {
                 pos_t lSnap = std::min(lcp, sm.snapPos);
                 lSnap = (lSnap / align) * align;
-                if (lSnap > 0 && (sm.snapPos - lSnap) <= safeWin) {
+                if (lSnap > 0 && (sm.snapPos - lSnap) <= safeWin && lSnap >= sm.yocoSwaMinPos) {
                     candPos = lSnap;
                     candSnap = true;
                 }
@@ -343,12 +388,19 @@ public:
         printf("(%d new / %u cached tokens)\033[0m\n🔸", (int)(promptEndPos - startPos), startPos);
         fflush(stdout);
 
+        struct SoGuard {
+            SpecDrafter *d;
+            explicit SoGuard(SpecDrafter *dr, StructuredOutputMatcher *m) : d(dr) { if (d != nullptr) d->setStructuredOutput(m); }
+            ~SoGuard() { if (d != nullptr) d->setStructuredOutput(nullptr); }
+        } soGuard(drafter, soMatcher.get());
+
         if (drafter->enabled()) {
             drafter->hist.assign(promptTokens, promptTokens + nPromptTokens);
         }
 
         kvTokens.resize(startPos);
         if (curSlot.snapPos > startPos) curSlot.snapPos = 0;
+        if (startPos == 0) curSlot.yocoSwaMinPos = 0;
 
         static const bool profPhases = []() {
             const char *v = std::getenv("DLLAMA_PROFILE_PHASES");
@@ -384,10 +436,12 @@ public:
         }
         const bool useYoco = (yocoKeep > 0u && inference->hasYocoPrefill() && evalPromptTokPreview > yocoKeep);
         const NnUint yocoSplitPos = useYoco ? (promptEndPos - yocoKeep) : startPos;
+        const NnUint inheritedYocoMin = (startPos > 0) ? (NnUint)curSlot.yocoSwaMinPos : 0u;
+        const NnUint effectiveYocoMin = useYoco ? yocoSplitPos : inheritedYocoMin;
         NnUint yocoEncFwds = 0u, yocoFullFwds = 0u;
 
         inference->setMoePrefill(evalPromptTokPreview >= moePfMinTok);
-        inference->setYocoSwaMinPos(0u);
+        inference->setYocoSwaMinPos(inheritedYocoMin);
         for (NnUint i = startPos; ;) {
             long remainingTokens = (long)promptEndPos - (long)pos;
             if (remainingTokens <= 0)
@@ -401,7 +455,7 @@ public:
                 : args->nBatches;
 
             inference->setProgram(inYocoEnc ? LLM_PROGRAM_YOCO_PREFILL : 0u);
-            inference->setYocoSwaMinPos((useYoco && !inYocoEnc) ? yocoSplitPos : 0u);
+            inference->setYocoSwaMinPos(inYocoEnc ? 0u : effectiveYocoMin);
             inference->setBatchSize(batchSize);
             inference->setPosition(pos);
             for (NnUint j = 0; j < batchSize; j++) {
@@ -418,7 +472,8 @@ public:
             token = promptTokens[i];
         }
         inference->setProgram(0u);
-        inference->setYocoSwaMinPos(useYoco ? yocoSplitPos : 0u);
+        inference->setYocoSwaMinPos(effectiveYocoMin);
+        curSlot.yocoSwaMinPos = (pos_t)effectiveYocoMin;
         inference->setMoePrefill(false);
         if (hasSnap && promptEndPos > 0) {
             inference->syncKvSlot(UINT_MAX, 0u, UINT_MAX, DSV4_KV_SLOT_FLAG_SAVE_SNAP, (NnUint)activeKvSlot);
@@ -533,7 +588,16 @@ public:
                 inference->forward();
                 const auto tf1 = std::chrono::steady_clock::now();
 
-                token = sampler->sample(inference->outputPipe);
+                if (soMatcher != nullptr && soMatcher->isConstrained() && !soMatcher->isFinished()) {
+                    const unsigned int nNodes = (network != nullptr) ? (unsigned int)(network->nSockets + 1) : 1u;
+                    const bool cLogits = logitsArgmaxEnabled() && network != nullptr;
+                    const unsigned int tkLogits = (!cLogits && network != nullptr) ? logitsTopKCount() : 0u;
+                    token = soMatcher->sampleToken(
+                        inference->outputPipe, nNodes, tkLogits, cLogits, sampler, sampler->getTemp() <= 0.0f);
+                } else {
+                    token = sampler->sample(inference->outputPipe);
+                }
+                if (soMatcher != nullptr) soMatcher->acceptToken(token);
                 pos++;
                 reqOutTok++;
                 reqForwards++;
@@ -576,6 +640,7 @@ public:
         if (pos >= header->seqLen) {
             kvTokens.clear();
             curSlot.snapPos = 0;
+            curSlot.yocoSwaMinPos = 0;
         }
 
         if (params.stream) {

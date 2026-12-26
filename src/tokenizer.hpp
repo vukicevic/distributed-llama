@@ -65,6 +65,8 @@ public:
     int findRegularToken(char *piece);
     void encode(char *text, int *tokens, int *nTokens, bool isStart, bool addSpecialTokens);
     bool isEos(int token);
+    unsigned int getVocabLength(int token) const { return (token >= 0 && (unsigned int)token < vocabSize) ? vocabLength[token] : 0u; }
+    unsigned int getRegularVocabSize() const { return regularVocabSize; }
     char *decode(int token);
     void resetDecoder();
 

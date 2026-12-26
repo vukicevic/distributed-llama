@@ -92,6 +92,8 @@ app.o: src/app.cpp
 	$(CXX) $(CXXFLAGS) -c $^ -o $@
 http.o: src/http.cpp
 	$(CXX) $(CXXFLAGS) -c $^ -o $@
+structured-output.o: src/structured-output.cpp src/structured-output.hpp
+	$(CXX) $(CXXFLAGS) -c src/structured-output.cpp -o $@
 tokenizer-test: src/tokenizer-test.cpp nn-quants.o nn-core.o llamafile-sgemm.o nn-cpu-ops.o tokenizer.o
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(LIBS)
 dsv41-kernel-test: src/nn/dsv41-kernel-test.cpp nn-quants.o nn-core.o nn-executor.o llamafile-sgemm.o nn-cpu-ops.o nn-cpu.o
@@ -100,7 +102,9 @@ dsv41-ops-test: src/nn/dsv41-ops-test.cpp nn-quants.o nn-core.o nn-executor.o nn
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(LIBS)
 dllama: src/dllama.cpp nn-quants.o nn-core.o nn-executor.o nn-network.o llamafile-sgemm.o nn-cpu-ops.o nn-cpu.o tokenizer.o graph.o $(MODEL_OBJS) app.o ${DEPS}
 	$(CXX) $(CXXFLAGS) $(filter-out %.spv, $^) -o $@ $(LIBS)
-dllama-api: src/dllama-api.cpp src/metrics.hpp src/dashboard.hpp src/spec-drafter.hpp nn-quants.o nn-core.o nn-executor.o nn-network.o llamafile-sgemm.o nn-cpu-ops.o nn-cpu.o tokenizer.o graph.o $(MODEL_OBJS) app.o http.o ${DEPS}
+structured-output-test: src/structured-output-test.cpp structured-output.o nn-quants.o nn-core.o llamafile-sgemm.o nn-cpu-ops.o tokenizer.o
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(LIBS)
+dllama-api: src/dllama-api.cpp src/dllama-api.hpp src/metrics.hpp src/dashboard.hpp src/spec-drafter.hpp src/structured-output.hpp nn-quants.o nn-core.o nn-executor.o nn-network.o llamafile-sgemm.o nn-cpu-ops.o nn-cpu.o tokenizer.o graph.o $(MODEL_OBJS) app.o http.o structured-output.o ${DEPS}
 	$(CXX) $(CXXFLAGS) $(filter-out %.spv, $(filter-out %.hpp,$^)) -o $@ $(LIBS)
 systemone-api: src/systemone-api.cpp nn-quants.o nn-core.o nn-executor.o nn-network.o llamafile-sgemm.o nn-cpu-ops.o nn-cpu.o tokenizer.o graph.o $(MODEL_OBJS) app.o http.o ${DEPS}
 	$(CXX) $(CXXFLAGS) $(filter-out %.spv, $^) -o $@ $(LIBS)

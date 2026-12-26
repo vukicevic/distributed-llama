@@ -4,6 +4,7 @@
 #include <string>
 
 #include "json.hpp"
+#include "structured-output.hpp"
 
 using json = nlohmann::json;
 
@@ -170,6 +171,7 @@ struct InferenceParams {
     int reasoning_effort; // -1 = server default, 0 = off, 1..100 = reasoning effort budget
     std::vector<Tool> tools;
     ToolChoice tool_choice;
+    StructuredOutputSpec structured_output;
 };
 
 void to_json(json& j, const ToolFunctionDef& fn) {
@@ -458,6 +460,105 @@ InferenceParams parseInferenceParams(json &json, float defaultTemperature, float
     } else {
         const std::string defaultStop = "<|eot_id|>";
         params.stop = std::vector<std::string>{defaultStop};
+    }
+    // Structured outputs: OpenAI response_format, DeepInfer so_args, and vLLM/llama.cpp extensions
+    auto parseJsonSchemaNode = [](const nlohmann::json &node) -> nlohmann::json {
+        if (node.is_string()) {
+            return nlohmann::json::parse(node.get<std::string>());
+        }
+        return node;
+    };
+    if (json.contains("response_format") && json["response_format"].is_object()) {
+        const auto &rf = json["response_format"];
+        std::string rtype = rf.contains("type") && rf["type"].is_string() ? rf["type"].get<std::string>() : "";
+        if (rtype == "json_object") {
+            params.structured_output.type = SO_JSON_OBJECT;
+        } else if (rtype == "json_schema") {
+            params.structured_output.type = SO_JSON_SCHEMA;
+            if (rf.contains("json_schema") && rf["json_schema"].is_object() && rf["json_schema"].contains("schema")) {
+                params.structured_output.jsonSchema = parseJsonSchemaNode(rf["json_schema"]["schema"]);
+            } else if (rf.contains("schema")) {
+                params.structured_output.jsonSchema = parseJsonSchemaNode(rf["schema"]);
+            } else {
+                params.structured_output.type = SO_JSON_OBJECT;
+            }
+        } else if (rtype == "regex") {
+            params.structured_output.type = SO_REGEX;
+            if (rf.contains("regex") && rf["regex"].is_string())
+                params.structured_output.pattern = rf["regex"].get<std::string>();
+            else if (rf.contains("pattern") && rf["pattern"].is_string())
+                params.structured_output.pattern = rf["pattern"].get<std::string>();
+            else if (rf.contains("schema") && rf["schema"].is_string())
+                params.structured_output.pattern = rf["schema"].get<std::string>();
+        } else if (rtype == "ebnf" || rtype == "grammar") {
+            params.structured_output.type = SO_EBNF;
+            if (rf.contains("ebnf") && rf["ebnf"].is_string())
+                params.structured_output.pattern = rf["ebnf"].get<std::string>();
+            else if (rf.contains("grammar") && rf["grammar"].is_string())
+                params.structured_output.pattern = rf["grammar"].get<std::string>();
+            else if (rf.contains("schema") && rf["schema"].is_string())
+                params.structured_output.pattern = rf["schema"].get<std::string>();
+        }
+    }
+    if (!params.structured_output.enabled() && json.contains("so_args") && json["so_args"].is_object()) {
+        const auto &sa = json["so_args"];
+        std::string stype = sa.contains("schema_type") && sa["schema_type"].is_string() ? sa["schema_type"].get<std::string>() : "";
+        if (stype == "json" || stype == "json_schema") {
+            params.structured_output.type = SO_JSON_SCHEMA;
+            if (sa.contains("schema"))
+                params.structured_output.jsonSchema = parseJsonSchemaNode(sa["schema"]);
+        } else if (stype == "json_object") {
+            params.structured_output.type = SO_JSON_OBJECT;
+        } else if (stype == "regex") {
+            params.structured_output.type = SO_REGEX;
+            if (sa.contains("schema") && sa["schema"].is_string())
+                params.structured_output.pattern = sa["schema"].get<std::string>();
+        } else if (stype == "ebnf" || stype == "grammar") {
+            params.structured_output.type = SO_EBNF;
+            if (sa.contains("schema") && sa["schema"].is_string())
+                params.structured_output.pattern = sa["schema"].get<std::string>();
+        }
+        if (sa.contains("trigger_token_ids") && sa["trigger_token_ids"].is_array()) {
+            params.structured_output.hasExplicitTriggers = true;
+            for (const auto &tid : sa["trigger_token_ids"]) {
+                if (tid.is_number_integer())
+                    params.structured_output.triggerTokenIds.push_back(tid.get<int>());
+            }
+        }
+        if (sa.contains("bound_token_id") && sa["bound_token_id"].is_number_integer()) {
+            params.structured_output.boundTokenId = sa["bound_token_id"].get<int>();
+        }
+    }
+    if (!params.structured_output.enabled() && json.contains("structured_outputs") && json["structured_outputs"].is_object()) {
+        const auto &so = json["structured_outputs"];
+        if (so.contains("json")) {
+            params.structured_output.type = SO_JSON_SCHEMA;
+            params.structured_output.jsonSchema = parseJsonSchemaNode(so["json"]);
+        } else if (so.contains("regex") && so["regex"].is_string()) {
+            params.structured_output.type = SO_REGEX;
+            params.structured_output.pattern = so["regex"].get<std::string>();
+        } else if (so.contains("grammar") && so["grammar"].is_string()) {
+            params.structured_output.type = SO_EBNF;
+            params.structured_output.pattern = so["grammar"].get<std::string>();
+        } else if (so.contains("ebnf") && so["ebnf"].is_string()) {
+            params.structured_output.type = SO_EBNF;
+            params.structured_output.pattern = so["ebnf"].get<std::string>();
+        }
+    }
+    if (!params.structured_output.enabled()) {
+        if (json.contains("guided_json")) {
+            params.structured_output.type = SO_JSON_SCHEMA;
+            params.structured_output.jsonSchema = parseJsonSchemaNode(json["guided_json"]);
+        } else if (json.contains("guided_regex") && json["guided_regex"].is_string()) {
+            params.structured_output.type = SO_REGEX;
+            params.structured_output.pattern = json["guided_regex"].get<std::string>();
+        } else if (json.contains("guided_grammar") && json["guided_grammar"].is_string()) {
+            params.structured_output.type = SO_EBNF;
+            params.structured_output.pattern = json["guided_grammar"].get<std::string>();
+        } else if (json.contains("grammar") && json["grammar"].is_string()) {
+            params.structured_output.type = SO_EBNF;
+            params.structured_output.pattern = json["grammar"].get<std::string>();
+        }
     }
     return params;
 }
