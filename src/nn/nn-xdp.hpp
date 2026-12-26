@@ -419,7 +419,7 @@ public:
         tx_ring  = (struct xdp_desc *)((uint8_t *)tx_map + off.tx.desc);
 
         // Pre-populate RX fill ring BEFORE bind()
-        for (uint32_t i = 0; i < 1024; i++) {
+        for (uint32_t i = 0; i < 1536; i++) {
             fq_ring[fq_cached_prod & RING_MASK] = (uint64_t)i * FRAME_SIZE;
             fq_cached_prod++;
         }
@@ -529,6 +529,7 @@ public:
         while (tx_free_top == 0) {
             reclaimTx();
             if (tx_free_top == 0) {
+                __atomic_store_n(tx_prod, tx_cached_prod, __ATOMIC_RELEASE);
                 sendto(xsk_fd, nullptr, 0, MSG_DONTWAIT, nullptr, 0);
                 cpuPause();
             }
@@ -538,6 +539,7 @@ public:
 
     inline void queueTx(uint64_t addr, uint32_t len) {
         while (tx_cached_prod - __atomic_load_n(tx_cons, __ATOMIC_ACQUIRE) >= RING_SIZE - 16u) {
+            __atomic_store_n(tx_prod, tx_cached_prod, __ATOMIC_RELEASE);
             sendto(xsk_fd, nullptr, 0, MSG_DONTWAIT, nullptr, 0);
             reclaimTx();
         }
@@ -695,16 +697,16 @@ public:
                 recvfrom(xsk_fd, nullptr, 0, MSG_DONTWAIT, nullptr, 0);
                 auto now = std::chrono::steady_clock::now();
                 auto us = std::chrono::duration_cast<std::chrono::microseconds>(now - lastProgress).count();
-                if (us > 1000) {
+                if (us > 5000) {
                     totalRetransmits++;
                     for (uint16_t p = 0; p < nHosts; p++) {
                         if (p == myHost || peerSeenCount[curS][p] >= nFrags) continue;
-                        // Send targeted NACK to peer p and resend our round r data to peer p
+                        // Send lightweight 1-packet NACK to peer p (peer responds with missing round r data once it arrives)
                         uint64_t na = allocTxFrame();
                         buildPacket(umem + na, p, r, FRAG_NACK, nFrags, nullptr, 0u);
                         queueTx(na, (uint32_t)sizeof(FullHdr));
-                        sendBufferToPeer(p, r, txHist[curS].data(), txHistBytes[curS]);
                     }
+                    flushTx();
                     lastProgress = now;
                 }
                 if (timeoutMs > 0) {

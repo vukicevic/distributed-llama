@@ -667,6 +667,18 @@ void NnExecutor::forward(NnUint program) {
         throw NnExecutorException("Execution failed in one of the threads");
 }
 
+void NnExecutor::resetStepTimes() {
+    for (NnUint i = 0; i < context.nSteps; i++) {
+        context.stepTime[i] = 0;
+        if (context.threadStats) {
+            context.statCount[i].store(0, std::memory_order_relaxed);
+            context.statLatency[i].store(0, std::memory_order_relaxed);
+            context.statWork[i].store(0, std::memory_order_relaxed);
+            context.statMaxWork[i].store(0, std::memory_order_relaxed);
+        }
+    }
+}
+
 void NnExecutor::printStepTimes(NnUint nForwards) {
     if (context.threadStats) {
         // ticks -> us with the TSC rate measured over the run so far

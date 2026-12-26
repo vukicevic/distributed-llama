@@ -1724,6 +1724,47 @@ bool NnNetwork::canPairedReduce(const NnPipeConfig *pipeConfig, NnUint nNodes, N
 // - High socket (NUMA 1): zero TCP! Pushes slice to low socket over SHM, waits for all host sums back over SHM.
 // - Low socket (NUMA 0, NIC-local): sums both local sockets, exchanges host sum in parallel across nRemote threads
 //   with only the nHosts-1 other NUMA-0 leaders (4x less NIC traffic, zero cross-QPI NIC contention), pushes back to high.
+struct SyncPhaseProfile {
+    unsigned long long shmInNs = 0;
+    unsigned long long localAddNs = 0;
+    unsigned long long xdpWireNs = 0;
+    unsigned long long tcpWireNs = 0;
+    unsigned long long hostRedNs = 0;
+    unsigned long long shmOutNs = 0;
+    unsigned long long calls = 0;
+    unsigned long long xdpCalls = 0;
+    unsigned long long rabenCalls = 0;
+    unsigned long long a2aCalls = 0;
+    unsigned long long totalMsgBytes = 0;
+};
+static SyncPhaseProfile gSyncProf;
+static inline bool syncPhaseProfileEnabled() {
+    static const bool en = []() {
+        const char *v = std::getenv("DLLAMA_PROFILE_PHASES");
+        return v != nullptr && v[0] != 0 && v[0] != '0';
+    }();
+    return en;
+}
+void nnResetSyncProfile() { gSyncProf = SyncPhaseProfile{}; }
+void nnDumpSyncProfile(const char *tag, NnUint nForwards) {
+    const double nf = nForwards > 0u ? (double)nForwards : 1.0;
+    const double shmIn = gSyncProf.shmInNs / 1e6 / nf;
+    const double locAdd = gSyncProf.localAddNs / 1e6 / nf;
+    const double xdpW = gSyncProf.xdpWireNs / 1e6 / nf;
+    const double tcpW = gSyncProf.tcpWireNs / 1e6 / nf;
+    const double hRed = gSyncProf.hostRedNs / 1e6 / nf;
+    const double shmOut = gSyncProf.shmOutNs / 1e6 / nf;
+    const double tot = shmIn + locAdd + xdpW + tcpW + hRed + shmOut;
+    printf("📡 SYNC_PROF [%s] fwds=%u calls=%.1f/fwd (xdp=%llu raben=%llu a2a=%llu) msg=%.1f KB/fwd | "
+           "total=%.2f ms/fwd | shmIn=%.2f localAdd=%.2f xdpWire=%.2f tcpWire=%.2f hostRed=%.2f shmOut=%.2f\n",
+        tag, nForwards, (double)gSyncProf.calls / nf,
+        gSyncProf.xdpCalls, gSyncProf.rabenCalls, gSyncProf.a2aCalls,
+        (double)gSyncProf.totalMsgBytes / 1024.0 / nf,
+        tot, shmIn, locAdd, xdpW, tcpW, hRed, shmOut);
+    fflush(stdout);
+    gSyncProf = SyncPhaseProfile{};
+}
+
 void NnNetwork::syncNodeSlicesPairedReduceSub(NnUint nodeIndex, NnUint nNodes, NnByte *pipe, NnSize batchBytes, NnUint batchSize,
     NnUint blockStart, NnUint blockCount, NnUint nThreads, NnUint threadIndex) {
     const NnSize sliceBytes = batchBytes / nNodes;
@@ -1779,12 +1820,21 @@ void NnNetwork::syncNodeSlicesPairedReduceSub(NnUint nodeIndex, NnUint nNodes, N
     const NnUint nActive = std::min(nThreads, std::max(nRemote, 1u));
     if (threadIndex >= nActive) return;
 
+    const bool prof = syncPhaseProfileEnabled();
+    unsigned long long pT0 = 0, pT1 = 0, pT2 = 0;
     if (threadIndex == 0u) {
+        if (prof) pT0 = syncNowNs();
         if (pairLowRecvBuf.size() < msgBytes)
             pairLowRecvBuf.resize(msgBytes);
         if (pairHostBuf.size() < (NnSize)nHosts * msgBytes)
             pairHostBuf.resize((NnSize)nHosts * msgBytes);
         shmRead(localShm, pairLowRecvBuf.data(), msgBytes);
+        if (prof) {
+            pT1 = syncNowNs();
+            gSyncProf.shmInNs += (pT1 - pT0);
+            gSyncProf.calls++;
+            gSyncProf.totalMsgBytes += msgBytes;
+        }
         if (nActive > 1u)
             pairShmReady.store(1u, std::memory_order_release);
     } else {
@@ -1823,22 +1873,28 @@ void NnNetwork::syncNodeSlicesPairedReduceSub(NnUint nodeIndex, NnUint nNodes, N
             pairPhase1Ready.store(1u, std::memory_order_release);
         }
     }
+    if (prof && threadIndex == 0u) {
+        pT2 = syncNowNs();
+        gSyncProf.localAddNs += (pT2 - pT1);
+    }
 
 #if defined(__linux__)
     // AF_XDP XDP_ZEROCOPY fast path (opt-in via DLLAMA_XDP_IFACE)
     const int xdpOv = gXdpOverride.load(std::memory_order_acquire);
     static const NnUint xdpMaxBatch = []() -> NnUint {
         const char *v = std::getenv("DLLAMA_XDP_MAX_BATCH");
-        return (v != nullptr && v[0] != 0) ? (NnUint)std::atoi(v) : 15u;
+        return (v != nullptr && v[0] != 0) ? (NnUint)std::atoi(v) : 8u;
     }();
     const bool xdpBatchOk = (xdpOv == 1) || (xdpMaxBatch == 0u) || (batchSize <= xdpMaxBatch);
     const bool useXdp = do4to1 && xdpActive && xdpTransport != nullptr && (xdpOv != 0) && xdpBatchOk && xdpTransport->canHandle(msgBytes);
     if (useXdp) {
         const bool stats = syncStatsEnabled();
         if (threadIndex == 0u) {
-            const unsigned long long t0 = stats ? syncNowNs() : 0u;
+            const unsigned long long t0 = (stats || prof) ? syncNowNs() : 0u;
             xdpTransport->exchangeAll2All(myHostDst, (uint32_t)msgBytes, xdpHostPtrs, 0);
-            const unsigned long long dt = stats ? (syncNowNs() - t0) : 0u;
+            const unsigned long long t1x = (stats || prof) ? syncNowNs() : 0u;
+            const unsigned long long dt = t1x - t0;
+            if (prof) { gSyncProf.xdpWireNs += dt; gSyncProf.xdpCalls++; pT1 = t1x; }
             for (NnUint r = 0u; r < nRemote; r++) {
                 const NnUint sock = pairRemoteSocks[r];
                 sentBytes[sock] += msgBytes;
@@ -1863,6 +1919,7 @@ void NnNetwork::syncNodeSlicesPairedReduceSub(NnUint nodeIndex, NnUint nNodes, N
         }
         pairBarrier(nActive);
         if (threadIndex != 0u) return;
+        if (prof) { pT2 = syncNowNs(); gSyncProf.hostRedNs += (pT2 - pT1); }
         shmWrite(localShm, pairLowRecvBuf.data(), msgBytes);
         for (NnUint b = 0u; b < batchSize; b++) {
             std::memcpy(&pipe[(NnSize)b * batchBytes + subOff], &pairLowRecvBuf[(NnSize)b * subBytes], subBytes);
@@ -1871,6 +1928,7 @@ void NnNetwork::syncNodeSlicesPairedReduceSub(NnUint nodeIndex, NnUint nNodes, N
                 for (NnUint j = 0u; j < blockCount; j++) dstZ[j].d = 0;
             }
         }
+        if (prof) gSyncProf.shmOutNs += (syncNowNs() - pT2);
         return;
     }
 #endif
@@ -1888,11 +1946,14 @@ void NnNetwork::syncNodeSlicesPairedReduceSub(NnUint nodeIndex, NnUint nNodes, N
         NnUint logP = 0u;
         while ((1u << logP) < nHosts) logP++;
 
+        if (prof && threadIndex == 0u) gSyncProf.rabenCalls++;
+        unsigned long long bfWireNs = 0;
+        const unsigned long long bfStartNs = (prof && threadIndex == 0u) ? syncNowNs() : 0u;
         auto exchangeFullDuplex = [&](NnUint sock, const NnByte *sPtr, NnSize sLen, NnByte *rPtr, NnSize rLen) {
             // Single-thread interleaved non-blocking send+recv avoids kernel lock_sock(sk) contention
             // while keeping the TCP link 100% full-duplex (send fills kernel sk_wmem, NIC transmits during recv).
             if (threadIndex != 0u) return;
-            const unsigned long long t0 = stats ? syncNowNs() : 0u;
+            const unsigned long long t0 = (stats || prof) ? syncNowNs() : 0u;
             const int fd = sockets[sock];
             sentBytes[sock] += sLen;
             recvBytes[sock] += rLen;
@@ -1931,10 +1992,14 @@ void NnNetwork::syncNodeSlicesPairedReduceSub(NnUint nodeIndex, NnUint nNodes, N
                     throw NnTransferSocketException(SOCKET_LAST_ERRCODE, SOCKET_LAST_ERROR);
                 }
             }
-            if (stats) {
-                gSyncWaitNs[sock] += syncNowNs() - t0;
-                gSyncSendNs[sock] += t1 - t0;
-                gSyncCount[sock] += 1u;
+            if (stats || prof) {
+                const unsigned long long tDone = syncNowNs();
+                if (prof) bfWireNs += (tDone - t0);
+                if (stats) {
+                    gSyncWaitNs[sock] += tDone - t0;
+                    gSyncSendNs[sock] += t1 - t0;
+                    gSyncCount[sock] += 1u;
+                }
             }
         };
 
@@ -2014,6 +2079,12 @@ void NnNetwork::syncNodeSlicesPairedReduceSub(NnUint nodeIndex, NnUint nNodes, N
         }
 
         if (threadIndex != 0u) return;
+        if (prof) {
+            pT2 = syncNowNs();
+            const unsigned long long bfTot = pT2 - bfStartNs;
+            gSyncProf.tcpWireNs += bfWireNs;
+            gSyncProf.hostRedNs += (bfTot > bfWireNs ? bfTot - bfWireNs : 0u);
+        }
         shmWrite(localShm, workBuf, msgBytes);
         for (NnUint b = 0u; b < batchSize; b++) {
             std::memcpy(&pipe[(NnSize)b * batchBytes + subOff], &workBuf[(NnSize)b * subBytes], subBytes);
@@ -2022,6 +2093,7 @@ void NnNetwork::syncNodeSlicesPairedReduceSub(NnUint nodeIndex, NnUint nNodes, N
                 for (NnUint j = 0u; j < blockCount; j++) dstZ[j].d = 0;
             }
         }
+        if (prof) gSyncProf.shmOutNs += (syncNowNs() - pT2);
         return;
     }
 

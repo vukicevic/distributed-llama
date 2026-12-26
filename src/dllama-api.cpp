@@ -350,8 +350,17 @@ public:
         kvTokens.resize(startPos);
         if (curSlot.snapPos > startPos) curSlot.snapPos = 0;
 
+        static const bool profPhases = []() {
+            const char *v = std::getenv("DLLAMA_PROFILE_PHASES");
+            return v != nullptr && v[0] != 0 && v[0] != '0';
+        }();
         NnUint pos = startPos;
         int token = promptTokens[startPos];
+        NnUint prefillForwards = 0u;
+        if (profPhases) {
+            if (executor != nullptr) executor->resetStepTimes();
+            nnResetSyncProfile();
+        }
         const auto tPrefill0 = std::chrono::steady_clock::now();
         for (NnUint i = startPos; ;) {
             long remainingTokens = (long)promptEndPos - (long)pos;
@@ -370,6 +379,7 @@ public:
             }
 
             inference->forward();
+            prefillForwards++;
 
             i += batchSize;
             pos += batchSize;
@@ -383,8 +393,22 @@ public:
         const double prefillMs = std::chrono::duration<double, std::milli>(tPrefill1 - tPrefill0).count();
         const NnUint evalPromptTok = promptEndPos - startPos;
         const double reqPrefillTps = (evalPromptTok > 0u && prefillMs > 0.01) ? ((double)evalPromptTok / (prefillMs / 1000.0)) : 0.0;
+        if (profPhases && prefillForwards > 0u) {
+            printf("\n📊 [PROFILE PREFILL] evalTok=%u cachedTok=%u fwds=%u wallMs=%.2f (%.2f tok/s, %.2f ms/fwd)\n",
+                evalPromptTok, startPos, prefillForwards, prefillMs, reqPrefillTps, prefillMs / prefillForwards);
+            if (executor != nullptr) executor->printStepTimes(prefillForwards);
+            nnDumpSyncProfile("PREFILL", prefillForwards);
+            fflush(stdout);
+        }
         metrics->finishPrefill(evalPromptTok, prefillMs, pos);
         const auto tDecode0 = std::chrono::steady_clock::now();
+        double profDraftMs = 0.0, profVerifyMs = 0.0, profVerifyCompMs = 0.0, profVerifySyncMs = 0.0;
+        NnUint profRowsHist[32] = {0};
+        NnUint profDraftSteps = 0u;
+        if (profPhases) {
+            if (executor != nullptr) executor->resetStepTimes();
+            nnResetSyncProfile();
+        }
         double ttftMs = prefillMs;
         bool gotFirstTok = false;
         NnUint reqOutTok = 0u, reqForwards = 0u, reqDrafted = 0u, reqAccepted = 0u;
@@ -444,6 +468,14 @@ public:
                 reqForwards++;
                 reqDrafted += st.drafted;
                 reqAccepted += st.accepted;
+                if (profPhases) {
+                    profDraftMs += st.draftMs;
+                    profVerifyMs += st.verifyMs;
+                    profVerifyCompMs += st.computeMs;
+                    profVerifySyncMs += st.syncMs;
+                    profDraftSteps += st.draftSteps;
+                    if (st.batchRows < 32u) profRowsHist[st.batchRows]++;
+                }
                 metrics->recordStep(st, pos);
             }
             if (drafter->hasPendingTreeCommit()) {
@@ -484,6 +516,19 @@ public:
         }
         const double decodeSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tDecode0).count();
         const double reqDecodeTps = (reqOutTok > 0u && decodeSec > 0.001) ? ((double)reqOutTok / decodeSec) : 0.0;
+        if (profPhases && reqForwards > 0u) {
+            const double decMs = decodeSec * 1000.0;
+            const double otherMs = std::max(0.0, decMs - profDraftMs - profVerifyMs);
+            printf("\n📊 [PROFILE DECODE] outTok=%u fwds=%u endPos=%u wallMs=%.2f (%.2f tok/s, %.2f tok/fwd) | "
+                   "draftMs=%.2f (steps=%u) verifyMs=%.2f (comp=%.2f sync=%.2f) otherMs=%.2f | rowsHist:",
+                reqOutTok, reqForwards, pos, decMs, reqDecodeTps, (double)reqOutTok / reqForwards,
+                profDraftMs, profDraftSteps, profVerifyMs, profVerifyCompMs, profVerifySyncMs, otherMs);
+            for (NnUint r = 0u; r < 32u; r++) if (profRowsHist[r] > 0u) printf(" r%u=%u", r, profRowsHist[r]);
+            printf("\n");
+            if (executor != nullptr) executor->printStepTimes(reqForwards);
+            nnDumpSyncProfile("DECODE", reqForwards);
+            fflush(stdout);
+        }
         metrics->finishRequest(evalPromptTok, startPos, reqOutTok, ttftMs, reqPrefillTps, reqDecodeTps,
             reqForwards, reqDrafted, reqAccepted, pos);
         statePos = pos;

@@ -235,5 +235,7 @@ bool logitsArgmaxEnabled();
 NnUint logitsTopKCount();
 void nnSetAllReduceMode(int mode, NnUint minBatch);
 void nnSetXdpOverride(int mode);
+void nnResetSyncProfile();
+void nnDumpSyncProfile(const char *tag, NnUint nForwards);
 
 #endif

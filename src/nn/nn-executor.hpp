@@ -189,6 +189,7 @@ public:
     void forward(NnUint program = 0u);
     NnUint getTotalTime(NnExecutorStepType type);
     // Prints wall time per op name accumulated since the last call (us per forward), then resets.
+    void resetStepTimes();
     void printStepTimes(NnUint nForwards);
 };
 
