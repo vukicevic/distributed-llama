@@ -22,6 +22,8 @@
 #include <cstdio>
 #include <sched.h>
 #include <sys/syscall.h>
+#include <sys/stat.h>
+#include <string>
 #ifndef MAP_HUGE_SHIFT
 #define MAP_HUGE_SHIFT 26
 #endif
@@ -125,6 +127,251 @@ struct ThpArena {
     }
 };
 static ThpArena gThpArena;
+
+struct WeightCacheMetaHeader {
+    unsigned int magic;       // 0x444C5743 "DLWC"
+    unsigned int version;     // 1
+    unsigned long long rootModelKey;
+    unsigned long long localGraphHash;
+    unsigned long long slabBytes;
+    unsigned long long spillBytes;
+    unsigned long long totalWeightBytes;
+    unsigned int nWeightOps;
+    unsigned int complete;
+};
+
+static inline unsigned long long fnv1aUpdate(unsigned long long h, const void *data, size_t len) {
+    const unsigned char *b = (const unsigned char *)data;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (unsigned long long)b[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static unsigned long long computeNodeGraphWeightHash(const NnNetConfig *netConfig, const NnNodeConfig *nodeConfig,
+    NnSize &outTotalAlignedBytes, NnUint &outNWeightOps) {
+    unsigned long long h = 14695981039346656037ULL;
+    h = fnv1aUpdate(h, &netConfig->nNodes, sizeof(netConfig->nNodes));
+    h = fnv1aUpdate(h, &nodeConfig->nodeIndex, sizeof(nodeConfig->nodeIndex));
+    h = fnv1aUpdate(h, &nodeConfig->nSegments, sizeof(nodeConfig->nSegments));
+    outTotalAlignedBytes = 0u;
+    outNWeightOps = 0u;
+    for (NnUint si = 0u; si < nodeConfig->nSegments; si++) {
+        const NnSegmentConfig &seg = nodeConfig->segments[si];
+        h = fnv1aUpdate(h, &seg.nOps, sizeof(seg.nOps));
+        for (NnUint oi = 0u; oi < seg.nOps; oi++) {
+            const NnOpConfig &op = seg.ops[oi];
+            if (op.weightSize.nBytes > 0u) {
+                const NnSize aligned = (op.weightSize.nBytes + BUFFER_ALIGNMENT - 1u) & ~((NnSize)BUFFER_ALIGNMENT - 1u);
+                outTotalAlignedBytes += aligned;
+                outNWeightOps++;
+                h = fnv1aUpdate(h, &op.code, sizeof(op.code));
+                h = fnv1aUpdate(h, op.name, std::strlen(op.name));
+                h = fnv1aUpdate(h, &op.weightSize.floatType, sizeof(op.weightSize.floatType));
+                h = fnv1aUpdate(h, &op.weightSize.nBytes, sizeof(op.weightSize.nBytes));
+                h = fnv1aUpdate(h, &op.input.source, sizeof(op.input.source));
+            }
+        }
+    }
+    return h;
+}
+
+struct WeightCacheArena {
+    bool enabled = false;
+    NnUint nodeIndex = 0u;
+    unsigned long long localGraphHash = 0ULL;
+    NnSize totalWeightBytes = 0u;
+    NnUint nWeightOps = 0u;
+    std::string slabPath;
+    std::string spillPath;
+    std::string metaPath;
+    NnByte *slabPtr = nullptr;
+    NnSize slabBytes = 0u;
+    NnSize slabCursor = 0u;
+    NnByte *spillPtr = nullptr;
+    NnSize spillBytes = 0u;
+    NnSize spillCursor = 0u;
+
+    void initForNode(const NnNetConfig *netConfig, const NnNodeConfig *nodeConfig) {
+        const char *env = std::getenv("DLLAMA_WEIGHT_CACHE");
+        if (env == nullptr || env[0] != '1') return;
+        nodeIndex = nodeConfig->nodeIndex;
+        localGraphHash = computeNodeGraphWeightHash(netConfig, nodeConfig, totalWeightBytes, nWeightOps);
+        if (totalWeightBytes == 0u) return;
+
+        slabPath = "/dev/hugepages1g/dllama_w_n" + std::to_string(nodeIndex) + ".slab";
+        spillPath = "/dev/shm/dllama_w_n" + std::to_string(nodeIndex) + "_spill.slab";
+        metaPath = "/dev/shm/dllama_w_n" + std::to_string(nodeIndex) + ".meta";
+
+        bool reuseExisting = false;
+        WeightCacheMetaHeader prev{};
+        FILE *mf = std::fopen(metaPath.c_str(), "rb");
+        if (mf != nullptr) {
+            if (std::fread(&prev, sizeof(prev), 1, mf) == 1 &&
+                prev.magic == 0x444C5743u && prev.version == 1u &&
+                prev.localGraphHash == localGraphHash &&
+                prev.totalWeightBytes == totalWeightBytes &&
+                prev.nWeightOps == nWeightOps &&
+                prev.complete == 1u) {
+                struct stat st1{}, st2{};
+                bool ok1 = (prev.slabBytes == 0u) || (::stat(slabPath.c_str(), &st1) == 0 && (NnSize)st1.st_size == prev.slabBytes);
+                bool ok2 = (prev.spillBytes == 0u) || (::stat(spillPath.c_str(), &st2) == 0 && (NnSize)st2.st_size == prev.spillBytes);
+                if (ok1 && ok2)
+                    reuseExisting = true;
+            }
+            std::fclose(mf);
+        }
+
+        if (reuseExisting) {
+            if (prev.slabBytes > 0u) {
+                int fd = ::open(slabPath.c_str(), O_RDWR);
+                if (fd >= 0) {
+                    void *p = ::mmap(nullptr, prev.slabBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+                    ::close(fd);
+                    if (p != MAP_FAILED) {
+                        slabPtr = (NnByte *)p;
+                        slabBytes = prev.slabBytes;
+                    } else {
+                        reuseExisting = false;
+                    }
+                } else {
+                    reuseExisting = false;
+                }
+            }
+            if (reuseExisting && prev.spillBytes > 0u) {
+                int fd = ::open(spillPath.c_str(), O_RDWR);
+                if (fd >= 0) {
+                    void *p = ::mmap(nullptr, prev.spillBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+                    ::close(fd);
+                    if (p != MAP_FAILED) {
+                        ::madvise(p, prev.spillBytes, MADV_HUGEPAGE);
+                        spillPtr = (NnByte *)p;
+                        spillBytes = prev.spillBytes;
+                    } else {
+                        reuseExisting = false;
+                    }
+                } else {
+                    reuseExisting = false;
+                }
+            }
+            if (!reuseExisting) {
+                if (slabPtr) { ::munmap(slabPtr, slabBytes); slabPtr = nullptr; slabBytes = 0u; }
+                if (spillPtr) { ::munmap(spillPtr, spillBytes); spillPtr = nullptr; spillBytes = 0u; }
+            }
+        }
+
+        if (!reuseExisting) {
+            ::unlink(metaPath.c_str());
+            ::unlink(slabPath.c_str());
+            ::unlink(spillPath.c_str());
+
+            const NnSize hp1g = (NnSize)1u << 30;
+            const NnSize hp2m = (NnSize)2u << 20;
+            const char *h1Env = std::getenv("DLLAMA_HUGEPAGE_1GB");
+            const bool want1g = (h1Env != nullptr && h1Env[0] == '1');
+            long avail1g = want1g ? localNumaFree1GbPages() : 0;
+            const long need1g = (long)((totalWeightBytes + hp1g - 1u) >> 30);
+            const long use1g = std::min(avail1g, need1g);
+
+            if (use1g > 0) {
+                const NnSize sBytes = (NnSize)use1g << 30;
+                int fd = ::open(slabPath.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0666);
+                if (fd >= 0) {
+                    if (::ftruncate(fd, (off_t)sBytes) == 0) {
+                        void *p = ::mmap(nullptr, sBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+                        if (p != MAP_FAILED) {
+                            const long nTouchT = std::min<long>(16, use1g);
+                            std::vector<std::thread> touchTs;
+                            touchTs.reserve((size_t)nTouchT);
+                            for (long ti = 0; ti < nTouchT; ti++) {
+                                const long p0 = use1g * ti / nTouchT;
+                                const long p1 = use1g * (ti + 1) / nTouchT;
+                                touchTs.emplace_back([p, p0, p1]() {
+                                    for (long pg = p0; pg < p1; pg++)
+                                        ((volatile NnByte *)p)[(NnSize)pg << 30] = 0;
+                                });
+                            }
+                            for (auto &th : touchTs) th.join();
+                            slabPtr = (NnByte *)p;
+                            slabBytes = sBytes;
+                            printf("🧠 Weight cache: backed %.2f GB in %ld x 1 GB HugeTLB (%s)\n",
+                                (double)std::min(totalWeightBytes, slabBytes) / 1e9, use1g, slabPath.c_str());
+                        }
+                    }
+                    ::close(fd);
+                    if (slabPtr == nullptr) ::unlink(slabPath.c_str());
+                }
+            }
+
+            NnSize spNeed = 0u;
+            if (totalWeightBytes > slabBytes) {
+                NnSize sim = 0u;
+                for (NnUint si = 0u; si < nodeConfig->nSegments; si++) {
+                    const NnSegmentConfig &seg = nodeConfig->segments[si];
+                    for (NnUint oi = 0u; oi < seg.nOps; oi++) {
+                        const NnSize wb = seg.ops[oi].weightSize.nBytes;
+                        if (wb == 0u) continue;
+                        const NnSize al = (wb + BUFFER_ALIGNMENT - 1u) & ~((NnSize)BUFFER_ALIGNMENT - 1u);
+                        if (sim + al <= slabBytes) sim += al;
+                        else spNeed += al;
+                    }
+                }
+            }
+            if (spNeed > 0u) {
+                const NnSize spBytes = (spNeed + hp2m - 1u) & ~(hp2m - 1u);
+                int fd = ::open(spillPath.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0666);
+                if (fd >= 0) {
+                    if (::ftruncate(fd, (off_t)spBytes) == 0) {
+                        void *p = ::mmap(nullptr, spBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+                        if (p != MAP_FAILED) {
+                            ::madvise(p, spBytes, MADV_HUGEPAGE);
+                            spillPtr = (NnByte *)p;
+                            spillBytes = spBytes;
+                        }
+                    }
+                    ::close(fd);
+                    if (spillPtr == nullptr) ::unlink(spillPath.c_str());
+                }
+            }
+        }
+
+        enabled = (slabPtr != nullptr || spillPtr != nullptr);
+        slabCursor = 0u;
+        spillCursor = 0u;
+    }
+
+    NnByte *allocWeight(NnSize size) {
+        if (!enabled) return nullptr;
+        const NnSize aligned = (size + BUFFER_ALIGNMENT - 1u) & ~((NnSize)BUFFER_ALIGNMENT - 1u);
+        if (slabPtr != nullptr && slabCursor + aligned <= slabBytes) {
+            NnByte *out = slabPtr + slabCursor;
+            slabCursor += aligned;
+            return out;
+        }
+        if (spillPtr != nullptr && spillCursor + aligned <= spillBytes) {
+            NnByte *out = spillPtr + spillCursor;
+            spillCursor += aligned;
+            return out;
+        }
+        return nullptr;
+    }
+
+    bool owns(const void *ptr) const {
+        if (!enabled) return false;
+        uintptr_t a = (uintptr_t)ptr;
+        if (slabPtr && a >= (uintptr_t)slabPtr && a < (uintptr_t)slabPtr + slabBytes) return true;
+        if (spillPtr && a >= (uintptr_t)spillPtr && a < (uintptr_t)spillPtr + spillBytes) return true;
+        return false;
+    }
+
+    void unmapKeepFiles() {
+        if (slabPtr) { ::munmap(slabPtr, slabBytes); slabPtr = nullptr; }
+        if (spillPtr) { ::munmap(spillPtr, spillBytes); spillPtr = nullptr; }
+        enabled = false;
+    }
+};
+static WeightCacheArena gWeightCacheArena;
 #endif
 
 static NnByte *allocAlignedBuffer(NnSize size) {
@@ -150,7 +397,7 @@ static void releaseAlignedBuffer(NnByte *buffer) {
     _aligned_free(buffer);
 #else
 #if defined(__linux__)
-    if (gThpArena.owns(buffer)) return;
+    if (gWeightCacheArena.owns(buffer) || gThpArena.owns(buffer)) return;
 #endif
     free(buffer);
 #endif
@@ -162,6 +409,10 @@ NnCpuDevice::NnCpuDevice(NnNetConfig *netConfig, NnNodeConfig *nodeConfig, NnNet
     this->netExecution = netExecution;
 
     printCpuInstructionSet();
+
+#if defined(__linux__)
+    gWeightCacheArena.initForNode(netConfig, nodeConfig);
+#endif
 
     nBuffers = nodeConfig->nBuffers;
     buffers = new NnByte *[nBuffers];
@@ -182,6 +433,9 @@ NnCpuDevice::~NnCpuDevice() {
         releaseAlignedBuffer(buffers[bufferIndex]);
     delete[] buffers;
     delete[] bufferFlags;
+#if defined(__linux__)
+    gWeightCacheArena.unmapKeepFiles();
+#endif
 }
 
 NnUint NnCpuDevice::maxNThreads() {
@@ -262,10 +516,15 @@ NnDeviceSegment *NnCpuDevice::createSegment(NnUint segmentIndex) {
         std::memcpy(opContext->output, outputsPtr[opIndex].data(), outputsPtr[opIndex].size() * sizeof(NnByte *));
 
 #if not(DEBUG_USE_MMAP_FOR_WEIGHTS)
-        if (opContext->weightSize.nBytes > 0)
-            opContext->weight = allocAlignedBuffer(opContext->weightSize.nBytes);
-        else
+        if (opContext->weightSize.nBytes > 0) {
+            NnByte *wp = nullptr;
+#if defined(__linux__)
+            wp = gWeightCacheArena.allocWeight(opContext->weightSize.nBytes);
+#endif
+            opContext->weight = (wp != nullptr) ? wp : allocAlignedBuffer(opContext->weightSize.nBytes);
+        } else {
             opContext->weight = nullptr;
+        }
 #endif
 
         if (opInit != nullptr)
@@ -432,4 +691,155 @@ bool NnCpuDeviceSegment::forwardDsv4HcPostMixPreNorm(NnUint opIndex, NnUint nThr
 void NnCpuDeviceSegment::afterForward(NnUint opIndex, NnUint batchSize) {
     if (dumpFile != nullptr)
         dumpOpOutput(&opContexts[opIndex], batchSize);
+}
+
+
+void NnCpuDeviceSegment::collectWeightFlags(std::vector<NnByte> &flags) const {
+    for (NnUint i = 0u; i < nOps; i++) {
+        const NnCpuOpContext &c = opContexts[i];
+        if (c.weightSize.nBytes > 0u) {
+            NnByte f = 0u;
+            if (c.weightRepacked) f |= 1u;
+            if (c.weightF16) f |= 2u;
+            if (c.weightQ80) f |= 4u;
+            flags.push_back(f);
+        }
+    }
+}
+
+bool NnCpuDeviceSegment::restoreWeightFlags(const std::vector<NnByte> &flags, NnSize &cursor) {
+    for (NnUint i = 0u; i < nOps; i++) {
+        NnCpuOpContext &c = opContexts[i];
+        if (c.weightSize.nBytes > 0u) {
+            if (cursor >= flags.size()) return false;
+            const NnByte f = flags[cursor++];
+            c.weightRepacked = (f & 1u) != 0u;
+            c.weightF16 = (f & 2u) != 0u;
+            c.weightQ80 = (f & 4u) != 0u;
+            c.weightLoaded = c.weightSize.nBytes;
+        }
+    }
+    return true;
+}
+
+void NnCpuDeviceSegment::invalidateWeightCache() {
+    for (NnUint i = 0u; i < nOps; i++) {
+        NnCpuOpContext &c = opContexts[i];
+        if (c.weightSize.nBytes > 0u) {
+            c.weightRepacked = false;
+            c.weightF16 = false;
+            c.weightQ80 = false;
+            c.weightLoaded = 0u;
+        }
+    }
+}
+
+void NnCpuDeviceSegment::runCachedPostLoadHooks() {
+    for (NnUint i = 0u; i < nOps; i++) {
+        NnCpuOpContext &c = opContexts[i];
+        if (c.isDsv4EngramEmbed && c.weightSize.nBytes > 0u)
+            repackWeightIfPossible(&c);
+    }
+}
+
+bool NnCpuDevice::tryActivateWeightCache(unsigned long long rootModelKey, const std::vector<NnDeviceSegment *> &segs) {
+#if defined(__linux__)
+    if (!gWeightCacheArena.enabled || rootModelKey == 0ULL) return false;
+    FILE *mf = std::fopen(gWeightCacheArena.metaPath.c_str(), "rb");
+    if (mf == nullptr) return false;
+    WeightCacheMetaHeader hdr{};
+    bool ok = (std::fread(&hdr, sizeof(hdr), 1, mf) == 1 &&
+               hdr.magic == 0x444C5743u && hdr.version == 1u &&
+               hdr.rootModelKey == rootModelKey &&
+               hdr.localGraphHash == gWeightCacheArena.localGraphHash &&
+               hdr.slabBytes == gWeightCacheArena.slabBytes &&
+               hdr.spillBytes == gWeightCacheArena.spillBytes &&
+               hdr.totalWeightBytes == gWeightCacheArena.totalWeightBytes &&
+               hdr.nWeightOps == gWeightCacheArena.nWeightOps &&
+               hdr.complete == 1u);
+    std::vector<NnByte> flags;
+    if (ok) {
+        flags.resize(hdr.nWeightOps);
+        if (hdr.nWeightOps > 0u && std::fread(flags.data(), 1, hdr.nWeightOps, mf) != hdr.nWeightOps)
+            ok = false;
+    }
+    std::fclose(mf);
+    if (!ok) {
+        ::unlink(gWeightCacheArena.metaPath.c_str());
+        return false;
+    }
+    NnSize cursor = 0u;
+    for (NnDeviceSegment *seg : segs) {
+        if (seg == nullptr) continue;
+        if (!seg->restoreWeightFlags(flags, cursor)) {
+            invalidateWeightCache(segs);
+            return false;
+        }
+    }
+    if (cursor != flags.size()) {
+        invalidateWeightCache(segs);
+        return false;
+    }
+    printf("⚡ Weight cache HIT on node %u (%.2f GB in 1 GB HugeTLB, %u ops)\n",
+        gWeightCacheArena.nodeIndex, (double)gWeightCacheArena.totalWeightBytes / 1e9, hdr.nWeightOps);
+    fflush(stdout);
+    return true;
+#else
+    (void)rootModelKey; (void)segs;
+    return false;
+#endif
+}
+
+void NnCpuDevice::commitWeightCache(unsigned long long rootModelKey, const std::vector<NnDeviceSegment *> &segs) {
+#if defined(__linux__)
+    if (!gWeightCacheArena.enabled || rootModelKey == 0ULL) return;
+    std::vector<NnByte> flags;
+    flags.reserve(gWeightCacheArena.nWeightOps);
+    for (NnDeviceSegment *seg : segs)
+        if (seg != nullptr) seg->collectWeightFlags(flags);
+    if (flags.size() != gWeightCacheArena.nWeightOps) return;
+
+    WeightCacheMetaHeader hdr{};
+    hdr.magic = 0x444C5743u;
+    hdr.version = 1u;
+    hdr.rootModelKey = rootModelKey;
+    hdr.localGraphHash = gWeightCacheArena.localGraphHash;
+    hdr.slabBytes = gWeightCacheArena.slabBytes;
+    hdr.spillBytes = gWeightCacheArena.spillBytes;
+    hdr.totalWeightBytes = gWeightCacheArena.totalWeightBytes;
+    hdr.nWeightOps = gWeightCacheArena.nWeightOps;
+    hdr.complete = 1u;
+
+    const std::string tmpPath = gWeightCacheArena.metaPath + ".tmp";
+    FILE *mf = std::fopen(tmpPath.c_str(), "wb");
+    if (mf == nullptr) return;
+    bool ok = (std::fwrite(&hdr, sizeof(hdr), 1, mf) == 1);
+    if (ok && !flags.empty())
+        ok = (std::fwrite(flags.data(), 1, flags.size(), mf) == flags.size());
+    if (std::fclose(mf) != 0) ok = false;
+    if (ok) {
+        ::rename(tmpPath.c_str(), gWeightCacheArena.metaPath.c_str());
+        printf("💾 Weight cache saved on node %u (%.2f GB, %u ops)\n",
+            gWeightCacheArena.nodeIndex, (double)gWeightCacheArena.totalWeightBytes / 1e9, hdr.nWeightOps);
+        fflush(stdout);
+    } else {
+        ::unlink(tmpPath.c_str());
+    }
+#else
+    (void)rootModelKey; (void)segs;
+#endif
+}
+
+void NnCpuDevice::invalidateWeightCache(const std::vector<NnDeviceSegment *> &segs) {
+#if defined(__linux__)
+    if (gWeightCacheArena.enabled)
+        ::unlink(gWeightCacheArena.metaPath.c_str());
+#endif
+    for (NnDeviceSegment *seg : segs)
+        if (seg != nullptr) seg->invalidateWeightCache();
+}
+
+void NnCpuDevice::runCachedPostLoadHooks(const std::vector<NnDeviceSegment *> &segs) {
+    for (NnDeviceSegment *seg : segs)
+        if (seg != nullptr) seg->runCachedPostLoadHooks();
 }

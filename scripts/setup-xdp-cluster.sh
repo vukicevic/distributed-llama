@@ -58,4 +58,9 @@ for entry in "local:ens3f0:10.10.0.1" "192.168.88.111:cluster0:10.10.0.2" "192.1
         $PIN_IRQS_CMD"
 done
 sleep 3
+echo "Mounting /dev/hugepages1g (1 GB hugetlbfs) and sizing /dev/shm for persistent weight & Engram cache..."
+for entry in "local:160G" "192.168.88.111:96G" "192.168.88.121:180G" "192.168.88.131:96G"; do
+    IFS=: read ip sz <<< "$entry"
+    run_node "$ip" "mkdir -p /dev/hugepages1g && (mountpoint -q /dev/hugepages1g || mount -t hugetlbfs -o pagesize=1G,mode=1777 none /dev/hugepages1g) && mount -o remount,size=$sz /dev/shm"
+done
 echo "AF_XDP dedicated-queue-15 setup complete. Launch with: DLLAMA_XDP_IFACE=auto bash scripts/launch-dsv41-cluster.sh"

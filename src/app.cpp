@@ -3,6 +3,9 @@
 #include "app.hpp"
 #include <cassert>
 #include <cstring>
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#endif
 #include <string>
 #include <stdexcept>
 #include <chrono>
@@ -579,8 +582,89 @@ void runInferenceApp(AppCliArgs *args, void (*handler)(AppInferenceContext *cont
     std::vector<NnExecutorDevice> devices = resolveDevices(args, &graph->netConfig, rootNodeConfig, &execution);
     NnExecutor executor(&graph->netConfig, rootNodeConfig, &devices, &execution, synchronizer.get(), args->benchmark);
 
-    NnRootWeightLoader weightLoader(&executor, network, nNodes);
-    model.loadGraph(args->modelPath, graph.get(), &weightLoader);
+    auto computeRootModelKey = [&]() -> unsigned long long {
+        const char *wc = std::getenv("DLLAMA_WEIGHT_CACHE");
+        if (wc == nullptr || wc[0] != '1') return 0ULL;
+        unsigned long long h = 14695981039346656037ULL;
+        auto mix = [&](const void *data, size_t len) {
+            const unsigned char *b = (const unsigned char *)data;
+            for (size_t i = 0; i < len; i++) { h ^= b[i]; h *= 1099511628211ULL; }
+        };
+        auto mixFile = [&](const char *fpath) {
+            if (fpath == nullptr || fpath[0] == 0) return;
+            mix(fpath, std::strlen(fpath));
+#if !defined(_WIN32)
+            struct stat st{};
+            if (::stat(fpath, &st) == 0) {
+                const unsigned long long sz = (unsigned long long)st.st_size;
+                const long long mt = (long long)st.st_mtime;
+                mix(&sz, sizeof(sz));
+                mix(&mt, sizeof(mt));
+            }
+#endif
+        };
+        auto mixEnv = [&](const char *k) {
+            mix(k, std::strlen(k));
+            const char *v = std::getenv(k);
+            if (v != nullptr) mix(v, std::strlen(v));
+            const char sep = '|';
+            mix(&sep, 1);
+        };
+        mix(&nNodes, sizeof(nNodes));
+        mixFile(args->modelPath);
+        mixFile(std::getenv("DLLAMA_DSA_MODEL"));
+        mixFile(std::getenv("DLLAMA_DSPARK_MODEL"));
+        mixFile(std::getenv("DLLAMA_ENGRAM_FILE"));
+        mixEnv("DLLAMA_DENSE_Q4");
+        mixEnv("DLLAMA_DSPARK_Q4");
+        mixEnv("DLLAMA_ROUTER_Q80");
+        mixEnv("DLLAMA_DSA_IDX_I8");
+        mixEnv("DLLAMA_ENGRAM_RAM");
+        mixEnv("DLLAMA_NO_REPACK");
+        return (h == 0ULL) ? 1ULL : h;
+    };
+
+    const unsigned long long rootModelKey = computeRootModelKey();
+    bool weightCacheAllHit = false;
+    if (network != nullptr) {
+        for (NnUint si = 0u; si < network->nSockets; si++)
+            network->write(si, &rootModelKey, sizeof(rootModelKey));
+    }
+    if (rootModelKey != 0ULL) {
+        unsigned char myHit = executor.tryActivateWeightCache(rootModelKey) ? 1u : 0u;
+        unsigned char allHit = myHit;
+        if (network != nullptr) {
+            for (NnUint si = 0u; si < network->nSockets; si++) {
+                unsigned char wHit = 0u;
+                network->read(si, &wHit, sizeof(wHit));
+                if (!wHit) allHit = 0u;
+            }
+            for (NnUint si = 0u; si < network->nSockets; si++)
+                network->write(si, &allHit, sizeof(allHit));
+        }
+        weightCacheAllHit = (allHit != 0u);
+        if (weightCacheAllHit) {
+            printf("⚡ Persistent weight cache HIT across all %u sockets (skipping weight streaming!)\n", nNodes);
+            fflush(stdout);
+            executor.runCachedPostLoadHooks();
+            if (network != nullptr) {
+                for (NnUint si = 0u; si < network->nSockets; si++) {
+                    unsigned char ready = 0u;
+                    network->read(si, &ready, sizeof(ready));
+                }
+            }
+        } else if (myHit) {
+            executor.invalidateWeightCache();
+        }
+    }
+
+    if (!weightCacheAllHit) {
+        NnRootWeightLoader weightLoader(&executor, network, nNodes);
+        model.loadGraph(args->modelPath, graph.get(), &weightLoader);
+        if (hasAsyncRepacksPending()) waitAllAsyncRepacks();
+        if (rootModelKey != 0ULL)
+            executor.commitWeightCache(rootModelKey);
+    }
 
     RootLlmInference inference(graph.get(), &execution, &executor, network);
 
@@ -634,8 +718,29 @@ void runWorkerApp(AppCliArgs *args) {
             NnUint statsN = 0u;
             unsigned long long statsExec = 0u, statsSync = 0u;
 
-            NnWorkerWeightReader weightReader(&executor, network);
-            weightReader.read();
+            unsigned long long rootModelKey = 0ULL;
+            network->read(ROOT_SOCKET_INDEX, &rootModelKey, sizeof(rootModelKey));
+            bool weightCacheAllHit = false;
+            if (rootModelKey != 0ULL) {
+                unsigned char myHit = executor.tryActivateWeightCache(rootModelKey) ? 1u : 0u;
+                network->write(ROOT_SOCKET_INDEX, &myHit, sizeof(myHit));
+                unsigned char allHit = 0u;
+                network->read(ROOT_SOCKET_INDEX, &allHit, sizeof(allHit));
+                weightCacheAllHit = (allHit != 0u);
+                if (weightCacheAllHit) {
+                    executor.runCachedPostLoadHooks();
+                    unsigned char ready = 1u;
+                    network->write(ROOT_SOCKET_INDEX, &ready, sizeof(ready));
+                } else if (myHit) {
+                    executor.invalidateWeightCache();
+                }
+            }
+            if (!weightCacheAllHit) {
+                NnWorkerWeightReader weightReader(&executor, network);
+                weightReader.read();
+                if (rootModelKey != 0ULL)
+                    executor.commitWeightCache(rootModelKey);
+            }
 
             WorkerLlmInference inference(&execution, network);
             bool isFirstAttempt = true;

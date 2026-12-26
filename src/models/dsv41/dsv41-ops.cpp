@@ -14,6 +14,7 @@
 #include <thread>
 #if !defined(_WIN32)
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
@@ -1390,12 +1391,84 @@ static void dsv4EngramPreloadRam(NnCpuOpContext *context) {
     }
     if (rowEnd <= rowStart) return;
     const NnSize totalBytes = (NnSize)(rowEnd - rowStart) * rowBytes;
+    struct stat srcSt{};
+    const bool haveSrcStat = (::stat(path.c_str(), &srcSt) == 0);
+    const char *wcEnv = std::getenv("DLLAMA_WEIGHT_CACHE");
+    const bool useShmCache = (wcEnv != nullptr && wcEnv[0] == '1' && haveSrcStat);
+
+    struct EngramShmMeta {
+        std::uint32_t magic;      // 0x444C454E "DLEN"
+        std::uint32_t complete;
+        std::uint64_t srcSize;
+        std::int64_t srcMtime;
+        std::uint64_t fileBaseOff;
+        std::uint64_t rowStart;
+        std::uint64_t rowEnd;
+        std::uint64_t totalBytes;
+    };
+
+    std::string shmBinPath, shmMetaPath;
+    if (useShmCache) {
+        shmBinPath = "/dev/shm/dllama_engram_r" + std::to_string(rowStart) + "_" + std::to_string(rowEnd) + ".bin";
+        shmMetaPath = shmBinPath + ".meta";
+        FILE *mf = std::fopen(shmMetaPath.c_str(), "rb");
+        if (mf != nullptr) {
+            EngramShmMeta m{};
+            const bool mOk = (std::fread(&m, sizeof(m), 1, mf) == 1 &&
+                              m.magic == 0x444C454Eu && m.complete == 1u &&
+                              m.srcSize == (std::uint64_t)srcSt.st_size &&
+                              m.srcMtime == (std::int64_t)srcSt.st_mtime &&
+                              m.fileBaseOff == fileBaseOff &&
+                              m.rowStart == rowStart && m.rowEnd == rowEnd &&
+                              m.totalBytes == (std::uint64_t)totalBytes);
+            std::fclose(mf);
+            if (mOk) {
+                struct stat bst{};
+                if (::stat(shmBinPath.c_str(), &bst) == 0 && (NnSize)bst.st_size == totalBytes) {
+                    int bfd = ::open(shmBinPath.c_str(), O_RDONLY);
+                    if (bfd >= 0) {
+                        void *mem = ::mmap(nullptr, totalBytes, PROT_READ, MAP_SHARED, bfd, 0);
+                        ::close(bfd);
+                        if (mem != MAP_FAILED) {
+#if defined(MADV_HUGEPAGE)
+                            ::madvise(mem, totalBytes, MADV_HUGEPAGE);
+#endif
+                            printf("⚡ Engram RAM [cols %u..%u]: /dev/shm cache HIT (%.2f GB in 0.00s)\n",
+                                colStart, colStart + colCount - 1u, (double)totalBytes / 1e9);
+                            fflush(stdout);
+                            std::lock_guard<std::mutex> lk(gEngramRamMu);
+                            gEngramRamMap[context->opConfig] = EngramRamShard{ rowStart, rowEnd, (NnByte *)mem };
+                            return;
+                        }
+                    }
+                }
+            }
+            ::unlink(shmMetaPath.c_str());
+        }
+    }
+
     int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) {
         fprintf(stderr, "⚠️ Engram RAM preload failed to open %s\n", path.c_str());
         return;
     }
-    void *mem = ::mmap(nullptr, totalBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void *mem = MAP_FAILED;
+    bool mappedShm = false;
+    if (useShmCache) {
+        ::unlink(shmMetaPath.c_str());
+        ::unlink(shmBinPath.c_str());
+        int bfd = ::open(shmBinPath.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0666);
+        if (bfd >= 0) {
+            if (::ftruncate(bfd, (off_t)totalBytes) == 0) {
+                mem = ::mmap(nullptr, totalBytes, PROT_READ | PROT_WRITE, MAP_SHARED, bfd, 0);
+                if (mem != MAP_FAILED) mappedShm = true;
+            }
+            ::close(bfd);
+            if (!mappedShm) ::unlink(shmBinPath.c_str());
+        }
+    }
+    if (mem == MAP_FAILED)
+        mem = ::mmap(nullptr, totalBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (mem == MAP_FAILED) {
         ::close(fd);
         throw std::runtime_error("Engram RAM preload mmap failed");
@@ -1440,9 +1513,30 @@ static void dsv4EngramPreloadRam(NnCpuOpContext *context) {
         throw std::runtime_error("Engram RAM preload short pread");
     }
     ::close(fd);
+    if (mappedShm) {
+        EngramShmMeta m{};
+        m.magic = 0x444C454Eu;
+        m.complete = 1u;
+        m.srcSize = (std::uint64_t)srcSt.st_size;
+        m.srcMtime = (std::int64_t)srcSt.st_mtime;
+        m.fileBaseOff = fileBaseOff;
+        m.rowStart = rowStart;
+        m.rowEnd = rowEnd;
+        m.totalBytes = (std::uint64_t)totalBytes;
+        const std::string tmpMeta = shmMetaPath + ".tmp";
+        FILE *mf = std::fopen(tmpMeta.c_str(), "wb");
+        if (mf != nullptr) {
+            const bool ok = (std::fwrite(&m, sizeof(m), 1, mf) == 1);
+            if (std::fclose(mf) == 0 && ok)
+                ::rename(tmpMeta.c_str(), shmMetaPath.c_str());
+            else
+                ::unlink(tmpMeta.c_str());
+        }
+    }
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    printf("🧠 Engram RAM [cols %u..%u]: loaded %.2f GB in %.1fs (%.0f MB/s)\n",
-        colStart, colStart + colCount - 1u, (double)totalBytes / 1e9, secs, (double)totalBytes / (secs * 1e6));
+    printf("🧠 Engram RAM [cols %u..%u]: loaded %.2f GB in %.1fs (%.0f MB/s)%s\n",
+        colStart, colStart + colCount - 1u, (double)totalBytes / 1e9, secs, (double)totalBytes / (secs * 1e6),
+        mappedShm ? " [cached in /dev/shm]" : "");
     fflush(stdout);
     std::lock_guard<std::mutex> lk(gEngramRamMu);
     gEngramRamMap[context->opConfig] = EngramRamShard{ rowStart, rowEnd, buf };

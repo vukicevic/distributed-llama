@@ -22,6 +22,10 @@ public:
     NnUint maxNThreads() override;
     NnDeviceSegment *createSegment(NnUint segmentIndex) override;
     std::vector<NnByte *> resolvePointer(NnSize3D *pntrSize, NnPointerConfig *pointerConfig);
+    bool tryActivateWeightCache(unsigned long long rootModelKey, const std::vector<NnDeviceSegment *> &segs) override;
+    void commitWeightCache(unsigned long long rootModelKey, const std::vector<NnDeviceSegment *> &segs) override;
+    void invalidateWeightCache(const std::vector<NnDeviceSegment *> &segs) override;
+    void runCachedPostLoadHooks(const std::vector<NnDeviceSegment *> &segs) override;
 };
 
 class NnCpuDeviceSegment : public NnDeviceSegment {
@@ -48,6 +52,10 @@ public:
     bool canFuseDsv4HcPostMixPreNorm(NnUint opIndex) override;
     bool forwardDsv4HcPostMixPreNorm(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize) override;
     void afterForward(NnUint opIndex, NnUint batchSize) override;
+    void collectWeightFlags(std::vector<NnByte> &flags) const override;
+    bool restoreWeightFlags(const std::vector<NnByte> &flags, NnSize &cursor) override;
+    void invalidateWeightCache() override;
+    void runCachedPostLoadHooks() override;
 };
 
 #endif

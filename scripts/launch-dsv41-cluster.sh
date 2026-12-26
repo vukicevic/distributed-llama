@@ -30,6 +30,7 @@ export DLLAMA_DENSE_Q4=q40_wqa
 export DLLAMA_DSPARK_Q4=1
 export DLLAMA_TOPK_LOGITS=64
 export DLLAMA_HUGEPAGE_1GB=1
+export DLLAMA_WEIGHT_CACHE="${DLLAMA_WEIGHT_CACHE:-1}"
 export DLLAMA_KV_CACHE_SLOTS=8
 export DLLAMA_DSA_MODEL=$M/dllama_dsa_dsv41_q80.m
 export DLLAMA_DSPARK_MODEL=$M/dllama_dspark_dsv41_mxfp4_q80.m

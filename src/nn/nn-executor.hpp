@@ -30,6 +30,10 @@ public:
     virtual bool forwardDsv4HcPostMixPreNorm(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize) { return false; }
     // called by one thread after every thread has finished the op
     virtual void afterForward(NnUint opIndex, NnUint batchSize) {}
+    virtual void collectWeightFlags(std::vector<NnByte> &flags) const {}
+    virtual bool restoreWeightFlags(const std::vector<NnByte> &flags, NnSize &cursor) { return true; }
+    virtual void invalidateWeightCache() {}
+    virtual void runCachedPostLoadHooks() {}
 };
 
 class NnDevice {
@@ -37,6 +41,10 @@ public:
     virtual NnUint maxNThreads() = 0;
     virtual ~NnDevice() {}
     virtual NnDeviceSegment *createSegment(NnUint segmentIndex) = 0;
+    virtual bool tryActivateWeightCache(unsigned long long rootModelKey, const std::vector<NnDeviceSegment *> &segs) { return false; }
+    virtual void commitWeightCache(unsigned long long rootModelKey, const std::vector<NnDeviceSegment *> &segs) {}
+    virtual void invalidateWeightCache(const std::vector<NnDeviceSegment *> &segs) {}
+    virtual void runCachedPostLoadHooks(const std::vector<NnDeviceSegment *> &segs) {}
 };
 
 class NnNodeSynchronizer {
@@ -176,6 +184,7 @@ class NnExecutor {
 private:
     NnNetExecution *netExecution;
     NnNodeConfig *nodeConfig;
+    std::vector<NnDevice *> devicePtrs;
     std::vector<std::unique_ptr<NnDeviceSegment>> segments;
     std::vector<NnExecutorStep> steps;
     NnExecutorThread *threads;
@@ -188,6 +197,10 @@ public:
     NnExecutor(NnNetConfig *netConfig, NnNodeConfig *nodeConfig, std::vector<NnExecutorDevice> *device, NnNetExecution *netExecution, NnNodeSynchronizer *synchronizer, bool benchmark);
     ~NnExecutor();
     void loadWeight(const char *name, NnUint opIndex, NnSize offset, NnSize nBytes, NnByte *weight);
+    bool tryActivateWeightCache(unsigned long long rootModelKey);
+    void commitWeightCache(unsigned long long rootModelKey);
+    void invalidateWeightCache();
+    void runCachedPostLoadHooks();
     // program 1 (a draft block, see NnNodeConfig::nMainSegments) exists only in some graphs
     bool hasYocoPrefill() const { return yocoEndStep > 0u; }
     void forward(NnUint program = 0u);

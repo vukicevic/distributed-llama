@@ -112,6 +112,8 @@ NnExecutor::NnExecutor(NnNetConfig *netConfig, NnNodeConfig *nodeConfig, std::ve
     mainEndStep = 0u;
     program2StartStep = 0u;
     yocoEndStep = 0u;
+    for (const auto &d : *devices)
+        devicePtrs.push_back(d.device.get());
     for (NnUint segmentIndex = 0; segmentIndex < nodeConfig->nSegments; segmentIndex++) {
         NnDevice *device = nullptr;
         for (NnExecutorDevice &d : *devices) {
@@ -225,7 +227,8 @@ NnExecutor::NnExecutor(NnNetConfig *netConfig, NnNodeConfig *nodeConfig, std::ve
         thread->threadIndex = threadIndex;
         thread->context = &context;
     }
-    pinCurrentThread(0u);
+    // Do NOT pin main thread here: child threads spawned during weight load/repack would inherit a 1-core mask!
+    // Thread 0 is pinned lazily on the first forward() call instead.
     for (NnUint threadIndex = 1; threadIndex < netExecution->nThreads; threadIndex++)
         threads[threadIndex].handler = std::thread(workerLoop, &threads[threadIndex]);
 }
@@ -263,6 +266,42 @@ void NnExecutor::loadWeight(const char *name, NnUint opIndex, NnSize offset, NnS
     }
     if (!found)
         throw std::invalid_argument("Cannot locate op by name: " + std::string(name));
+}
+
+bool NnExecutor::tryActivateWeightCache(unsigned long long rootModelKey) {
+    if (devicePtrs.empty()) return false;
+    std::vector<NnDeviceSegment *> rawSegs;
+    rawSegs.reserve(segments.size());
+    for (const auto &sp : segments) rawSegs.push_back(sp.get());
+    for (NnDevice *d : devicePtrs) {
+        if (!d->tryActivateWeightCache(rootModelKey, rawSegs))
+            return false;
+    }
+    return true;
+}
+
+void NnExecutor::commitWeightCache(unsigned long long rootModelKey) {
+    std::vector<NnDeviceSegment *> rawSegs;
+    rawSegs.reserve(segments.size());
+    for (const auto &sp : segments) rawSegs.push_back(sp.get());
+    for (NnDevice *d : devicePtrs)
+        d->commitWeightCache(rootModelKey, rawSegs);
+}
+
+void NnExecutor::invalidateWeightCache() {
+    std::vector<NnDeviceSegment *> rawSegs;
+    rawSegs.reserve(segments.size());
+    for (const auto &sp : segments) rawSegs.push_back(sp.get());
+    for (NnDevice *d : devicePtrs)
+        d->invalidateWeightCache(rawSegs);
+}
+
+void NnExecutor::runCachedPostLoadHooks() {
+    std::vector<NnDeviceSegment *> rawSegs;
+    rawSegs.reserve(segments.size());
+    for (const auto &sp : segments) rawSegs.push_back(sp.get());
+    for (NnDevice *d : devicePtrs)
+        d->runCachedPostLoadHooks(rawSegs);
 }
 
 inline void executeStep(NnExecutorStep *step, NnUint nThreads, NnExecutorThread *thread, NnExecutorContext *context) {
@@ -626,6 +665,11 @@ static void workerLoop(NnExecutorThread *thread) {
 
 void NnExecutor::forward(NnUint program) {
     if (hasAsyncRepacksPending()) waitAllAsyncRepacks();
+    static thread_local bool pinnedT0 = false;
+    if (!pinnedT0) {
+        pinCurrentThread(0u);
+        pinnedT0 = true;
+    }
     assert(netExecution->batchSize > 0);
     NnUint startStep = 0u;
     if (program == 0u) {
