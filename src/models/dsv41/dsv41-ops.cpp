@@ -3705,6 +3705,268 @@ static bool dsv4FusedFfnW2CastRange(NnCpuOpContext *contexts, NnUint nThreads, N
 #endif
 }
 
+
+static NnSpinBarrier gFusedHcBar;
+
+static bool dsv4CanFuseHcPostMixPreNorm(const NnCpuOpContext *contexts) {
+#if defined(__AVX2__) && defined(__F16C__)
+    const NnCpuOpContext &cPost = contexts[0];
+    const NnCpuOpContext &cMix  = contexts[1];
+    const NnCpuOpContext &cPre  = contexts[2];
+    if (cPost.inputSize.floatType != F_Q80 || cPost.outputSize.floatType != F_32) return false;
+    if (!cMix.weightQ80 || !cMix.weightRepacked) return false;
+    if (cPre.outputSize.floatType != F_Q80) return false;
+    const NnDsv4HcPostOpConfig *pCfg = (const NnDsv4HcPostOpConfig *)cPost.opConfig;
+    const NnDsv4HcMixesOpConfig *mCfg = (const NnDsv4HcMixesOpConfig *)cMix.opConfig;
+    const NnDsv4HcPreNormCastOpConfig *nCfg = (const NnDsv4HcPreNormCastOpConfig *)cPre.opConfig;
+    if (pCfg->hcCount != 4u || mCfg->hcCount != 4u || nCfg->hcCount != 4u) return false;
+    if (nCfg->copyStream0 != 0u) return false;
+    if (nCfg->mixBufferIndex != pCfg->mixBufferIndex) return false;
+    if (cMix.output[0] == cPre.buffers[nCfg->mixBufferIndex]) return false;
+    if (cPost.output[0] != cMix.input[0] || cPost.output[0] != cPre.input[0]) return false;
+    const NnUint dim = cPre.outputSize.x;
+    if (dim == 0u || (dim % Q80_BLOCK_SIZE) != 0u) return false;
+    if (cPost.outputSize.x != 4u * dim || cMix.inputSize.x != 4u * dim) return false;
+    return true;
+#else
+    (void)contexts;
+    return false;
+#endif
+}
+
+static bool dsv4FusedHcPostMixPreNorm(NnCpuOpContext *contexts, NnUint nThreads, NnUint threadIndex, NnUint batchSize) {
+#if defined(__AVX2__) && defined(__F16C__)
+    if (batchSize == 0u || nThreads > 128u) return false;
+    const NnCpuOpContext &cPost = contexts[0];
+    const NnCpuOpContext &cMix  = contexts[1];
+    const NnCpuOpContext &cPre  = contexts[2];
+    const NnDsv4HcPostOpConfig *pCfg = (const NnDsv4HcPostOpConfig *)cPost.opConfig;
+    const NnDsv4HcMixesOpConfig *mCfg = (const NnDsv4HcMixesOpConfig *)cMix.opConfig;
+    const NnDsv4HcPreNormCastOpConfig *nCfg = (const NnDsv4HcPreNormCastOpConfig *)cPre.opConfig;
+
+    const NnUint dim = cPre.outputSize.x;
+    const NnUint nb = dim / Q80_BLOCK_SIZE;
+    const NnUint hcDim = 4u * dim;
+    const NnUint totalNb = 4u * nb;
+    const NnUint mixDim = 24u;
+    const NnUint nGroups = 3u;
+    const NnUint nSlices = cPost.inputSize.x / dim;
+
+    const float *resAll = (const float *)cPost.buffers[pCfg->residualBufferIndex];
+    const float *oldMixAll = (const float *)cPost.buffers[pCfg->mixBufferIndex];
+    const float *normW = (const float *)cPre.weight;
+    float *curF32Base = (nCfg->curF32BufferIndex != ~0u) ? (float *)cPre.buffers[nCfg->curF32BufferIndex] : nullptr;
+    const float *wF32 = (const float *)cMix.weight;
+    const float *mixBase = wF32 + (NnSize)mixDim * hcDim;
+    const float *mixScale = mixBase + mixDim;
+    const NnBlockQ80x8 *wBase = (const NnBlockQ80x8 *)cMix.weight;
+
+    SPLIT_THREADS(bStart, bEnd, nb, nThreads, threadIndex);
+    const NnUint sliceNb = bEnd - bStart;
+    const NnUint len = sliceNb * Q80_BLOCK_SIZE;
+
+    static float gFusedMixSumSq[128][16];
+    static float gFusedPreSumSq[128][16];
+    static float gFusedMixPartials[128][16][32];
+
+    static thread_local std::vector<float> preTmpBuf;
+    static thread_local std::vector<NnBlockQ80> localQ80;
+    static thread_local std::vector<float> localXd;
+    if (preTmpBuf.size() < (NnSize)16u * std::max<NnUint>(len, 1u))
+        preTmpBuf.resize((NnSize)16u * std::max<NnUint>(len, 1u));
+    if (localQ80.size() < (NnSize)16u * std::max<NnUint>(sliceNb, 1u))
+        localQ80.resize((NnSize)16u * std::max<NnUint>(sliceNb, 1u));
+    if (localXd.size() < (NnSize)16u * std::max<NnUint>(sliceNb, 1u))
+        localXd.resize((NnSize)16u * std::max<NnUint>(sliceNb, 1u));
+
+    for (NnUint b0 = 0u; b0 < batchSize; b0 += 16u) {
+        const NnUint M = std::min<NnUint>(16u, batchSize - b0);
+
+        for (NnUint m = 0u; m < M; m++) {
+            const NnUint b = b0 + m;
+            float mixSq = 0.0f;
+            float preSq = 0.0f;
+            if (sliceNb > 0u) {
+                const NnBlockQ80 *inQ = (const NnBlockQ80 *)cPost.input[b];
+                const float *res = resAll + (NnSize)b * hcDim;
+                float *out = (float *)cPost.output[b];
+                const float *r0 = res, *r1 = res + dim, *r2 = res + 2u * dim, *r3 = res + 3u * dim;
+                float *o0 = out, *o1 = out + dim, *o2 = out + 2u * dim, *o3 = out + 3u * dim;
+                const float *oldMix = oldMixAll + (NnSize)b * mixDim;
+                const float *preW = oldMix;
+                const float *post = oldMix + 4u;
+                const float *comb = oldMix + 8u;
+                float *preOut = preTmpBuf.data() + (NnSize)m * len;
+
+                const __m256 pw0 = _mm256_set1_ps(preW[0]), pw1 = _mm256_set1_ps(preW[1]), pw2 = _mm256_set1_ps(preW[2]), pw3 = _mm256_set1_ps(preW[3]);
+                const __m256 p0 = _mm256_set1_ps(post[0]), p1 = _mm256_set1_ps(post[1]), p2 = _mm256_set1_ps(post[2]), p3 = _mm256_set1_ps(post[3]);
+                const __m256 c00 = _mm256_set1_ps(comb[0]),  c10 = _mm256_set1_ps(comb[4]),  c20 = _mm256_set1_ps(comb[8]),  c30 = _mm256_set1_ps(comb[12]);
+                const __m256 c01 = _mm256_set1_ps(comb[1]),  c11 = _mm256_set1_ps(comb[5]),  c21 = _mm256_set1_ps(comb[9]),  c31 = _mm256_set1_ps(comb[13]);
+                const __m256 c02 = _mm256_set1_ps(comb[2]),  c12 = _mm256_set1_ps(comb[6]),  c22 = _mm256_set1_ps(comb[10]), c32 = _mm256_set1_ps(comb[14]);
+                const __m256 c03 = _mm256_set1_ps(comb[3]),  c13 = _mm256_set1_ps(comb[7]),  c23 = _mm256_set1_ps(comb[11]), c33 = _mm256_set1_ps(comb[15]);
+
+                __m256 mixAcc = _mm256_setzero_ps();
+                __m256 preAcc = _mm256_setzero_ps();
+                for (NnUint k = 0u; k < sliceNb; k++) {
+                    const NnUint bi = bStart + k;
+                    __m256 x0 = _mm256_setzero_ps(), x1 = _mm256_setzero_ps(), x2 = _mm256_setzero_ps(), x3 = _mm256_setzero_ps();
+                    for (NnUint s = 0u; s < nSlices; s++) {
+                        const NnBlockQ80 &blk = inQ[(NnSize)s * nb + bi];
+                        if (blk.d == 0) continue;
+                        const __m256 dv = _mm256_set1_ps(CONVERT_F16_TO_F32(blk.d));
+                        const __m128i qLo = _mm_loadu_si128((const __m128i *)blk.qs);
+                        const __m128i qHi = _mm_loadu_si128((const __m128i *)(blk.qs + 16));
+                        x0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(qLo)), dv, x0);
+                        x1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(qLo, 8))), dv, x1);
+                        x2 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(qHi)), dv, x2);
+                        x3 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(qHi, 8))), dv, x3);
+                    }
+                    const __m256 xs4[4] = { x0, x1, x2, x3 };
+                    for (NnUint q = 0u; q < 4u; q++) {
+                        const NnUint idx = bi * 32u + q * 8u;
+                        const __m256 x = xs4[q];
+                        const __m256 v0 = _mm256_loadu_ps(r0 + idx);
+                        const __m256 v1 = _mm256_loadu_ps(r1 + idx);
+                        const __m256 v2 = _mm256_loadu_ps(r2 + idx);
+                        const __m256 v3 = _mm256_loadu_ps(r3 + idx);
+                        const __m256 a0 = _mm256_fmadd_ps(v3, c30, _mm256_fmadd_ps(v2, c20, _mm256_fmadd_ps(v1, c10, _mm256_fmadd_ps(v0, c00, _mm256_mul_ps(x, p0)))));
+                        const __m256 a1 = _mm256_fmadd_ps(v3, c31, _mm256_fmadd_ps(v2, c21, _mm256_fmadd_ps(v1, c11, _mm256_fmadd_ps(v0, c01, _mm256_mul_ps(x, p1)))));
+                        const __m256 a2 = _mm256_fmadd_ps(v3, c32, _mm256_fmadd_ps(v2, c22, _mm256_fmadd_ps(v1, c12, _mm256_fmadd_ps(v0, c02, _mm256_mul_ps(x, p2)))));
+                        const __m256 a3 = _mm256_fmadd_ps(v3, c33, _mm256_fmadd_ps(v2, c23, _mm256_fmadd_ps(v1, c13, _mm256_fmadd_ps(v0, c03, _mm256_mul_ps(x, p3)))));
+                        _mm256_storeu_ps(o0 + idx, a0);
+                        _mm256_storeu_ps(o1 + idx, a1);
+                        _mm256_storeu_ps(o2 + idx, a2);
+                        _mm256_storeu_ps(o3 + idx, a3);
+                        mixAcc = _mm256_fmadd_ps(a0, a0, mixAcc);
+                        mixAcc = _mm256_fmadd_ps(a1, a1, mixAcc);
+                        mixAcc = _mm256_fmadd_ps(a2, a2, mixAcc);
+                        mixAcc = _mm256_fmadd_ps(a3, a3, mixAcc);
+                        const __m256 pv = _mm256_fmadd_ps(a3, pw3, _mm256_fmadd_ps(a2, pw2, _mm256_fmadd_ps(a1, pw1, _mm256_mul_ps(a0, pw0))));
+                        _mm256_storeu_ps(preOut + k * 32u + q * 8u, pv);
+                        preAcc = _mm256_fmadd_ps(pv, pv, preAcc);
+                    }
+                }
+                mixSq = horizontalSum_avx2(mixAcc);
+                preSq = horizontalSum_avx2(preAcc);
+            }
+            gFusedMixSumSq[threadIndex][m] = mixSq;
+            gFusedPreSumSq[threadIndex][m] = preSq;
+        }
+
+        gFusedHcBar.wait(nThreads);
+
+        float invRmsMix[16];
+        float invRmsPre[16];
+        for (NnUint m = 0u; m < M; m++) {
+            float mSq = 0.0f, pSq = 0.0f;
+            for (NnUint t = 0u; t < nThreads; t++) {
+                mSq += gFusedMixSumSq[t][m];
+                pSq += gFusedPreSumSq[t][m];
+            }
+            invRmsMix[m] = 1.0f / std::sqrt(mSq / (float)hcDim + mCfg->normEps);
+            invRmsPre[m] = 1.0f / std::sqrt(pSq / (float)dim + nCfg->epsilon);
+            std::memset(gFusedMixPartials[threadIndex][m], 0, mixDim * sizeof(float));
+        }
+
+        if (sliceNb > 0u) {
+            float blk[32];
+            for (NnUint m = 0u; m < M; m++) {
+                const NnUint b = b0 + m;
+                const __m256 vInv = _mm256_set1_ps(invRmsPre[m]);
+                const float *preSrc = preTmpBuf.data() + (NnSize)m * len;
+                NnBlockQ80 *outQ = (NnBlockQ80 *)cPre.output[b];
+                float *outF32 = (curF32Base != nullptr) ? (curF32Base + (NnSize)b * dim) : nullptr;
+                for (NnUint k = 0u; k < sliceNb; k++) {
+                    const NnUint bi = bStart + k;
+                    const NnUint baseIdx = bi * 32u;
+                    for (NnUint q = 0u; q < 32u; q += 8u) {
+                        const __m256 v = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(preSrc + k * 32u + q), vInv), _mm256_loadu_ps(normW + baseIdx + q));
+                        _mm256_storeu_ps(blk + q, v);
+                        if (outF32 != nullptr) _mm256_storeu_ps(outF32 + baseIdx + q, v);
+                    }
+                    dsv4QuantizeBlock32_avx2(blk, &outQ[bi]);
+                }
+            }
+
+            const NnBlockQ80 *xs[16];
+            const float *xds[16];
+            float *outs[16];
+            float tmpOut[16][8];
+            const __m256i ones16 = _mm256_set1_epi16(1);
+            for (NnUint s = 0u; s < 4u; s++) {
+                float blkTmp[32];
+                for (NnUint m = 0u; m < M; m++) {
+                    const float *inS = (const float *)cPost.output[b0 + m] + (NnSize)s * dim;
+                    const __m256 vInv = _mm256_set1_ps(invRmsMix[m]);
+                    NnBlockQ80 *dstQ = localQ80.data() + (NnSize)m * sliceNb;
+                    float *dstD = localXd.data() + (NnSize)m * sliceNb;
+                    for (NnUint k = 0u; k < sliceNb; k++) {
+                        const float *p = inS + (NnSize)(bStart + k) * 32u;
+                        _mm256_storeu_ps(blkTmp + 0,  _mm256_mul_ps(_mm256_loadu_ps(p + 0),  vInv));
+                        _mm256_storeu_ps(blkTmp + 8,  _mm256_mul_ps(_mm256_loadu_ps(p + 8),  vInv));
+                        _mm256_storeu_ps(blkTmp + 16, _mm256_mul_ps(_mm256_loadu_ps(p + 16), vInv));
+                        _mm256_storeu_ps(blkTmp + 24, _mm256_mul_ps(_mm256_loadu_ps(p + 24), vInv));
+                        dsv4QuantizeBlock32_avx2(blkTmp, &dstQ[k]);
+                        dstD[k] = CONVERT_F16_TO_F32(dstQ[k].d);
+                    }
+                    xs[m] = dstQ;
+                    xds[m] = dstD;
+                }
+                const NnUint streamOff = s * nb + bStart;
+                if (M == 1u) {
+                    const NnBlockQ80 *xq = xs[0];
+                    const float *xd = xds[0];
+                    for (NnUint g = 0u; g < nGroups; g++) {
+                        const NnBlockQ80x8 *wg = wBase + (NnSize)g * totalNb + streamOff;
+                        __m256 gAcc = _mm256_loadu_ps(&gFusedMixPartials[threadIndex][0][g * 8u]);
+                        for (NnUint k = 0u; k < sliceNb; k++) {
+                            const int32_t *x32 = (const int32_t *)xq[k].qs;
+                            __m256i sum32 = _mm256_setzero_si256();
+                            for (NnUint c = 0u; c < 8u; c++) {
+                                const __m256i wv = _mm256_loadu_si256((const __m256i *)wg[k].qs + c);
+                                const __m256i xv = _mm256_set1_epi32(x32[c]);
+                                const __m256i aw = _mm256_sign_epi8(wv, wv);
+                                const __m256i sx = _mm256_sign_epi8(xv, wv);
+                                sum32 = _mm256_add_epi32(sum32, _mm256_madd_epi16(_mm256_maddubs_epi16(aw, sx), ones16));
+                            }
+                            const __m256 cs = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)wg[k].d));
+                            gAcc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(sum32), _mm256_mul_ps(cs, _mm256_set1_ps(xd[k])), gAcc);
+                        }
+                        _mm256_storeu_ps(&gFusedMixPartials[threadIndex][0][g * 8u], gAcc);
+                    }
+                } else {
+                    for (NnUint g = 0u; g < nGroups; g++) {
+                        for (NnUint m = 0u; m < M; m++) outs[m] = tmpOut[m];
+                        nnMatmulRepackedMultiPre_Q80_Q80x8_F32(wBase + (NnSize)g * totalNb + streamOff, sliceNb, xs, xds, outs, M);
+                        for (NnUint m = 0u; m < M; m++) {
+                            float *acc = &gFusedMixPartials[threadIndex][m][g * 8u];
+                            for (NnUint r = 0u; r < 8u; r++) acc[r] += tmpOut[m][r];
+                        }
+                    }
+                }
+            }
+        }
+
+        gFusedHcBar.wait(nThreads);
+
+        for (NnUint m = threadIndex; m < M; m += nThreads) {
+            float mv[32];
+            for (NnUint r = 0u; r < mixDim; r++) {
+                float sum = 0.0f;
+                for (NnUint t = 0u; t < nThreads; t++) sum += gFusedMixPartials[t][m][r];
+                mv[r] = sum;
+            }
+            dsv4RunSinkhorn24(mv, mixBase, mixScale, (float *)cMix.output[b0 + m], 4u, mCfg->sinkhornIters, mCfg->hcEps);
+        }
+        if (b0 + 16u < batchSize) gFusedHcBar.wait(nThreads);
+    }
+    return true;
+#else
+    (void)contexts; (void)nThreads; (void)threadIndex; (void)batchSize;
+    return false;
+#endif
+}
+
 struct Dsv41OpsRegistrar {
     Dsv41OpsRegistrar() {
         registerCpuOp(OP_DSV4_HC_FLAT_NORM, F32_F32_F32, initDsv4HcFlatNormForward, dsv4HcFlatNormForward_F32_F32);
@@ -3737,6 +3999,7 @@ struct Dsv41OpsRegistrar {
         registerCpuFusionDsv4W13ClampQ80(dsv4FusedW13ClampQ80);
         registerCpuFusionDsv4WoBCast(dsv4CanFuseWoBCast, dsv4FusedWoBCastRange);
         registerCpuFusionDsv4FfnW2Cast(dsv4CanFuseFfnW2Cast, dsv4FusedFfnW2CastRange);
+        registerCpuFusionDsv4HcPostMixPreNorm(dsv4CanFuseHcPostMixPreNorm, dsv4FusedHcPostMixPreNorm);
         registerCpuDsv4EngramPreload(dsv4EngramPreloadRam);
     }
 };

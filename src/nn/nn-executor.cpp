@@ -368,6 +368,14 @@ static void runSteps(NnExecutorThread *thread) {
                 step[0].segment->canFuseDsv4WoBCast(step[0].arg0)) {
                 fusedQwen4Kind = 5u;
                 groupLen = 3u;
+            } else if (c0 == OP_DSV4_HC_POST &&
+                currentStepIndex + 3u <= context->stepEnd &&
+                step[1].type == STEP_EXECUTE_OP && step[1].opConfig->code == OP_DSV4_HC_MIXES && !step[1].entry &&
+                step[2].type == STEP_EXECUTE_OP && step[2].opConfig->code == OP_DSV4_HC_PRE_NORM_CAST && !step[2].entry &&
+                step[0].segment == step[2].segment && step[0].arg0 + 2u == step[2].arg0 &&
+                step[0].segment->canFuseDsv4HcPostMixPreNorm(step[0].arg0)) {
+                fusedQwen4Kind = 7u;
+                groupLen = 3u;
             }
         }
         // 2. Collapse local-board SYNC + following serial chain into 1 leader step (saves 25 barriers/tok!)
@@ -445,6 +453,11 @@ static void runSteps(NnExecutorThread *thread) {
                 }
             } else if (fusedQwen4Kind == 4u) {
                 if (!step[0].segment->forwardDsv4W13ClampQ80(step[0].arg0, nThreads, thread->threadIndex, context->batchSize)) {
+                    executeStep(&step[0], nThreads, thread, context);
+                    groupLen = 1u;
+                }
+            } else if (fusedQwen4Kind == 7u) {
+                if (!step[0].segment->forwardDsv4HcPostMixPreNorm(step[0].arg0, nThreads, thread->threadIndex, context->batchSize)) {
                     executeStep(&step[0], nThreads, thread, context);
                     groupLen = 1u;
                 }

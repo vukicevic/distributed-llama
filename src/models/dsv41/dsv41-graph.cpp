@@ -854,8 +854,9 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
                 att = NnSegmentConfigBuilder();
             }
 
-            // Q LoRA: wq_a -> norm -> wq_b -> RoPE
+            // Q LoRA + KV MQA fused group: [block_wq_a, block_wkv] share curQBuf -> 1 barrier-free dispatch!
             att.addOp(OP_MATMUL, "block_wq_a", il, BUF(curQBuf), BUF(qrBuf), g.mainWqaSize, plainMatmul);
+            att.addOp(OP_MATMUL, "block_wkv", il, BUF(curQBuf), BUF(kvBuf), g.wkvSize, plainMatmul);
             att.addOp(OP_INV_RMS, "block_qa_inv_rms", il, BUF(qrBuf), BUF(invRmsBuf),
                 size0(), NnInvRmsOpConfig{ h->normEpsilon, 1u });
             att.addOp(OP_RMS_NORM, "block_attn_q_a_norm", il, BUF(qrBuf), BUF(qrBuf),
@@ -868,9 +869,8 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
                 NnDsv4RopeOpConfig{ g.positionPipeIndex, ropeCache, localHeads, h->headDim, h->rotaryDim, rotaryOff,
                     h->seqLen, ropeTheta, ropeOrig, h->ropeYarnFactor, h->ropeYarnBetaFast, h->ropeYarnBetaSlow, 0u });
 
-            // KV MQA: wkv -> norm -> RoPE -> rollback-safe 2x ring write
+            // KV MQA norm -> RoPE -> rollback-safe 2x ring write (wkv already fused with wq_a above!)
             const NnUint kvCacheBuf = nodeBuilder.addBuffer("swa_kv_cache", size2D(F_16, mainRingCap, h->headDim));
-            att.addOp(OP_MATMUL, "block_wkv", il, BUF(curQBuf), BUF(kvBuf), g.wkvSize, plainMatmul);
             att.addOp(OP_INV_RMS, "block_kv_inv_rms", il, BUF(kvBuf), BUF(invRmsBuf),
                 size0(), NnInvRmsOpConfig{ h->normEpsilon, 1u });
             att.addOp(OP_RMS_NORM, "block_attn_kv_norm", il, BUF(kvBuf), BUF(kvBuf),
@@ -1059,8 +1059,11 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
                 dAtt.addOp(OP_DSV4_HC_PRE_NORM_CAST, "dspark_attn_norm", dl, BUF(hcResBuf), BUF(curQBuf),
                     g.rmsNormSize, NnDsv4HcPreNormCastOpConfig{ ffnMixBuf, ~0u, hc, (dl == 0u) ? 1u : 0u, h->normEpsilon });
 
+                // Fused [dspark_wq_a, dspark_wkv] group sharing curQBuf
                 dAtt.addOp(OP_MATMUL, "dspark_wq_a", dl, BUF(curQBuf), BUF(qrBuf),
                     size2D(dwt, h->dim, h->qLoraRank), plainMatmul);
+                dAtt.addOp(OP_MATMUL, "dspark_wkv", dl, BUF(curQBuf), BUF(kvBuf),
+                    size2D(dwt, h->dim, h->headDim), plainMatmul);
                 dAtt.addOp(OP_INV_RMS, "dspark_qa_inv_rms", dl, BUF(qrBuf), BUF(invRmsBuf),
                     size0(), NnInvRmsOpConfig{ h->normEpsilon, 1u });
                 dAtt.addOp(OP_RMS_NORM, "dspark_attn_q_a_norm", dl, BUF(qrBuf), BUF(qrBuf),
@@ -1071,10 +1074,6 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
                 dAtt.addOp(OP_DSV4_ROPE, "dspark_q_rope", dl, BUF(qBuf), BUF(qBuf), size0(),
                     NnDsv4RopeOpConfig{ g.positionPipeIndex, plainRopeCacheBuf, localHeads, h->headDim, h->rotaryDim, rotaryOff,
                         h->seqLen, h->dsparkRopeTheta, 0u, 1.0f, 32.0f, 1.0f, 0u });
-
-                // Temporary draft block KV (stays in kvBuf, NOT written to persistent dsparkKvCacheBufs[dl])
-                dAtt.addOp(OP_MATMUL, "dspark_wkv", dl, BUF(curQBuf), BUF(kvBuf),
-                    size2D(dwt, h->dim, h->headDim), plainMatmul);
                 dAtt.addOp(OP_INV_RMS, "dspark_blk_kv_inv_rms", dl, BUF(kvBuf), BUF(invRmsBuf),
                     size0(), NnInvRmsOpConfig{ h->normEpsilon, 1u });
                 dAtt.addOp(OP_RMS_NORM, "dspark_attn_kv_norm", dl, BUF(kvBuf), BUF(kvBuf),

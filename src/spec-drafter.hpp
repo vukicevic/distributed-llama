@@ -163,6 +163,14 @@ public:
         emaDraftStepMs = 0.8;
         emaConfPred = 0.75;
         emaConfAct = 0.75;
+        for (NnUint s = 0u; s < 8u; s++) {
+            emaConfPredStep[s] = 0.75;
+            emaConfActStep[s] = 0.75;
+            stepConfCnt[s] = 0u;
+        }
+        emaT1 = 48.0;
+        emaT2 = 64.0;
+        emaBatchSlope = 8.5;
         pendingTreeCommitBranch = 0u;
         pendingTreeCommitPos = 0u;
         pendingTreeCommitToken = 0u;
@@ -242,12 +250,18 @@ public:
                 inference->setBatchSize(1u);
                 float minConf = dsparkMinConf;
                 bool autoMode = dsparkAutoConf;
+                bool autoCurve = true; // per-row median latency curve + global argmax E[tok]/ms (DeepInfer mtp_varlen style)
                 if (dsparkConfFile != nullptr && dsparkConfFile[0] != 0) {
                     if (FILE *cf = fopen(dsparkConfFile, "r")) {
                         char tokBuf[32] = {0};
                         if (fscanf(cf, "%31s", tokBuf) == 1) {
                             if (std::strcmp(tokBuf, "auto") == 0) {
                                 autoMode = true;
+                                autoCurve = true;
+                                minConf = 0.0f;
+                            } else if (std::strcmp(tokBuf, "auto_lin") == 0) {
+                                autoMode = true;
+                                autoCurve = false;
                                 minConf = 0.0f;
                             } else {
                                 autoMode = false;
@@ -257,9 +271,12 @@ public:
                         fclose(cf);
                     }
                 }
-                const double calib = std::max(0.78, std::min(1.15, emaConfAct / std::max(0.10, emaConfPred)));
+                const double calibGlobal = std::max(0.78, std::min(1.15, emaConfAct / std::max(0.10, emaConfPred)));
                 double expTokCur = 1.0;
                 double survCur = 1.0;
+                NnUint bestK = 0u;
+                double bestTps = 1.0 / (emaDraftBaseMs + estRowMs(1u, autoCurve));
+                bool suffixOverride = false;
                 int prevTok = token;
                 DraftDist step0Dist;
                 step0Dist.n = 0u;
@@ -288,28 +305,60 @@ public:
                         draft = found;
                         if (dd.n > 0u)
                             draftDists.push_back(dd);
+                        suffixOverride = true;
                         break;
                     }
-                    if (autoMode) {
-                        const double pStep = std::max(0.0, std::min(0.99, (double)conf * calib));
+                    if (autoMode && autoCurve) {
+                        const double calibStep = (i < 8u && stepConfCnt[i] >= 12u)
+                            ? std::max(0.72, std::min(1.18, emaConfActStep[i] / std::max(0.10, emaConfPredStep[i])))
+                            : calibGlobal;
+                        const double pStep = std::max(0.0, std::min(0.99, (double)conf * calibStep));
+                        const NnUint rNext = std::min<NnUint>(i + 2u, 16u);
+                        const double tNext = emaDraftBaseMs + (double)(i + 1u) * emaDraftStepMs + estRowMs(rNext, true);
+                        const double expTokNext = expTokCur + survCur * pStep;
+                        const double tpsNext = expTokNext / tNext;
+                        draft.push_back(prevTok);
+                        draftConfs.push_back(conf);
+                        if (dd.n > 0u)
+                            draftDists.push_back(dd);
+                        survCur *= pStep;
+                        expTokCur = expTokNext;
+                        if (tpsNext > bestTps) {
+                            bestTps = tpsNext;
+                            bestK = i + 1u;
+                        }
+                        // Early stop once cumulative survival cannot possibly beat bestTps even with remaining p=1
+                        const double maxRemTok = survCur * (double)(nSteps - 1u - i);
+                        if (survCur < 0.08 || ((expTokCur + maxRemTok) / tNext) <= bestTps)
+                            break;
+                    } else if (autoMode) {
+                        const double pStep = std::max(0.0, std::min(0.99, (double)conf * calibGlobal));
                         const NnUint rCur = std::min<NnUint>(i + 1u, 16u);
                         const NnUint rNext = std::min<NnUint>(i + 2u, 16u);
-                        const double tRowCur = estRowMs(rCur);
-                        const double tRowNext = estRowMs(rNext);
-                        const double tCur = emaDraftBaseMs + (double)i * emaDraftStepMs + tRowCur;
-                        const double tNext = emaDraftBaseMs + (double)(i + 1u) * emaDraftStepMs + tRowNext;
+                        const double tCur = emaDraftBaseMs + (double)i * emaDraftStepMs + estRowMs(rCur, false);
+                        const double tNext = emaDraftBaseMs + (double)(i + 1u) * emaDraftStepMs + estRowMs(rNext, false);
                         const double expTokNext = expTokCur + survCur * pStep;
                         if ((expTokNext / tNext) <= (expTokCur / tCur))
                             break;
                         survCur *= pStep;
                         expTokCur = expTokNext;
-                    } else if (minConf > 0.0f && conf < minConf) {
-                        break;
+                        draft.push_back(prevTok);
+                        draftConfs.push_back(conf);
+                        if (dd.n > 0u)
+                            draftDists.push_back(dd);
+                    } else {
+                        if (minConf > 0.0f && conf < minConf)
+                            break;
+                        draft.push_back(prevTok);
+                        draftConfs.push_back(conf);
+                        if (dd.n > 0u)
+                            draftDists.push_back(dd);
                     }
-                    draft.push_back(prevTok);
-                    draftConfs.push_back(conf);
-                    if (dd.n > 0u)
-                        draftDists.push_back(dd);
+                }
+                if (autoMode && autoCurve && !suffixOverride && draft.size() > bestK) {
+                    draft.resize(bestK);
+                    if (draftConfs.size() > bestK) draftConfs.resize(bestK);
+                    if (draftDists.size() > bestK) draftDists.resize(bestK);
                 }
                 inference->setProgram(0u);
 
@@ -470,6 +519,19 @@ public:
         const double draftMs = std::chrono::duration<double, std::milli>(tVerify0 - tDraft0).count();
         const double verifyMs = std::chrono::duration<double, std::milli>(tVerify1 - tVerify0).count();
         if (batch >= 1u && batch <= 16u && verifyMs >= 10.0 && verifyMs <= 600.0) {
+            // 3-parameter concave latency model: tracks r=1 fast path separately from r>=2 batched slope
+            if (batch == 1u) {
+                emaT1 = std::max(15.0, std::min(200.0, 0.85 * emaT1 + 0.15 * verifyMs));
+            } else {
+                const double x2 = (double)(batch - 2u);
+                const double pred2 = emaT2 + emaBatchSlope * x2;
+                const double err2 = std::max(-30.0, std::min(30.0, verifyMs - pred2));
+                const double denom2 = 1.0 + 0.15 * x2 * x2;
+                emaT2 = std::max(emaT1 + 2.0, std::min(250.0, emaT2 + (0.06 / denom2) * err2));
+                if (batch > 2u)
+                    emaBatchSlope = std::max(3.0, std::min(35.0, emaBatchSlope + (0.04 * x2 / denom2) * err2));
+            }
+            // Keep legacy 2-param linear model updated for auto_lin comparison
             const double x = (double)(batch - 1u);
             const double pred = emaT0 + emaSlope * x;
             const double err = std::max(-30.0, std::min(30.0, verifyMs - pred));
@@ -488,6 +550,11 @@ public:
                 const double obs = (j < a) ? 1.0 : 0.0;
                 emaConfPred = 0.95 * emaConfPred + 0.05 * (double)draftConfs[j];
                 emaConfAct = 0.95 * emaConfAct + 0.05 * obs;
+                if (j < 8u) {
+                    emaConfPredStep[j] = 0.94 * emaConfPredStep[j] + 0.06 * (double)draftConfs[j];
+                    emaConfActStep[j] = 0.94 * emaConfActStep[j] + 0.06 * obs;
+                    stepConfCnt[j]++;
+                }
             }
         }
 
@@ -544,7 +611,17 @@ private:
     float margin;
     double emaT0;
     double emaSlope;
-    inline double estRowMs(NnUint r) const { return emaT0 + emaSlope * (double)(r > 0u ? (r - 1u) : 0u); }
+    inline double estRowMs(NnUint r, bool useCurve = true) const {
+        if (!useCurve || r == 0u) return emaT0 + emaSlope * (double)(r > 0u ? (r - 1u) : 0u);
+        if (r == 1u) return emaT1;
+        return emaT2 + emaBatchSlope * (double)(r - 2u);
+    }
+    double emaT1;
+    double emaT2;
+    double emaBatchSlope;
+    double emaConfPredStep[8];
+    double emaConfActStep[8];
+    NnUint stepConfCnt[8];
     double emaDraftBaseMs;
     double emaDraftStepMs;
     double emaConfPred;

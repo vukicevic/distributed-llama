@@ -3775,7 +3775,7 @@ static inline float q40RowDot_avx2(const NnBlockQ40 *wRow, const NnBlockQ80 *x, 
 
 __attribute__((noinline))
 static void matmulGroupBatched_Q80_Q40_F32(NnCpuOpContext *contexts, NnUint nOps, NnUint nb,
-    NnUint uStart, NnUint uEnd, NnUint rStart, NnUint rEnd, NnUint batchSize) {
+    NnUint uStart, NnUint uEnd, NnUint rStart, NnUint rEnd, NnUint batchSize, bool hasQ40) {
     const NnBlockQ80 *xs[16];
     float xdStack[4096];
     int32_t xbStack[4096];
@@ -3783,43 +3783,54 @@ static void matmulGroupBatched_Q80_Q40_F32(NnCpuOpContext *contexts, NnUint nOps
     std::vector<int32_t> xbHeap;
     float *xdBuf = xdStack;
     int32_t *xbBuf = xbStack;
-    if ((NnSize)batchSize * nb > 4096u) { xdHeap.resize((NnSize)batchSize * nb); xbHeap.resize((NnSize)batchSize * nb); xdBuf = xdHeap.data(); xbBuf = xbHeap.data(); }
+    const NnUint maxM = std::min<NnUint>(16u, batchSize);
+    if ((NnSize)maxM * nb > 4096u) {
+        xdHeap.resize((NnSize)maxM * nb);
+        xdBuf = xdHeap.data();
+        if (hasQ40) { xbHeap.resize((NnSize)maxM * nb); xbBuf = xbHeap.data(); }
+    }
     const float *xds[16];
     const int32_t *xbs[16];
-    for (NnUint m = 0u; m < batchSize; m++) {
-        xs[m] = (const NnBlockQ80 *)contexts[0].input[m];
-        float *dm = xdBuf + (NnSize)m * nb;
-        int32_t *bm = xbBuf + (NnSize)m * nb;
-        for (NnUint j = 0u; j < nb; j++) {
-            dm[j] = CONVERT_F16_TO_F32(xs[m][j].d);
-            bm[j] = q80BlockSum8_avx2(&xs[m][j]);
+    for (NnUint b0 = 0u; b0 < batchSize; b0 += 16u) {
+        const NnUint M = std::min<NnUint>(16u, batchSize - b0);
+        for (NnUint m = 0u; m < M; m++) {
+            xs[m] = (const NnBlockQ80 *)contexts[0].input[b0 + m];
+            float *dm = xdBuf + (NnSize)m * nb;
+            int32_t *bm = hasQ40 ? (xbBuf + (NnSize)m * nb) : nullptr;
+            for (NnUint j = 0u; j < nb; j++) {
+                dm[j] = CONVERT_F16_TO_F32(xs[m][j].d);
+                if (hasQ40) bm[j] = q80BlockSum8_avx2(&xs[m][j]);
+            }
+            xds[m] = dm;
+            xbs[m] = bm;
         }
-        xds[m] = dm;
-        xbs[m] = bm;
-    }
-    NnUint gBase = 0u, rBase = 0u;
-    for (NnUint k = 0u; k < nOps; k++) {
-        const NnCpuOpContext &c = contexts[k];
-        if (c.weightRepacked) {
-            const NnUint ng = c.weightSize.x / 8u;
-            const NnUint lo = std::max(uStart, gBase), hi = std::min(uEnd, gBase + ng);
-            for (NnUint g = lo; g < hi; g++) {
-                const NnUint lg = g - gBase;
-                float *outs[16];
-                for (NnUint m = 0u; m < batchSize; m++) outs[m] = &((float *)c.output[m])[lg * 8u];
-                matmulRepackedMultiPre_Q80_Q40x8_F32(&((const NnBlockQ40x8 *)c.weight)[(NnSize)lg * nb], nb, xs, xds, xbs, outs, batchSize);
+        NnUint gBase = 0u, rBase = 0u;
+        for (NnUint k = 0u; k < nOps; k++) {
+            const NnCpuOpContext &c = contexts[k];
+            if (c.weightRepacked) {
+                const NnUint ng = c.weightSize.x / 8u;
+                const NnUint lo = std::max(uStart, gBase), hi = std::min(uEnd, gBase + ng);
+                for (NnUint g = lo; g < hi; g++) {
+                    const NnUint lg = g - gBase;
+                    float *outs[16];
+                    for (NnUint m = 0u; m < M; m++) outs[m] = &((float *)c.output[b0 + m])[lg * 8u];
+                    if (c.weightSize.floatType == F_Q40)
+                        matmulRepackedMultiPre_Q80_Q40x8_F32(&((const NnBlockQ40x8 *)c.weight)[(NnSize)lg * nb], nb, xs, xds, xbs, outs, M);
+                    else
+                        matmulRepackedMultiPre_Q80_Q80x8_F32(&((const NnBlockQ80x8 *)c.weight)[(NnSize)lg * nb], nb, xs, xds, outs, M);
+                }
+                gBase += ng;
+            } else {
+                const NnUint nr = c.weightSize.x;
+                const NnUint lo = std::max(rStart, rBase), hi = std::min(rEnd, rBase + nr);
+                for (NnUint r = lo; r < hi; r++) {
+                    const NnUint lr = r - rBase;
+                    const NnBlockQ40 *wRow = &((const NnBlockQ40 *)c.weight)[(NnSize)lr * nb];
+                    for (NnUint m = 0u; m < M; m++)
+                        ((float *)c.output[b0 + m])[lr] = q40RowDot_avx2(wRow, xs[m], xds[m], xbs[m], nb);
+                }
+                rBase += nr;
             }
-            gBase += ng;
-        } else {
-            const NnUint nr = c.weightSize.x;
-            const NnUint lo = std::max(rStart, rBase), hi = std::min(rEnd, rBase + nr);
-            for (NnUint r = lo; r < hi; r++) {
-                const NnUint lr = r - rBase;
-                const NnBlockQ40 *wRow = &((const NnBlockQ40 *)c.weight)[(NnSize)lr * nb];
-                for (NnUint m = 0u; m < batchSize; m++)
-                    ((float *)c.output[m])[lr] = q40RowDot_avx2(wRow, xs[m], xds[m], xbs[m], nb);
-            }
-            rBase += nr;
         }
     }
 }
@@ -3827,22 +3838,25 @@ static void matmulGroupBatched_Q80_Q40_F32(NnCpuOpContext *contexts, NnUint nOps
 
 bool matmulGroupForward_Q80_Q40_F32(NnCpuOpContext *contexts, NnUint nOps, NnUint nThreads, NnUint threadIndex, NnUint batchSize) {
 #if defined(__AVX2__) && defined(__F16C__)
-    if (batchSize == 0u || batchSize > 16u || nOps < 2u) return false;
+    if (batchSize == 0u || nOps < 2u) return false;
     const NnByte *sharedX0 = contexts[0].input[0];
     const NnUint sharedN = contexts[0].weightSize.y;
     if (sharedN % Q80_BLOCK_SIZE != 0u) return false;
     NnUint totalGroups = 0u;
     NnUint totalSmallRows = 0u;
+    bool hasQ40 = false;
     for (NnUint k = 0u; k < nOps; k++) {
         const NnCpuOpContext &c = contexts[k];
         if (!c.isMatmul) return false;
         const NnMatmulOpConfig *cfg = (const NnMatmulOpConfig *)c.opConfig;
         if (cfg->nActiveExperts != 0u || cfg->nExperts != 0u || cfg->batchMode != BATCH_MODE_ALL) return false;
-        if (c.input[0] != sharedX0 || c.weightSize.y != sharedN) return false;
-        if (c.weightRepacked && c.weightSize.floatType == F_Q40 && c.inputSize.floatType == F_Q80) {
+        if (c.input[0] != sharedX0 || c.weightSize.y != sharedN || c.inputSize.floatType != F_Q80) return false;
+        if (c.weightRepacked && (c.weightSize.floatType == F_Q40 || c.weightSize.floatType == F_Q80)) {
             totalGroups += c.weightSize.x / 8u;
-        } else if (batchSize > 1u && c.weightSize.floatType == F_Q40 && c.inputSize.floatType == F_Q80 && c.weightSize.x < 8u) {
+            if (c.weightSize.floatType == F_Q40) hasQ40 = true;
+        } else if (batchSize > 1u && c.weightSize.floatType == F_Q40 && c.weightSize.x < 8u) {
             totalSmallRows += c.weightSize.x;
+            hasQ40 = true;
         } else {
             return false;
         }
@@ -3857,7 +3871,7 @@ bool matmulGroupForward_Q80_Q40_F32(NnCpuOpContext *contexts, NnUint nOps, NnUin
     if (uStart >= uEnd && rStart >= rEnd) return true;
     const NnUint nb = sharedN / Q80_BLOCK_SIZE;
     if (batchSize > 1u) {
-        matmulGroupBatched_Q80_Q40_F32(contexts, nOps, nb, uStart, uEnd, rStart, rEnd, batchSize);
+        matmulGroupBatched_Q80_Q40_F32(contexts, nOps, nb, uStart, uEnd, rStart, rEnd, batchSize, hasQ40);
         return true;
     }
     const NnBlockQ80 *sharedX = (const NnBlockQ80 *)sharedX0;
@@ -3867,10 +3881,13 @@ bool matmulGroupForward_Q80_Q40_F32(NnCpuOpContext *contexts, NnUint nOps, NnUin
     std::vector<int32_t> xbiasHeap;
     float *xd = xdStack;
     int32_t *xbias = xbiasStack;
-    if (nb > 1024u) { xdHeap.resize(nb); xbiasHeap.resize(nb); xd = xdHeap.data(); xbias = xbiasHeap.data(); }
+    if (nb > 1024u) {
+        xdHeap.resize(nb); xd = xdHeap.data();
+        if (hasQ40) { xbiasHeap.resize(nb); xbias = xbiasHeap.data(); }
+    }
     for (NnUint j = 0u; j < nb; j++) {
         xd[j] = CONVERT_F16_TO_F32(sharedX[j].d);
-        xbias[j] = q80BlockSum8_avx2(&sharedX[j]);
+        if (hasQ40) xbias[j] = q80BlockSum8_avx2(&sharedX[j]);
     }
     NnUint gBase = 0u, rBase = 0u;
     for (NnUint k = 0u; k < nOps; k++) {
@@ -3878,9 +3895,14 @@ bool matmulGroupForward_Q80_Q40_F32(NnCpuOpContext *contexts, NnUint nOps, NnUin
         if (c.weightRepacked) {
             const NnUint ng = c.weightSize.x / 8u;
             const NnUint lo = std::max(uStart, gBase), hi = std::min(uEnd, gBase + ng);
-            if (lo < hi)
-                matmulRepackedCore_Q80_Q40x8_F32((float *)c.output[0], sharedX, xd, xbias,
-                    (const NnBlockQ40x8 *)c.weight, nb, lo - gBase, hi - gBase);
+            if (lo < hi) {
+                if (c.weightSize.floatType == F_Q40)
+                    matmulRepackedCore_Q80_Q40x8_F32((float *)c.output[0], sharedX, xd, xbias,
+                        (const NnBlockQ40x8 *)c.weight, nb, lo - gBase, hi - gBase);
+                else
+                    matmulRepackedCore_Q80_Q80x8_F32((float *)c.output[0], sharedX, xd,
+                        (const NnBlockQ80x8 *)c.weight, nb, lo - gBase, hi - gBase);
+            }
             gBase += ng;
         } else {
             const NnUint nr = c.weightSize.x;
@@ -5519,7 +5541,10 @@ void registerCpuFusionHcMixCast(NnCpuFusionForward fn) { fusionHcMixCastSlot() =
 void registerCpuFusionMoeMergeAddCast(NnCpuFusionForward fn) { fusionMoeMergeAddCastSlot() = fn; }
 void registerCpuFusionDsv4W13ClampQ80(NnCpuFusionForward fn) { fusionDsv4W13ClampQ80Slot() = fn; }
 void registerCpuFusionDsv4WoBCast(NnCpuCanFuseFn canFn, NnCpuRangeFusionForward fn) { canFuseDsv4WoBCastSlot() = canFn; fusionDsv4WoBCastSlot() = fn; }
+static NnCpuCanFuseFn &canFuseDsv4HcPostMixPreNormSlot() { static NnCpuCanFuseFn fn = nullptr; return fn; }
+static NnCpuFusionForward &fusionDsv4HcPostMixPreNormSlot() { static NnCpuFusionForward fn = nullptr; return fn; }
 void registerCpuFusionDsv4FfnW2Cast(NnCpuCanFuseFn canFn, NnCpuRangeFusionForward fn) { canFuseDsv4FfnW2CastSlot() = canFn; fusionDsv4FfnW2CastSlot() = fn; }
+void registerCpuFusionDsv4HcPostMixPreNorm(NnCpuCanFuseFn canFn, NnCpuFusionForward fn) { canFuseDsv4HcPostMixPreNormSlot() = canFn; fusionDsv4HcPostMixPreNormSlot() = fn; }
 
 bool fusedHcNormCast_F32_Q80(NnCpuOpContext *contexts, NnUint nThreads, NnUint threadIndex, NnUint batchSize) {
     NnCpuFusionForward fn = fusionHcNormCastSlot();
@@ -5552,6 +5577,14 @@ bool canFuseDsv4FfnW2Cast(const NnCpuOpContext *contexts) {
 bool fusedDsv4FfnW2CastRange(NnCpuOpContext *contexts, NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnUint blockStart, NnUint blockCount) {
     NnCpuRangeFusionForward fn = fusionDsv4FfnW2CastSlot();
     return fn != nullptr ? fn(contexts, nThreads, threadIndex, batchSize, blockStart, blockCount) : false;
+}
+bool canFuseDsv4HcPostMixPreNorm(const NnCpuOpContext *contexts) {
+    NnCpuCanFuseFn fn = canFuseDsv4HcPostMixPreNormSlot();
+    return fn != nullptr && fusionDsv4HcPostMixPreNormSlot() != nullptr && fn(contexts);
+}
+bool fusedDsv4HcPostMixPreNorm(NnCpuOpContext *contexts, NnUint nThreads, NnUint threadIndex, NnUint batchSize) {
+    NnCpuFusionForward fn = fusionDsv4HcPostMixPreNormSlot();
+    return fn != nullptr ? fn(contexts, nThreads, threadIndex, batchSize) : false;
 }
 
 NnCpuOpForwardInit getCpuOpForwardInit(NnOpCode code, NnOpQuantType quantType) {

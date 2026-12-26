@@ -54,6 +54,8 @@ bool canFuseDsv4WoBCast(const NnCpuOpContext *contexts);
 bool fusedDsv4WoBCastRange(NnCpuOpContext *contexts, NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnUint blockStart, NnUint blockCount);
 bool canFuseDsv4FfnW2Cast(const NnCpuOpContext *contexts);
 bool fusedDsv4FfnW2CastRange(NnCpuOpContext *contexts, NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnUint blockStart, NnUint blockCount);
+bool canFuseDsv4HcPostMixPreNorm(const NnCpuOpContext *contexts);
+bool fusedDsv4HcPostMixPreNorm(NnCpuOpContext *contexts, NnUint nThreads, NnUint threadIndex, NnUint batchSize);
 
 typedef void (*NnCpuOpForwardInit)(NnCpuOpContext *context);
 typedef void (*NnCpuOpForward)(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context);
@@ -69,6 +71,7 @@ void registerCpuFusionMoeMergeAddCast(NnCpuFusionForward fn);
 void registerCpuFusionDsv4W13ClampQ80(NnCpuFusionForward fn);
 void registerCpuFusionDsv4WoBCast(NnCpuCanFuseFn canFn, NnCpuRangeFusionForward fn);
 void registerCpuFusionDsv4FfnW2Cast(NnCpuCanFuseFn canFn, NnCpuRangeFusionForward fn);
+void registerCpuFusionDsv4HcPostMixPreNorm(NnCpuCanFuseFn canFn, NnCpuFusionForward fn);
 typedef void (*NnCpuOpHook)(NnCpuOpContext *context);
 void registerCpuDsv4EngramPreload(NnCpuOpHook fn);
 

@@ -26,6 +26,8 @@ public:
     virtual bool forwardDsv4WoBCastRange(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnUint blockStart, NnUint blockCount) { return false; }
     virtual bool canFuseDsv4FfnW2Cast(NnUint opIndex) { return false; }
     virtual bool forwardDsv4FfnW2CastRange(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnUint blockStart, NnUint blockCount) { return false; }
+    virtual bool canFuseDsv4HcPostMixPreNorm(NnUint opIndex) { return false; }
+    virtual bool forwardDsv4HcPostMixPreNorm(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize) { return false; }
     // called by one thread after every thread has finished the op
     virtual void afterForward(NnUint opIndex, NnUint batchSize) {}
 };

@@ -137,6 +137,106 @@ static void testHcOps() {
         }
     }
     printf("[PASS] mHC ops (FLAT_NORM, SINKHORN-20, PRE, POST in-place Q80 4-slice)\n");
+
+    // 2c. Verify fused shifted mHC [HC_POST(Q80) + HC_MIXES(Q80x8) + HC_PRE_NORM_CAST] vs 3 unfused ops (batch=1 and batch=4)!
+    {
+        for (NnUint testB : { 1u, 4u }) {
+            const NnUint dimF = 128u, hcF = 4u, hcDimF = hcF * dimF, mixDimF = 24u, nSlF = 4u;
+            const NnUint nbF = dimF / Q80_BLOCK_SIZE, totalNbF = hcDimF / Q80_BLOCK_SIZE;
+            std::vector<float> resA(testB * hcDimF), resB(testB * hcDimF);
+            std::vector<float> oldMix(testB * mixDimF), newMixA(testB * mixDimF), newMixB(testB * mixDimF);
+            std::vector<float> normW(dimF), mixWF32(mixDimF * hcDimF + mixDimF + 3u);
+            std::vector<NnBlockQ80> syncIn(testB * nSlF * nbF);
+            std::vector<NnBlockQ80> curQA(testB * nbF), curQB(testB * nbF);
+            for (float &v : resA) v = dist(rng) * 0.5f;
+            resB = resA;
+            for (float &v : oldMix) v = 0.25f + dist(rng) * 0.05f;
+            for (float &v : normW) v = 0.8f + dist(rng) * 0.2f;
+            for (float &v : mixWF32) v = dist(rng) * 0.1f;
+            for (NnUint i = 0u; i < testB * nSlF * nbF; i++) {
+                float tmp[32]; for (int k = 0; k < 32; k++) tmp[k] = dist(rng) * 0.3f;
+                quantizeF32toQ80(tmp, &syncIn[i], 32u, 1u, 0u);
+            }
+            // Repack mixW to Q80x8 in-place (preserving base/scale at offset mixDimF*hcDimF floats, matching nn-cpu.cpp!)
+            std::vector<NnByte> mixWRepacked(mixWF32.size() * sizeof(float));
+            std::memcpy(mixWRepacked.data(), mixWF32.data(), mixWRepacked.size());
+            std::vector<NnBlockQ80> mixWQ80(mixDimF * totalNbF);
+            for (NnUint r = 0u; r < mixDimF; r++)
+                quantizeF32toQ80(&mixWF32[r * hcDimF], &mixWQ80[r * totalNbF], hcDimF, 1u, 0u);
+            struct LocalQ80x8 { NnFp16 d[8]; int8_t qs[256]; };
+            LocalQ80x8 *dstR = (LocalQ80x8 *)mixWRepacked.data();
+            for (NnUint g = 0u; g < mixDimF / 8u; g++)
+                for (NnUint b = 0u; b < totalNbF; b++) {
+                    LocalQ80x8 &dst = dstR[(NnSize)g * totalNbF + b];
+                    for (NnUint lane = 0u; lane < 8u; lane++) {
+                        const NnBlockQ80 &src = mixWQ80[(NnSize)(g * 8u + lane) * totalNbF + b];
+                        dst.d[lane] = src.d;
+                        for (NnUint c = 0u; c < 8u; c++)
+                            for (NnUint k = 0u; k < 4u; k++)
+                                dst.qs[c * 32u + lane * 4u + k] = src.qs[c * 4u + k];
+                    }
+                }
+            auto buildCtxs = [&](std::vector<float> &resV, std::vector<float> &nMixV, std::vector<NnBlockQ80> &cQV,
+                                 std::vector<NnByte *> &inP0, std::vector<NnByte *> &outP0,
+                                 std::vector<NnByte *> &outP1, std::vector<NnByte *> &outP2,
+                                 NnByte *bufs[2], NnDsv4HcPostOpConfig &pCfg, NnDsv4HcMixesOpConfig &mCfg, NnDsv4HcPreNormCastOpConfig &nCfg,
+                                 NnCpuOpContext ctxs[3]) {
+                inP0.resize(testB); outP0.resize(testB); outP1.resize(testB); outP2.resize(testB);
+                for (NnUint b = 0u; b < testB; b++) {
+                    inP0[b] = (NnByte *)&syncIn[(NnSize)b * nSlF * nbF];
+                    outP0[b] = (NnByte *)&resV[(NnSize)b * hcDimF];
+                    outP1[b] = (NnByte *)&nMixV[(NnSize)b * mixDimF];
+                    outP2[b] = (NnByte *)&cQV[(NnSize)b * nbF];
+                }
+                bufs[0] = (NnByte *)resV.data();
+                bufs[1] = (NnByte *)oldMix.data();
+                pCfg = { 0u, 1u, hcF };
+                mCfg = { hcF, 20u, 1e-20f, 1e-6f };
+                nCfg = { 1u, ~0u, hcF, 0u, 1e-6f };
+                for (int k = 0; k < 3; k++) std::memset(&ctxs[k], 0, sizeof(NnCpuOpContext));
+                ctxs[0].opConfig = &pCfg; ctxs[0].nBatches = testB; ctxs[0].buffers = bufs;
+                ctxs[0].input = inP0.data(); ctxs[0].inputSize = size2D(F_Q80, testB, nSlF * dimF);
+                ctxs[0].output = outP0.data(); ctxs[0].outputSize = size2D(F_32, testB, hcDimF);
+                ctxs[1].opConfig = &mCfg; ctxs[1].nBatches = testB; ctxs[1].buffers = bufs;
+                ctxs[1].input = outP0.data(); ctxs[1].inputSize = size2D(F_32, testB, hcDimF);
+                ctxs[1].output = outP1.data(); ctxs[1].outputSize = size2D(F_32, testB, mixDimF);
+                ctxs[1].weight = mixWRepacked.data(); ctxs[1].weightSize = size1D(F_32, mixWF32.size());
+                ctxs[1].weightQ80 = true; ctxs[1].weightRepacked = true;
+                ctxs[2].opConfig = &nCfg; ctxs[2].nBatches = testB; ctxs[2].buffers = bufs;
+                ctxs[2].input = outP0.data(); ctxs[2].inputSize = size2D(F_32, testB, hcDimF);
+                ctxs[2].output = outP2.data(); ctxs[2].outputSize = size2D(F_Q80, testB, dimF);
+                ctxs[2].weight = (NnByte *)normW.data(); ctxs[2].weightSize = size1D(F_32, dimF);
+            };
+            std::vector<NnByte *> i0A, o0A, o1A, o2A, i0B, o0B, o1B, o2B;
+            NnByte *bufsA[2], *bufsB[2];
+            NnDsv4HcPostOpConfig pA, pB; NnDsv4HcMixesOpConfig mA, mB; NnDsv4HcPreNormCastOpConfig nA, nB;
+            NnCpuOpContext ctxA[3], ctxB[3];
+            buildCtxs(resA, newMixA, curQA, i0A, o0A, o1A, o2A, bufsA, pA, mA, nA, ctxA);
+            buildCtxs(resB, newMixB, curQB, i0B, o0B, o1B, o2B, bufsB, pB, mB, nB, ctxB);
+            getCpuOpForwardInit(OP_DSV4_HC_MIXES, F32_F32_F32)(&ctxA[1]);
+            getCpuOpForwardInit(OP_DSV4_HC_PRE_NORM_CAST, F32_F32_Q80)(&ctxA[2]);
+            // Reference: 3 separate ops
+            runThreaded(4u, testB, &ctxA[0], getCpuOpForward(OP_DSV4_HC_POST, Q80_Q80_F32));
+            runThreaded(4u, testB, &ctxA[1], getCpuOpForward(OP_DSV4_HC_MIXES, F32_F32_F32));
+            runThreaded(4u, testB, &ctxA[2], getCpuOpForward(OP_DSV4_HC_PRE_NORM_CAST, F32_F32_Q80));
+            // Fused: 1 call
+            assert(canFuseDsv4HcPostMixPreNorm(ctxB));
+            std::vector<std::thread> th;
+            for (NnUint t = 1u; t < 4u; t++) th.emplace_back([&, t]() { assert(fusedDsv4HcPostMixPreNorm(ctxB, 4u, t, testB)); });
+            assert(fusedDsv4HcPostMixPreNorm(ctxB, 4u, 0u, testB));
+            for (auto &x : th) x.join();
+            float dRes = 0.0f, dMix = 0.0f, dQ = 0.0f;
+            for (size_t i = 0; i < resA.size(); i++) dRes = std::max(dRes, std::fabs(resA[i] - resB[i]));
+            for (size_t i = 0; i < newMixA.size(); i++) dMix = std::max(dMix, std::fabs(newMixA[i] - newMixB[i]));
+            for (size_t b = 0; b < curQA.size(); b++) {
+                float dA = CONVERT_F16_TO_F32(curQA[b].d), dB = CONVERT_F16_TO_F32(curQB[b].d);
+                for (int k = 0; k < 32; k++) dQ = std::max(dQ, std::fabs(curQA[b].qs[k] * dA - curQB[b].qs[k] * dB));
+            }
+            assert(dRes < 1e-6f && dMix < 1e-5f && dQ < 1e-5f);
+            printf("[PASS] Fused shifted mHC [POST+MIXES+PRE_NORM_CAST] (batch=%u, 4t): dRes=%.2e dMix=%.2e dCurQ=%.2e\n", testB, dRes, dMix, dQ);
+        }
+    }
+
 }
 
 static void testRopeAndSwa() {

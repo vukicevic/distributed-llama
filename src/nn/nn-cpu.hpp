@@ -45,6 +45,8 @@ public:
     bool forwardDsv4WoBCastRange(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnUint blockStart, NnUint blockCount) override;
     bool canFuseDsv4FfnW2Cast(NnUint opIndex) override;
     bool forwardDsv4FfnW2CastRange(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnUint blockStart, NnUint blockCount) override;
+    bool canFuseDsv4HcPostMixPreNorm(NnUint opIndex) override;
+    bool forwardDsv4HcPostMixPreNorm(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize) override;
     void afterForward(NnUint opIndex, NnUint batchSize) override;
 };
 

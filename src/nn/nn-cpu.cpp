@@ -422,6 +422,12 @@ bool NnCpuDeviceSegment::canFuseDsv4FfnW2Cast(NnUint opIndex) {
 bool NnCpuDeviceSegment::forwardDsv4FfnW2CastRange(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnUint blockStart, NnUint blockCount) {
     return fusedDsv4FfnW2CastRange(&opContexts[opIndex], nThreads, threadIndex, batchSize, blockStart, blockCount);
 }
+bool NnCpuDeviceSegment::canFuseDsv4HcPostMixPreNorm(NnUint opIndex) {
+    return ::canFuseDsv4HcPostMixPreNorm(&opContexts[opIndex]);
+}
+bool NnCpuDeviceSegment::forwardDsv4HcPostMixPreNorm(NnUint opIndex, NnUint nThreads, NnUint threadIndex, NnUint batchSize) {
+    return fusedDsv4HcPostMixPreNorm(&opContexts[opIndex], nThreads, threadIndex, batchSize);
+}
 
 void NnCpuDeviceSegment::afterForward(NnUint opIndex, NnUint batchSize) {
     if (dumpFile != nullptr)
