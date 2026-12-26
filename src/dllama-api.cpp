@@ -697,11 +697,24 @@ void handleCompletionsRequest(HttpRequest& request, ApiServer *api) {
     api->complete(request);
 }
 
-void handleModelsRequest(HttpRequest& request, const char* modelPath) {
-    Model model(getFileName(modelPath));
-    ModelList list(model);
-    std::string response = ((json)list).dump();
-    request.writeJson(response);
+void handleModelsRequest(HttpRequest& request, const char* modelPath, NnUint seqLen, NnUint origSeqLen) {
+    nlohmann::json item = {
+        {"id", getFileName(modelPath)},
+        {"object", "model"},
+        {"created", 0},
+        {"owned_by", "user"},
+        {"max_model_len", seqLen},
+        {"context_length", seqLen},
+        {"meta", {
+            {"n_ctx", seqLen},
+            {"n_ctx_train", origSeqLen > 0u ? origSeqLen : seqLen}
+        }}
+    };
+    nlohmann::json resp = {
+        {"object", "list"},
+        {"data", nlohmann::json::array({item})}
+    };
+    request.writeJson(resp.dump());
 }
 
 static void server(AppInferenceContext *context) {
@@ -741,16 +754,31 @@ static void server(AppInferenceContext *context) {
             std::bind(&handleCompletionsRequest, std::placeholders::_1, &api)
         },
         {
+            "/api/metrics",
+            HttpMethod::METHOD_GET,
+            [&metrics](HttpRequest &req) { req.writeJson(metrics.toJson()); }
+        },
+        {
+            "/props",
+            HttpMethod::METHOD_GET,
+            [context](HttpRequest &req) {
+                nlohmann::json props = {
+                    {"default_generation_settings", {{"n_ctx", context->header->seqLen}}}
+                };
+                req.writeJson(props.dump());
+            }
+        },
+        {
             "/v1/models",
             HttpMethod::METHOD_GET,
-            std::bind(&handleModelsRequest, std::placeholders::_1, context->args->modelPath)
+            std::bind(&handleModelsRequest, std::placeholders::_1, context->args->modelPath,
+                context->header->seqLen, context->header->origSeqLen)
         }
     };
 
     if (enableWebDash) {
         routes.push_back({"/", HttpMethod::METHOD_GET, [](HttpRequest &req) { req.writeHtml(DASHBOARD_HTML); }});
         routes.push_back({"/dashboard", HttpMethod::METHOD_GET, [](HttpRequest &req) { req.writeHtml(DASHBOARD_HTML); }});
-        routes.push_back({"/api/metrics", HttpMethod::METHOD_GET, [&metrics](HttpRequest &req) { req.writeJson(metrics.toJson()); }});
     }
 
     HttpServer server(context->args->host, context->args->port, routes);
