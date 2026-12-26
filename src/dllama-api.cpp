@@ -363,7 +363,12 @@ public:
             dsv4ResetMoeStats();
         }
         const auto tPrefill0 = std::chrono::steady_clock::now();
-        inference->setMoePrefill(true);
+        static const NnUint moePfMinTok = []() -> NnUint {
+            const char *v = std::getenv("DLLAMA_MOE_PF_MIN_TOK");
+            return (v != nullptr && v[0] != 0) ? (NnUint)std::strtoul(v, nullptr, 10) : 512u;
+        }();
+        const NnUint evalPromptTokPreview = (promptEndPos > startPos) ? (promptEndPos - startPos) : 0u;
+        inference->setMoePrefill(evalPromptTokPreview >= moePfMinTok);
         for (NnUint i = startPos; ;) {
             long remainingTokens = (long)promptEndPos - (long)pos;
             if (remainingTokens <= 0)
