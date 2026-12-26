@@ -232,7 +232,7 @@ static void testMoeSwigluEngram() {
     NnByte *bufs[2] = { (NnByte *)idxOut.data(), nullptr };
     NnByte *inP = (NnByte *)logits.data(), *outP = (NnByte *)wOut.data();
     NnByte *wOutPtrs[6]; for (NnUint j = 0; j < k; j++) wOutPtrs[j] = (NnByte *)&wOut[j];
-    NnDsv4MoeGateOpConfig mgCfg{ k, 0u, 1u, 1.5f, 1e-20f };
+    NnDsv4MoeGateOpConfig mgCfg{ k, 0u, 1u, 1.5f, 1e-20f, 0u, 0u };
     NnCpuOpContext ctx; std::memset(&ctx, 0, sizeof(ctx));
     ctx.opConfig = &mgCfg; ctx.nBatches = 1u; ctx.buffers = bufs;
     ctx.input = &inP; ctx.inputSize = size2D(F_32, 1u, nExp);

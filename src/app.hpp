@@ -63,6 +63,9 @@ typedef struct {
     NnUint kvLoadSlot;       // UINT_MAX = none
     NnUint kvSlotFlags;      // DSV4_KV_SLOT_FLAG_*
     NnUint kvSnapSlot;       // UINT_MAX = none
+    float moeTopP;           // 1.0 = disabled (full K), <1.0 = dynamic Top-P pruning
+    NnUint moeMinK;          // minimum active experts when moeTopP < 1.0
+    NnUint moeEdgeProtect;   // keep first/last N layers at full K
 } LlmControlPacket;
 
 class RootLlmInference {
@@ -77,8 +80,10 @@ private:
     NnExecutor *executor;
     NnNetwork *network;
     LlmControlPacket controlPacket;
+    bool moeInPrefill = false;
 public:
     RootLlmInference(LlmGraph *graph, NnNetExecution *execution, NnExecutor *executor, NnNetwork *network);
+    void setMoePrefill(bool inPrefill) { moeInPrefill = inPrefill; }
     void setBatchSize(NnUint batchSize);
     void setPosition(NnUint position);
     void setToken(NnUint batchIndex, NnUint token);

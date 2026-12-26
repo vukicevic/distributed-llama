@@ -1872,6 +1872,11 @@ static void matmulForward_F32_F32_F32(NnUint nThreads, NnUint threadIndex, NnUin
 
     for (NnUint y = batchRange.begin; y < batchRange.end; y++) {
         for (NnUint e = 0; e < nActiveExpertsOr1; e++) {
+            if (config->nActiveExperts > 0u && activeExpertIndexes[y * config->nActiveExperts + e] < 0.0f) {
+                if (threadIndex == 0u)
+                    std::memset(context->output[e * context->outputSize.y + y], 0, (NnSize)context->outputSize.x * sizeof(float));
+                continue;
+            }
             const NnUint activeExpertIndex = config->nActiveExperts == 0u
                 ? 0u
                 : (NnUint)activeExpertIndexes[y * config->nActiveExperts + e];
@@ -2495,6 +2500,11 @@ static void matmulForward_Q80_Q40_F32(NnUint nThreads, NnUint threadIndex, NnUin
             items.clear();
             for (NnUint y = batchRange.begin; y < batchRange.end; y++)
                 for (NnUint e = 0; e < nActiveExpertsOr1; e++) {
+                    if (config->nActiveExperts > 0u && activeExpertIndexes[y * config->nActiveExperts + e] < 0.0f) {
+                        if (threadIndex == 0u)
+                            std::memset(context->output[e * context->outputSize.y + y], 0, (NnSize)context->outputSize.x * sizeof(float));
+                        continue;
+                    }
                     const NnUint ex = config->nActiveExperts == 0u ? 0u : (NnUint)activeExpertIndexes[y * config->nActiveExperts + e];
                     const NnUint inZ = (context->inputSize.z == 1u) ? 0u : e;
                     items.push_back(Item{ex, (const NnBlockQ80 *)context->input[inZ * context->inputSize.y + y],
@@ -2566,6 +2576,12 @@ static void matmulForward_Q80_Q40_F32(NnUint nThreads, NnUint threadIndex, NnUin
                 const NnUint e = u / nGroups;
                 const NnUint gStart = u % nGroups;
                 const NnUint gEnd = std::min(nGroups, gStart + (unitEnd - u));
+                if (config->nActiveExperts > 0u && activeExpertIndexes[y * config->nActiveExperts + e] < 0.0f) {
+                    if (gStart == 0u)
+                        std::memset(context->output[e * context->outputSize.y + y], 0, (NnSize)context->outputSize.x * sizeof(float));
+                    u += (gEnd - gStart);
+                    continue;
+                }
                 const NnUint activeExpertIndex = config->nActiveExperts == 0u
                     ? 0u
                     : (NnUint)activeExpertIndexes[y * config->nActiveExperts + e];
@@ -2585,6 +2601,11 @@ static void matmulForward_Q80_Q40_F32(NnUint nThreads, NnUint threadIndex, NnUin
 
     for (NnUint y = batchRange.begin; y < batchRange.end; y++) {
         for (NnUint e = 0; e < nActiveExpertsOr1; e++) {
+            if (config->nActiveExperts > 0u && activeExpertIndexes[y * config->nActiveExperts + e] < 0.0f) {
+                if (threadIndex == 0u)
+                    std::memset(context->output[e * context->outputSize.y + y], 0, (NnSize)context->outputSize.x * sizeof(float));
+                continue;
+            }
             const NnUint activeExpertIndex = config->nActiveExperts == 0u
                 ? 0u
                 : (NnUint)activeExpertIndexes[y * config->nActiveExperts + e];
@@ -3103,6 +3124,11 @@ static void matmulForward_Q80_MXFP4_F32(NnUint nThreads, NnUint threadIndex, NnU
             items.clear();
             for (NnUint y = batchRange.begin; y < batchRange.end; y++)
                 for (NnUint e = 0u; e < nActiveExpertsOr1; e++) {
+                    if (config->nActiveExperts > 0u && activeExpertIndexes[y * config->nActiveExperts + e] < 0.0f) {
+                        if (threadIndex == 0u)
+                            std::memset(context->output[e * context->outputSize.y + y], 0, (NnSize)context->outputSize.x * sizeof(float));
+                        continue;
+                    }
                     const NnUint ex = config->nActiveExperts == 0u ? 0u : (NnUint)activeExpertIndexes[y * config->nActiveExperts + e];
                     const NnUint inZ = (context->inputSize.z == 1u) ? 0u : e;
                     items.push_back(Item{ex, (const NnBlockQ80 *)context->input[inZ * context->inputSize.y + y],
@@ -3174,6 +3200,12 @@ static void matmulForward_Q80_MXFP4_F32(NnUint nThreads, NnUint threadIndex, NnU
                 const NnUint e = u / nGroups;
                 const NnUint gStart = u % nGroups;
                 const NnUint gEnd = std::min(nGroups, gStart + (unitEnd - u));
+                if (config->nActiveExperts > 0u && activeExpertIndexes[y * config->nActiveExperts + e] < 0.0f) {
+                    if (gStart == 0u)
+                        std::memset(context->output[e * context->outputSize.y + y], 0, (NnSize)context->outputSize.x * sizeof(float));
+                    u += (gEnd - gStart);
+                    continue;
+                }
                 const NnUint activeExpertIndex = config->nActiveExperts == 0u
                     ? 0u
                     : (NnUint)activeExpertIndexes[y * config->nActiveExperts + e];
@@ -3193,6 +3225,11 @@ static void matmulForward_Q80_MXFP4_F32(NnUint nThreads, NnUint threadIndex, NnU
 
     for (NnUint y = batchRange.begin; y < batchRange.end; y++) {
         for (NnUint e = 0u; e < nActiveExpertsOr1; e++) {
+            if (config->nActiveExperts > 0u && activeExpertIndexes[y * config->nActiveExperts + e] < 0.0f) {
+                if (threadIndex == 0u)
+                    std::memset(context->output[e * context->outputSize.y + y], 0, (NnSize)context->outputSize.x * sizeof(float));
+                continue;
+            }
             const NnUint activeExpertIndex = config->nActiveExperts == 0u
                 ? 0u
                 : (NnUint)activeExpertIndexes[y * config->nActiveExperts + e];
@@ -3263,6 +3300,11 @@ static void matmulForward_Q80_Q80_F32(NnUint nThreads, NnUint threadIndex, NnUin
             items.clear();
             for (NnUint y = batchRange.begin; y < batchRange.end; y++)
                 for (NnUint e = 0u; e < nActiveExpertsOr1; e++) {
+                    if (config->nActiveExperts > 0u && activeExpertIndexes[y * config->nActiveExperts + e] < 0.0f) {
+                        if (threadIndex == 0u)
+                            std::memset(context->output[e * context->outputSize.y + y], 0, (NnSize)context->outputSize.x * sizeof(float));
+                        continue;
+                    }
                     const NnUint ex = config->nActiveExperts == 0u ? 0u : (NnUint)activeExpertIndexes[y * config->nActiveExperts + e];
                     const NnUint inZ = (context->inputSize.z == 1u) ? 0u : e;
                     items.push_back(Item{ex, (const NnBlockQ80 *)context->input[inZ * context->inputSize.y + y],
@@ -3328,6 +3370,12 @@ static void matmulForward_Q80_Q80_F32(NnUint nThreads, NnUint threadIndex, NnUin
                 const NnUint e = u / nGroups;
                 const NnUint gStart = u % nGroups;
                 const NnUint gEnd = std::min(nGroups, gStart + (unitEnd - u));
+                if (config->nActiveExperts > 0u && activeExpertIndexes[y * config->nActiveExperts + e] < 0.0f) {
+                    if (gStart == 0u)
+                        std::memset(context->output[e * context->outputSize.y + y], 0, (NnSize)context->outputSize.x * sizeof(float));
+                    u += (gEnd - gStart);
+                    continue;
+                }
                 const NnUint activeExpertIndex = config->nActiveExperts == 0u
                     ? 0u
                     : (NnUint)activeExpertIndexes[y * config->nActiveExperts + e];
@@ -3347,6 +3395,11 @@ static void matmulForward_Q80_Q80_F32(NnUint nThreads, NnUint threadIndex, NnUin
 
     for (NnUint y = batchRange.begin; y < batchRange.end; y++) {
         for (NnUint e = 0u; e < nActiveExpertsOr1; e++) {
+            if (config->nActiveExperts > 0u && activeExpertIndexes[y * config->nActiveExperts + e] < 0.0f) {
+                if (threadIndex == 0u)
+                    std::memset(context->output[e * context->outputSize.y + y], 0, (NnSize)context->outputSize.x * sizeof(float));
+                continue;
+            }
             const NnUint activeExpertIndex = config->nActiveExperts == 0u
                 ? 0u
                 : (NnUint)activeExpertIndexes[y * config->nActiveExperts + e];

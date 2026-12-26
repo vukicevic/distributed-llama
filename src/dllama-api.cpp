@@ -360,8 +360,10 @@ public:
         if (profPhases) {
             if (executor != nullptr) executor->resetStepTimes();
             nnResetSyncProfile();
+            dsv4ResetMoeStats();
         }
         const auto tPrefill0 = std::chrono::steady_clock::now();
+        inference->setMoePrefill(true);
         for (NnUint i = startPos; ;) {
             long remainingTokens = (long)promptEndPos - (long)pos;
             if (remainingTokens <= 0)
@@ -385,6 +387,7 @@ public:
             pos += batchSize;
             token = promptTokens[i];
         }
+        inference->setMoePrefill(false);
         if (hasSnap && promptEndPos > 0) {
             inference->syncKvSlot(UINT_MAX, 0u, UINT_MAX, DSV4_KV_SLOT_FLAG_SAVE_SNAP, (NnUint)activeKvSlot);
             curSlot.snapPos = promptEndPos;
@@ -394,8 +397,9 @@ public:
         const NnUint evalPromptTok = promptEndPos - startPos;
         const double reqPrefillTps = (evalPromptTok > 0u && prefillMs > 0.01) ? ((double)evalPromptTok / (prefillMs / 1000.0)) : 0.0;
         if (profPhases && prefillForwards > 0u) {
-            printf("\n📊 [PROFILE PREFILL] evalTok=%u cachedTok=%u fwds=%u wallMs=%.2f (%.2f tok/s, %.2f ms/fwd)\n",
-                evalPromptTok, startPos, prefillForwards, prefillMs, reqPrefillTps, prefillMs / prefillForwards);
+            printf("\n📊 [PROFILE PREFILL] evalTok=%u cachedTok=%u fwds=%u wallMs=%.2f (%.2f tok/s, %.2f ms/fwd) | moeAvgK=%.2f [%s]\n",
+                evalPromptTok, startPos, prefillForwards, prefillMs, reqPrefillTps, prefillMs / prefillForwards, dsv4GetMoeAvgK(), gDsv4MoeModeDesc);
+            if (gDsv4MoeTopP < 0.9999f) dsv4PrintMoeLayerStats("PREFILL");
             if (executor != nullptr) executor->printStepTimes(prefillForwards);
             nnDumpSyncProfile("PREFILL", prefillForwards);
             fflush(stdout);
@@ -408,6 +412,7 @@ public:
         if (profPhases) {
             if (executor != nullptr) executor->resetStepTimes();
             nnResetSyncProfile();
+            dsv4ResetMoeStats();
         }
         double ttftMs = prefillMs;
         bool gotFirstTok = false;
@@ -524,7 +529,8 @@ public:
                 reqOutTok, reqForwards, pos, decMs, reqDecodeTps, (double)reqOutTok / reqForwards,
                 profDraftMs, profDraftSteps, profVerifyMs, profVerifyCompMs, profVerifySyncMs, otherMs);
             for (NnUint r = 0u; r < 32u; r++) if (profRowsHist[r] > 0u) printf(" r%u=%u", r, profRowsHist[r]);
-            printf("\n");
+            printf(" | moeAvgK=%.2f [%s]\n", dsv4GetMoeAvgK(), (gDsv4MoeTopP >= 0.9999f && gDsv4MoeModeDesc[0] == 'p' && gDsv4MoeModeDesc[1] == 'f') ? "off(pf-only)" : gDsv4MoeModeDesc);
+            if (gDsv4MoeTopP < 0.9999f) dsv4PrintMoeLayerStats("DECODE");
             if (executor != nullptr) executor->printStepTimes(reqForwards);
             nnDumpSyncProfile("DECODE", reqForwards);
             fflush(stdout);

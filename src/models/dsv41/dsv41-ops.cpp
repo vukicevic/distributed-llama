@@ -1120,16 +1120,51 @@ static void dsv4MoeGateForward_F32_F32_F32(NnUint nThreads, NnUint threadIndex, 
             selVal[j] = s;
             pos[j] = i;
         }
-        float sum = 0.0f;
-        for (NnUint j = 0u; j < cfg->k; j++) {
-            indexes[b * cfg->k + j] = (float)pos[j];
-            sum += probs[pos[j]];
+        float fullSum = 0.0f;
+        for (NnUint j = 0u; j < cfg->k; j++) fullSum += probs[pos[j]];
+
+        NnUint kept = cfg->k;
+        float keptSum = fullSum;
+        const float topP = gDsv4MoeTopP;
+        const bool isMainMoe = (cfg->nLayers > 0u && cfg->k >= 6u);
+        const NnUint ep = gDsv4MoeEdgeProtect;
+        const bool isEdgeProtected = isMainMoe && ep > 0u && cfg->nLayers > 2u * ep &&
+            (cfg->layerIdx < ep || cfg->layerIdx >= cfg->nLayers - ep);
+        if (isMainMoe && !isEdgeProtected && topP < 0.9999f) {
+            // Sort top-k by raw affinity probs descending so pruning always drops the lowest-weight tail
+            for (NnUint j = 1u; j < cfg->k; j++) {
+                const NnUint kp = pos[j];
+                const float kv = probs[kp];
+                NnUint m = j;
+                while (m > 0u && probs[pos[m - 1u]] < kv) {
+                    pos[m] = pos[m - 1u];
+                    m--;
+                }
+                pos[m] = kp;
+            }
+            const NnUint minK = std::max<NnUint>(1u, std::min<NnUint>(gDsv4MoeMinK, cfg->k));
+            const float target = topP * fullSum;
+            kept = 0u;
+            keptSum = 0.0f;
+            while (kept < cfg->k) {
+                keptSum += probs[pos[kept]];
+                kept++;
+                if (kept >= minK && keptSum >= target) break;
+            }
         }
+        if (isMainMoe) dsv4RecordMoeKept(cfg->layerIdx, kept);
+
         const float scale = (cfg->normWeights && cfg->k > 1u)
-            ? (cfg->routedScale / (sum + cfg->normEps))
+            ? (cfg->routedScale / (keptSum + cfg->normEps))
             : cfg->routedScale;
-        for (NnUint j = 0u; j < cfg->k; j++)
+        for (NnUint j = 0u; j < kept; j++) {
+            indexes[b * cfg->k + j] = (float)pos[j];
             *(float *)context->output[j * context->outputSize.y + b] = probs[pos[j]] * scale;
+        }
+        for (NnUint j = kept; j < cfg->k; j++) {
+            indexes[b * cfg->k + j] = -1.0f;
+            *(float *)context->output[j * context->outputSize.y + b] = 0.0f;
+        }
     }
 }
 
@@ -2318,6 +2353,7 @@ static bool dsv4FusedW13ClampQ80(NnCpuOpContext *contexts, NnUint nThreads, NnUi
         items.clear();
         for (NnUint y = 0u; y < batchSize; y++) {
             for (NnUint e = 0u; e < nActiveOr1; e++) {
+                if (m1->nActiveExperts > 0u && activeIdx[y * m1->nActiveExperts + e] < 0.0f) continue;
                 const NnUint ex = (m1->nActiveExperts == 0u) ? 0u : (NnUint)activeIdx[y * m1->nActiveExperts + e];
                 const NnUint inZ = (cw1.inputSize.z == 1u) ? 0u : e;
                 items.push_back(Item{
@@ -2415,7 +2451,16 @@ static bool dsv4FusedW13ClampQ80(NnCpuOpContext *contexts, NnUint nThreads, NnUi
     }
 
     // batchSize == 1 fast path
-    const NnUint totalUnits = nActiveOr1 * nBlocksOut;
+    NnUint validSlots[32];
+    NnUint nValid = 0u;
+    if (m1->nActiveExperts == 0u) {
+        validSlots[nValid++] = 0u;
+    } else {
+        for (NnUint e = 0u; e < nActiveOr1 && nValid < 32u; e++) {
+            if (activeIdx[e] >= 0.0f) validSlots[nValid++] = e;
+        }
+    }
+    const NnUint totalUnits = nValid * nBlocksOut;
     SPLIT_THREADS(uStart, uEnd, totalUnits, nThreads, threadIndex);
     if (uStart >= uEnd) return true;
 
@@ -2438,7 +2483,7 @@ static bool dsv4FusedW13ClampQ80(NnCpuOpContext *contexts, NnUint nThreads, NnUi
         else if (wt == F_Q40) xb[j] = nnQ80BlockSum8_avx2(&x0[j]);
     }
     for (NnUint u = uStart; u < uEnd; u++) {
-        const NnUint e = u / nBlocksOut;
+        const NnUint e = validSlots[u / nBlocksOut];
         const NnUint blkOut = u % nBlocksOut;
         const NnUint ex = (m1->nActiveExperts == 0u) ? 0u : (NnUint)activeIdx[e];
         const NnUint inZ = (cw1.inputSize.z == 1u) ? 0u : e;
@@ -3468,6 +3513,7 @@ static bool dsv4FusedFfnW2CastRange(NnCpuOpContext *contexts, NnUint nThreads, N
         moeXb.resize((NnSize)nMoeRows * nbMoe);
     for (NnUint y = 0u; y < batchSize; y++) {
         for (NnUint e = 0u; e < nActive; e++) {
+            if (activeIdx[y * nActive + e] < 0.0f) continue;
             const NnUint idx = y * nActive + e;
             const NnBlockQ80 *x0 = (const NnBlockQ80 *)cm.input[e * cm.inputSize.y + y];
             float *xd = moeXd.data() + (NnSize)idx * nbMoe;
@@ -3509,6 +3555,7 @@ static bool dsv4FusedFfnW2CastRange(NnCpuOpContext *contexts, NnUint nThreads, N
         if (exTmp.size() < chunkLen) exTmp.resize(chunkLen);
         float *tmp0 = exTmp.data();
         for (NnUint e = 0u; e < nActive; e++) {
+            if (activeIdx[e] < 0.0f) continue;
             const NnUint ex = (NnUint)activeIdx[e];
             const float w = (scales != nullptr) ? scales[e * csum.nBatches] : 1.0f;
             const NnBlockQ80 *mx = (const NnBlockQ80 *)cm.input[e * cm.inputSize.y];
@@ -3540,6 +3587,7 @@ static bool dsv4FusedFfnW2CastRange(NnCpuOpContext *contexts, NnUint nThreads, N
         for (NnUint m = 0u; m < M; m++) {
             const NnUint y = b0 + m;
             for (NnUint e = 0u; e < nActive; e++) {
+                if (activeIdx[y * nActive + e] < 0.0f) continue;
                 const NnUint ex = (NnUint)activeIdx[y * nActive + e];
                 const float w = (scales != nullptr) ? scales[e * csum.nBatches + y] : 1.0f;
                 items.push_back(MoeItem{

@@ -1,3 +1,4 @@
+#include <sys/stat.h>
 #include <cstdlib>
 #include "app.hpp"
 #include <cassert>
@@ -274,14 +275,162 @@ void RootLlmInference::setToken(NnUint batchIndex, NnUint token) {
         controlPacket.tokens[batchIndex] = token;
 }
 
+struct Dsv4MoePiState {
+    bool prefillOnly = false;
+    bool piEnabled = false;
+    float targetK = 6.0f;
+    float kp = 0.20f;
+    float ki = 0.06f;
+    float baseP = 0.85f;
+    float integral = 0.0f;
+    float curTopP = 1.0f;
+    NnUint minK = 6u;
+    NnUint edgeProtect = 0u;
+    time_t lastMtime = 0;
+    long lastMtimeNs = 0;
+};
+static Dsv4MoePiState gMoePi;
+
+static void formatMoeDesc() {
+    const char *pf = gMoePi.prefillOnly ? "pf+" : "";
+    if (gMoePi.piEnabled) {
+        std::snprintf(gDsv4MoeModeDesc, sizeof(gDsv4MoeModeDesc),
+            "%spi(T=%.2f p=%.3f minK=%u ep=%u)", pf, gMoePi.targetK, gMoePi.curTopP, gMoePi.minK, gMoePi.edgeProtect);
+    } else if (gMoePi.curTopP >= 0.9999f) {
+        std::snprintf(gDsv4MoeModeDesc, sizeof(gDsv4MoeModeDesc), "off");
+    } else if (gMoePi.curTopP <= 0.0001f) {
+        std::snprintf(gDsv4MoeModeDesc, sizeof(gDsv4MoeModeDesc),
+            "%sfixedK=%u(ep=%u)", pf, gMoePi.minK, gMoePi.edgeProtect);
+    } else {
+        std::snprintf(gDsv4MoeModeDesc, sizeof(gDsv4MoeModeDesc),
+            "%stopP=%.3f(minK=%u ep=%u)", pf, gMoePi.curTopP, gMoePi.minK, gMoePi.edgeProtect);
+    }
+}
+
+static void refreshMoeTopP(float &outTopP, NnUint &outMinK, NnUint &outEdgeProtect) {
+    static auto lastCheck = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+    const auto now = std::chrono::steady_clock::now();
+    if (std::chrono::duration_cast<std::chrono::milliseconds>(now - lastCheck).count() >= 200) {
+        lastCheck = now;
+        const char *path = std::getenv("DLLAMA_MOE_TOPP_FILE");
+        if (path == nullptr || path[0] == 0) path = "/tmp/moe_topp.txt";
+        struct stat st{};
+        if (stat(path, &st) == 0) {
+            if (st.st_mtime != gMoePi.lastMtime || st.st_mtim.tv_nsec != gMoePi.lastMtimeNs) {
+                gMoePi.lastMtime = st.st_mtime;
+                gMoePi.lastMtimeNs = st.st_mtim.tv_nsec;
+                FILE *f = std::fopen(path, "r");
+                if (f != nullptr) {
+                    char line[256] = {};
+                    if (std::fgets(line, sizeof(line), f) != nullptr) {
+                        const char *p = line;
+                        while (*p == ' ' || *p == '\t') p++;
+                        bool pfOnly = false;
+                        if ((p[0] == 'p' || p[0] == 'P') && (p[1] == 'f' || p[1] == 'F') && (p[2] == ' ' || p[2] == '\t')) {
+                            pfOnly = true;
+                            p += 3;
+                            while (*p == ' ' || *p == '\t') p++;
+                        }
+                        if ((p[0] == 'p' || p[0] == 'P') && (p[1] == 'i' || p[1] == 'I') && (p[2] == ' ' || p[2] == '\t')) {
+                            float tk = 4.5f, kp = 0.20f, ki = 0.06f;
+                            unsigned int mk = 3u, ep = 0u;
+                            int n = std::sscanf(p + 2, "%f %u %u %f %f", &tk, &mk, &ep, &kp, &ki);
+                            if (n >= 1) {
+                                if (tk < 1.0f) tk = 1.0f;
+                                if (tk > 6.0f) tk = 6.0f;
+                                if (mk < 1u) mk = 1u;
+                                if (mk > 6u) mk = 6u;
+                                if (ep > 16u) ep = 16u;
+                                gMoePi.prefillOnly = pfOnly;
+                                gMoePi.piEnabled = (tk < 5.99f);
+                                gMoePi.targetK = tk;
+                                gMoePi.minK = mk;
+                                gMoePi.edgeProtect = ep;
+                                gMoePi.kp = kp;
+                                gMoePi.ki = ki;
+                                gMoePi.integral = 0.0f;
+                                gMoePi.baseP = std::max(0.30f, std::min(0.96f, 0.50f + 0.50f * (tk / 6.0f)));
+                                gMoePi.curTopP = gMoePi.piEnabled ? gMoePi.baseP : 1.0f;
+                            }
+                        } else {
+                            float tp = 1.0f;
+                            unsigned int mk = 4u, ep = 0u;
+                            int n = std::sscanf(p, "%f %u %u", &tp, &mk, &ep);
+                            if (n >= 1) {
+                                if (tp < 0.0f) tp = 0.0f;
+                                if (tp > 1.0f) tp = 1.0f;
+                                if (n == 1) mk = (tp >= 0.9999f) ? 6u : 4u;
+                                if (mk < 1u) mk = 1u;
+                                if (mk > 6u) mk = 6u;
+                                if (ep > 16u) ep = 16u;
+                                gMoePi.prefillOnly = pfOnly;
+                                gMoePi.piEnabled = false;
+                                gMoePi.curTopP = tp;
+                                gMoePi.minK = mk;
+                                gMoePi.edgeProtect = ep;
+                            }
+                        }
+                    }
+                    std::fclose(f);
+                    formatMoeDesc();
+                }
+            }
+        } else {
+            gMoePi.prefillOnly = false;
+            gMoePi.piEnabled = false;
+            gMoePi.curTopP = 1.0f;
+            gMoePi.minK = 6u;
+            gMoePi.edgeProtect = 0u;
+            gMoePi.lastMtime = 0;
+            gMoePi.lastMtimeNs = 0;
+            formatMoeDesc();
+        }
+    }
+    outTopP = gMoePi.curTopP;
+    outMinK = gMoePi.minK;
+    outEdgeProtect = gMoePi.edgeProtect;
+}
+
+static void updateMoePiAfterForward(unsigned long long prevSum, unsigned long long prevCnt) {
+    if (!gMoePi.piEnabled) return;
+    unsigned long long curSum = 0u, curCnt = 0u;
+    dsv4GetMoeRawStats(&curSum, &curCnt);
+    if (curCnt <= prevCnt) return;
+    const double stepAvgK = (double)(curSum - prevSum) / (double)(curCnt - prevCnt);
+    const float err = (gMoePi.targetK - (float)stepAvgK) / 6.0f;
+    const float candInt = gMoePi.integral + gMoePi.ki * err;
+    const float rawP = gMoePi.baseP + gMoePi.kp * err + candInt;
+    if ((rawP >= 0.05f && rawP <= 0.9998f) ||
+        (rawP < 0.05f && err > 0.0f) ||
+        (rawP > 0.9998f && err < 0.0f)) {
+        gMoePi.integral = std::max(-0.90f, std::min(0.50f, candInt));
+    }
+    gMoePi.curTopP = std::max(0.05f, std::min(0.9998f, gMoePi.baseP + gMoePi.kp * err + gMoePi.integral));
+    formatMoeDesc();
+}
+
 void RootLlmInference::forward() {
     gDsv4TreeCommitBranch = controlPacket.treeCommitBranch;
     gDsv4TreeCommitPos = controlPacket.treeCommitPos;
     gDsv4TreeCommitToken = controlPacket.treeCommitToken;
+    refreshMoeTopP(controlPacket.moeTopP, controlPacket.moeMinK, controlPacket.moeEdgeProtect);
+    const bool moeActive = (!gMoePi.prefillOnly || moeInPrefill);
+    if (!moeActive) {
+        controlPacket.moeTopP = 1.0f;
+        controlPacket.moeMinK = 6u;
+        controlPacket.moeEdgeProtect = 0u;
+    }
+    gDsv4MoeTopP = controlPacket.moeTopP;
+    gDsv4MoeMinK = controlPacket.moeMinK;
+    gDsv4MoeEdgeProtect = controlPacket.moeEdgeProtect;
+    unsigned long long prevSum = 0u, prevCnt = 0u;
+    const bool runPi = (moeActive && gMoePi.piEnabled && controlPacket.program == 0u);
+    if (runPi) dsv4GetMoeRawStats(&prevSum, &prevCnt);
     if (network != nullptr)
         network->writeAll(&controlPacket, sizeof(LlmControlPacket));
     executor->forward(controlPacket.program);
     if (controlPacket.program == 0u) {
+        if (runPi) updateMoePiAfterForward(prevSum, prevCnt);
         controlPacket.treeCommitBranch = 0u;
         gDsv4TreeCommitBranch = 0u;
     }
@@ -321,6 +470,9 @@ bool WorkerLlmInference::tryReadControlPacket() {
     gDsv4TreeCommitBranch = controlPacket.treeCommitBranch;
     gDsv4TreeCommitPos = controlPacket.treeCommitPos;
     gDsv4TreeCommitToken = controlPacket.treeCommitToken;
+    gDsv4MoeTopP = controlPacket.moeTopP;
+    gDsv4MoeMinK = controlPacket.moeMinK;
+    gDsv4MoeEdgeProtect = controlPacket.moeEdgeProtect;
     for (NnUint i = 0; i < controlPacket.batchSize; i++) {
         positionPipe[i] = (controlPacket.treeMode != 0u && i >= 1u)
             ? (float)(controlPacket.position + 1u)

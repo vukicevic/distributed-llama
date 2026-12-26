@@ -1,3 +1,4 @@
+#include <atomic>
 #ifdef _WIN32
     #define _USE_MATH_DEFINES
 #endif
@@ -459,5 +460,61 @@ void fullfillRopeCache(const NnRopeOpConfig *config, float *cache) {
 }
 
 NnUint gDsv4TreeCommitBranch = 0u;
+float gDsv4MoeTopP = 1.0f;
+NnUint gDsv4MoeMinK = 6u;
+NnUint gDsv4MoeEdgeProtect = 0u;
+char gDsv4MoeModeDesc[96] = "off";
+static constexpr NnUint DSV4_MAX_MOE_LAYERS = 64u;
+static std::atomic<unsigned long long> gDsv4MoeKeptSum(0u);
+static std::atomic<unsigned long long> gDsv4MoeTokenCnt(0u);
+static std::atomic<unsigned long long> gDsv4MoeLayerKept[DSV4_MAX_MOE_LAYERS];
+static std::atomic<unsigned long long> gDsv4MoeLayerCnt[DSV4_MAX_MOE_LAYERS];
+void dsv4ResetMoeStats() {
+    gDsv4MoeKeptSum.store(0u, std::memory_order_relaxed);
+    gDsv4MoeTokenCnt.store(0u, std::memory_order_relaxed);
+    for (NnUint l = 0u; l < DSV4_MAX_MOE_LAYERS; l++) {
+        gDsv4MoeLayerKept[l].store(0u, std::memory_order_relaxed);
+        gDsv4MoeLayerCnt[l].store(0u, std::memory_order_relaxed);
+    }
+}
+void dsv4RecordMoeKept(NnUint layerIdx, NnUint kept) {
+    gDsv4MoeKeptSum.fetch_add((unsigned long long)kept, std::memory_order_relaxed);
+    gDsv4MoeTokenCnt.fetch_add(1u, std::memory_order_relaxed);
+    if (layerIdx < DSV4_MAX_MOE_LAYERS) {
+        gDsv4MoeLayerKept[layerIdx].fetch_add((unsigned long long)kept, std::memory_order_relaxed);
+        gDsv4MoeLayerCnt[layerIdx].fetch_add(1u, std::memory_order_relaxed);
+    }
+}
+void dsv4GetMoeRawStats(unsigned long long *outSum, unsigned long long *outCnt) {
+    if (outSum != nullptr) *outSum = gDsv4MoeKeptSum.load(std::memory_order_relaxed);
+    if (outCnt != nullptr) *outCnt = gDsv4MoeTokenCnt.load(std::memory_order_relaxed);
+}
+double dsv4GetMoeAvgK(unsigned long long *outTokens) {
+    const unsigned long long cnt = gDsv4MoeTokenCnt.load(std::memory_order_relaxed);
+    if (outTokens != nullptr) *outTokens = cnt;
+    return cnt > 0u ? ((double)gDsv4MoeKeptSum.load(std::memory_order_relaxed) / (double)cnt) : 0.0;
+}
+void dsv4PrintMoeLayerStats(const char *tag) {
+    NnUint maxL = 0u;
+    for (NnUint l = 0u; l < DSV4_MAX_MOE_LAYERS; l++) {
+        if (gDsv4MoeLayerCnt[l].load(std::memory_order_relaxed) > 0u) maxL = l + 1u;
+    }
+    if (maxL == 0u) return;
+    double earlySum = 0.0, midSum = 0.0, lateSum = 0.0;
+    NnUint earlyN = 0u, midN = 0u, lateN = 0u;
+    printf("   [MOE_LAYERS %s]", tag);
+    for (NnUint l = 0u; l < maxL; l++) {
+        const unsigned long long c = gDsv4MoeLayerCnt[l].load(std::memory_order_relaxed);
+        const double ak = c > 0u ? ((double)gDsv4MoeLayerKept[l].load(std::memory_order_relaxed) / (double)c) : 0.0;
+        if (l < 4u) { earlySum += ak; earlyN++; }
+        else if (maxL >= 8u && l >= maxL - 4u) { lateSum += ak; lateN++; }
+        else { midSum += ak; midN++; }
+        printf(" %.2f", ak);
+    }
+    printf(" | early=%.2f mid=%.2f late=%.2f\n",
+        earlyN ? earlySum / earlyN : 0.0,
+        midN ? midSum / midN : 0.0,
+        lateN ? lateSum / lateN : 0.0);
+}
 NnUint gDsv4TreeCommitPos = 0u;
 NnUint gDsv4TreeCommitToken = 0u;

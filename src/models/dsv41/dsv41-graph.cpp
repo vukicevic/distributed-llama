@@ -917,7 +917,7 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
             // Router (Q80x8 repacked AVX2 MultiPre when DLLAMA_ROUTER_Q80=1, else F32)
             ff.addOp(OP_MATMUL, "block_moe_gate", il, routerQ80 ? BUF(curQBuf) : BUF(curBuf), BUF(moeLogitsBuf), g.moeGateSize, plainMatmul);
             ff.addOp(OP_DSV4_MOE_GATE, "block_moe_bias", il, BUF(moeLogitsBuf), BUF(moeWeightBuf),
-                g.moeBiasSize, NnDsv4MoeGateOpConfig{ h->nActiveExperts, moeIdxBuf, 1u, h->routedScale, h->normEpsilon });
+                g.moeBiasSize, NnDsv4MoeGateOpConfig{ h->nActiveExperts, moeIdxBuf, 1u, h->routedScale, h->normEpsilon, il, h->nLayers });
 
             // Routed experts (MXFP4) — executor fuses [w1, w3, SWIGLU_CLAMP_Q80] into 1 L1-hot pass!
             const NnMatmulOpConfig moeMatmul{ h->nExperts, h->nActiveExperts, moeIdxBuf, BATCH_MODE_ALL };
@@ -1082,7 +1082,7 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
 
                 dFf.addOp(OP_MATMUL, "dspark_moe_gate", dl, dRouterQ80 ? BUF(curQBuf) : BUF(curBuf), BUF(dsparkMoeLogitsBuf), g.dsparkMoeGateSize, plainMatmul);
                 dFf.addOp(OP_DSV4_MOE_GATE, "dspark_moe_bias", dl, BUF(dsparkMoeLogitsBuf), BUF(dsparkMoeWeightBuf),
-                    g.dsparkMoeBiasSize, NnDsv4MoeGateOpConfig{ h->dsparkNActiveExperts, dsparkMoeIdxBuf, 1u, h->dsparkRoutedScale, h->normEpsilon });
+                    g.dsparkMoeBiasSize, NnDsv4MoeGateOpConfig{ h->dsparkNActiveExperts, dsparkMoeIdxBuf, 1u, h->dsparkRoutedScale, h->normEpsilon, ~0u, 0u });
 
                 const NnMatmulOpConfig dMoeMatmul{ h->dsparkNExperts, h->dsparkNActiveExperts, dsparkMoeIdxBuf, BATCH_MODE_ALL };
                 dFf.addOp(OP_MATMUL, "dspark_moe_w1", dl, BUF(curQBuf), BUF(dsparkMoeDBuf),

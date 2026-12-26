@@ -596,6 +596,8 @@ typedef struct {
     NnUint normWeights;        // 1
     float routedScale;         // 1.5
     float normEps;             // 1e-20
+    NnUint layerIdx;           // 0..nLayers-1 for main MoE, ~0u for DSpark
+    NnUint nLayers;            // >0 for main MoE, 0 for DSpark/test
 } NnDsv4MoeGateOpConfig;
 
 typedef struct {
@@ -767,6 +769,15 @@ NnUint splitColMatmulWeight(NnColMatmulSlice *slice, NnUint nodeIndex, NnByte *w
 void fullfillRopeCache(const NnRopeOpConfig *config, float *cache);
 
 extern NnUint gDsv4TreeCommitBranch;
+extern float gDsv4MoeTopP;
+extern NnUint gDsv4MoeMinK;
+extern NnUint gDsv4MoeEdgeProtect;
+extern char gDsv4MoeModeDesc[96];
+void dsv4ResetMoeStats();
+void dsv4RecordMoeKept(NnUint layerIdx, NnUint kept);
+void dsv4GetMoeRawStats(unsigned long long *outSum, unsigned long long *outCnt);
+double dsv4GetMoeAvgK(unsigned long long *outTokens = nullptr);
+void dsv4PrintMoeLayerStats(const char *tag);
 extern NnUint gDsv4TreeCommitPos;
 extern NnUint gDsv4TreeCommitToken;
 
