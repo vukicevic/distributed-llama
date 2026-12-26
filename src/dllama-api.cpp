@@ -712,28 +712,16 @@ static void server(AppInferenceContext *context) {
     MetricsCollector metrics(context->args, context->header, context->network, &drafter);
     ApiServer api(context->inference, context->tokenizer, context->sampler, context->args, context->header, &eosDetector, &templateGenerator, &drafter, &metrics, context->executor, context->network);
 
+    const char *webDashEnv = std::getenv("DLLAMA_WEB_DASHBOARD");
+    const bool enableWebDash = (webDashEnv != nullptr && webDashEnv[0] == '1');
     if (strcmp(context->args->host, "0.0.0.0") == 0 ||
         strcmp(context->args->host, "127.0.0.1") == 0) {
         printf("Server URL: http://localhost:%d/v1/\n", context->args->port);
-        printf("Dashboard:  http://localhost:%d/dashboard\n", context->args->port);
+        if (enableWebDash)
+            printf("Dashboard:  http://localhost:%d/dashboard\n", context->args->port);
     }
 
     std::vector<Route> routes = {
-        {
-            "/",
-            HttpMethod::METHOD_GET,
-            [](HttpRequest &req) { req.writeHtml(DASHBOARD_HTML); }
-        },
-        {
-            "/dashboard",
-            HttpMethod::METHOD_GET,
-            [](HttpRequest &req) { req.writeHtml(DASHBOARD_HTML); }
-        },
-        {
-            "/api/metrics",
-            HttpMethod::METHOD_GET,
-            [&metrics](HttpRequest &req) { req.writeJson(metrics.toJson()); }
-        },
         {
             "/metrics",
             HttpMethod::METHOD_GET,
@@ -758,6 +746,12 @@ static void server(AppInferenceContext *context) {
             std::bind(&handleModelsRequest, std::placeholders::_1, context->args->modelPath)
         }
     };
+
+    if (enableWebDash) {
+        routes.push_back({"/", HttpMethod::METHOD_GET, [](HttpRequest &req) { req.writeHtml(DASHBOARD_HTML); }});
+        routes.push_back({"/dashboard", HttpMethod::METHOD_GET, [](HttpRequest &req) { req.writeHtml(DASHBOARD_HTML); }});
+        routes.push_back({"/api/metrics", HttpMethod::METHOD_GET, [&metrics](HttpRequest &req) { req.writeJson(metrics.toJson()); }});
+    }
 
     HttpServer server(context->args->host, context->args->port, routes);
     server.run();

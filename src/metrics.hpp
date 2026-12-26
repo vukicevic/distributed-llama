@@ -169,9 +169,15 @@ private:
     double lastDecodeTps;
     double emaDecodeTps;
     double livePrefillTps;
+    double lastPrefillTps;
     double lastTtftMs;
     double avgComputeMs;
     double avgSyncMs;
+    double avgDraftMs;
+    double emaTokPerFwd;
+    double lastTokPerFwd;
+    double totalDecodeSec;
+    double totalPrefillSec;
     double liveNetMBs;
     double liveNetKbPerFwd;
 
@@ -212,7 +218,9 @@ public:
     MetricsCollector(AppCliArgs *args, LlmHeader *header, NnNetwork *network, SpecDrafter *drafter)
         : startTime(std::chrono::steady_clock::now()),
           state("idle"), liveDecodeTps(0.0), lastDecodeTps(0.0), emaDecodeTps(0.0), livePrefillTps(0.0),
-          lastTtftMs(0.0), avgComputeMs(0.0), avgSyncMs(0.0), liveNetMBs(0.0), liveNetKbPerFwd(0.0),
+          lastPrefillTps(0.0), lastTtftMs(0.0), avgComputeMs(0.0), avgSyncMs(0.0), avgDraftMs(0.0),
+          emaTokPerFwd(0.0), lastTokPerFwd(0.0), totalDecodeSec(0.0), totalPrefillSec(0.0),
+          liveNetMBs(0.0), liveNetKbPerFwd(0.0),
           totalRequests(0), totalPromptTokens(0), totalCachedTokens(0), totalGenTokens(0),
           totalForwards(0), totalDrafted(0), totalAccepted(0), totalDraftSteps(0),
           totalDraftMs(0.0), peakDecodeTps(0.0), cacheHits(0), ctxPos(0) {
@@ -256,8 +264,11 @@ public:
         state = "decoding";
         ctxPos = newPos;
         lastTtftMs = prefillMs;
-        if (promptTok > 0u && prefillMs > 0.01)
+        if (promptTok > 0u && prefillMs > 0.01) {
             livePrefillTps = (double)promptTok / (prefillMs / 1000.0);
+            lastPrefillTps = livePrefillTps;
+            totalPrefillSec += prefillMs / 1000.0;
+        }
         totalPromptTokens += promptTok;
     }
 
@@ -275,6 +286,9 @@ public:
         if (tps > peakDecodeTps && s.emitted >= 2u) peakDecodeTps = tps;
         avgComputeMs = (avgComputeMs <= 0.01) ? s.computeMs : (0.85 * avgComputeMs + 0.15 * s.computeMs);
         avgSyncMs = (avgSyncMs <= 0.01) ? s.syncMs : (0.85 * avgSyncMs + 0.15 * s.syncMs);
+        avgDraftMs = (avgDraftMs <= 0.01) ? s.draftMs : (0.85 * avgDraftMs + 0.15 * s.draftMs);
+        emaTokPerFwd = (emaTokPerFwd <= 0.01) ? (double)s.emitted : (0.80 * emaTokPerFwd + 0.20 * (double)s.emitted);
+        if (totalMs > 0.01) totalDecodeSec += totalMs / 1000.0;
         liveNetMBs = netMBs;
         liveNetKbPerFwd = totalBytes / 1024.0;
 
@@ -298,9 +312,11 @@ public:
         std::lock_guard<std::mutex> g(mtx);
         state = "idle";
         liveDecodeTps = 0.0;
+        emaDecodeTps = 0.0;
         liveNetMBs = 0.0;
         livePrefillTps = 0.0;
         if (decodeTps > 0.01) lastDecodeTps = decodeTps;
+        if (reqForwards > 0u && outTok > 0u) lastTokPerFwd = (double)outTok / (double)reqForwards;
         ctxPos = finalPos;
         totalRequests++;
         if (decodeTps > peakDecodeTps && outTok >= 8u) peakDecodeTps = decodeTps;
@@ -418,21 +434,44 @@ public:
     std::string toPrometheus() {
         std::lock_guard<std::mutex> g(mtx);
         std::ostringstream o;
-        o << "# HELP dllama_decode_tokens_per_second Live decode throughput\n"
+        const int stateCode = (state == "decoding") ? 2 : ((state == "prefill") ? 1 : 0);
+        const double curTokPerFwd = (stateCode == 2 && emaTokPerFwd > 0.01) ? emaTokPerFwd : lastTokPerFwd;
+        o << "# HELP dllama_state Current server phase (0=idle, 1=prefill, 2=decoding)\n"
+          << "# TYPE dllama_state gauge\n"
+          << "dllama_state " << stateCode << "\n"
+          << "# HELP dllama_decode_tokens_per_second Instant per-step live decode throughput (0 when idle)\n"
           << "# TYPE dllama_decode_tokens_per_second gauge\n"
           << "dllama_decode_tokens_per_second " << liveDecodeTps << "\n"
-          << "# HELP dllama_prefill_tokens_per_second Last prefill throughput\n"
+          << "# HELP dllama_decode_ema_tokens_per_second EMA-smoothed live decode throughput (0 when idle)\n"
+          << "# TYPE dllama_decode_ema_tokens_per_second gauge\n"
+          << "dllama_decode_ema_tokens_per_second " << emaDecodeTps << "\n"
+          << "# HELP dllama_last_decode_tokens_per_second Average decode throughput of last completed request\n"
+          << "# TYPE dllama_last_decode_tokens_per_second gauge\n"
+          << "dllama_last_decode_tokens_per_second " << lastDecodeTps << "\n"
+          << "# HELP dllama_peak_decode_tokens_per_second Session peak decode throughput\n"
+          << "# TYPE dllama_peak_decode_tokens_per_second gauge\n"
+          << "dllama_peak_decode_tokens_per_second " << peakDecodeTps << "\n"
+          << "# HELP dllama_prefill_tokens_per_second Active prefill throughput (0 when idle)\n"
           << "# TYPE dllama_prefill_tokens_per_second gauge\n"
           << "dllama_prefill_tokens_per_second " << livePrefillTps << "\n"
+          << "# HELP dllama_last_prefill_tokens_per_second Throughput of last prefill phase\n"
+          << "# TYPE dllama_last_prefill_tokens_per_second gauge\n"
+          << "dllama_last_prefill_tokens_per_second " << lastPrefillTps << "\n"
           << "# HELP dllama_ttft_milliseconds Last time-to-first-token in ms\n"
           << "# TYPE dllama_ttft_milliseconds gauge\n"
           << "dllama_ttft_milliseconds " << lastTtftMs << "\n"
-          << "# HELP dllama_compute_ms Average compute time per forward in ms\n"
+          << "# HELP dllama_compute_ms Average verify compute time per forward in ms\n"
           << "# TYPE dllama_compute_ms gauge\n"
           << "dllama_compute_ms " << avgComputeMs << "\n"
           << "# HELP dllama_sync_ms Average 10GbE sync time per forward in ms\n"
           << "# TYPE dllama_sync_ms gauge\n"
           << "dllama_sync_ms " << avgSyncMs << "\n"
+          << "# HELP dllama_draft_ms Average DSpark 3L draft time per speculative cycle in ms\n"
+          << "# TYPE dllama_draft_ms gauge\n"
+          << "dllama_draft_ms " << avgDraftMs << "\n"
+          << "# HELP dllama_tok_per_forward Active/last tokens emitted per verification forward\n"
+          << "# TYPE dllama_tok_per_forward gauge\n"
+          << "dllama_tok_per_forward " << curTokPerFwd << "\n"
           << "# HELP dllama_context_tokens Active KV context tokens\n"
           << "# TYPE dllama_context_tokens gauge\n"
           << "dllama_context_tokens " << ctxPos << "\n"
@@ -450,7 +489,22 @@ public:
           << "dllama_generated_tokens_total " << totalGenTokens << "\n"
           << "# HELP dllama_prompt_tokens_total Total evaluated prompt tokens\n"
           << "# TYPE dllama_prompt_tokens_total counter\n"
-          << "dllama_prompt_tokens_total " << totalPromptTokens << "\n";
+          << "dllama_prompt_tokens_total " << totalPromptTokens << "\n"
+          << "# HELP dllama_forwards_total Total decode verification forward passes\n"
+          << "# TYPE dllama_forwards_total counter\n"
+          << "dllama_forwards_total " << totalForwards << "\n"
+          << "# HELP dllama_decode_seconds_total Cumulative active decode wall time in seconds\n"
+          << "# TYPE dllama_decode_seconds_total counter\n"
+          << "dllama_decode_seconds_total " << totalDecodeSec << "\n"
+          << "# HELP dllama_prefill_seconds_total Cumulative active prefill wall time in seconds\n"
+          << "# TYPE dllama_prefill_seconds_total counter\n"
+          << "dllama_prefill_seconds_total " << totalPrefillSec << "\n"
+          << "# HELP dllama_kv_cache_hits_total Total KV prefix cache hits\n"
+          << "# TYPE dllama_kv_cache_hits_total counter\n"
+          << "dllama_kv_cache_hits_total " << cacheHits << "\n"
+          << "# HELP dllama_kv_cached_tokens_total Total prompt tokens served from KV prefix cache\n"
+          << "# TYPE dllama_kv_cached_tokens_total counter\n"
+          << "dllama_kv_cached_tokens_total " << totalCachedTokens << "\n";
         return o.str();
     }
 };
