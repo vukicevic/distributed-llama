@@ -1667,6 +1667,275 @@ void nnSetXdpOverride(int mode) {
     gXdpOverride.store(mode, std::memory_order_release);
 }
 
+static std::atomic<unsigned long long> gEchoResetGen(1ull);
+void nnResetEchoError() {
+    gEchoResetGen.fetch_add(1ull, std::memory_order_release);
+}
+
+#if defined(__AVX2__) && defined(__F16C__)
+// Orthogonal 32-point Fast Walsh-Hadamard Transform across 4 YMM registers (v0..v3 = x[0..31]).
+// Self-inverse up to factor 32: FWHT32(FWHT32(x)) == 32 * x.
+static inline void fwht32_avx2(__m256 &v0, __m256 &v1, __m256 &v2, __m256 &v3) {
+    __m256 t0 = _mm256_add_ps(v0, v2);
+    __m256 t2 = _mm256_sub_ps(v0, v2);
+    __m256 t1 = _mm256_add_ps(v1, v3);
+    __m256 t3 = _mm256_sub_ps(v1, v3);
+    v0 = _mm256_add_ps(t0, t1);
+    v1 = _mm256_sub_ps(t0, t1);
+    v2 = _mm256_add_ps(t2, t3);
+    v3 = _mm256_sub_ps(t2, t3);
+    auto inner8 = [](__m256 &v) {
+        __m256 sw = _mm256_permute2f128_ps(v, v, 0x01);
+        v = _mm256_blend_ps(_mm256_add_ps(v, sw), _mm256_sub_ps(sw, v), 0xF0);
+        sw = _mm256_shuffle_ps(v, v, _MM_SHUFFLE(1, 0, 3, 2));
+        v = _mm256_blend_ps(_mm256_add_ps(v, sw), _mm256_sub_ps(sw, v), 0xCC);
+        sw = _mm256_shuffle_ps(v, v, _MM_SHUFFLE(2, 3, 0, 1));
+        v = _mm256_blend_ps(_mm256_add_ps(v, sw), _mm256_sub_ps(sw, v), 0xAA);
+    };
+    inner8(v0); inner8(v1); inner8(v2); inner8(v3);
+}
+
+static inline void packF32ToQ80_avx2(NnBlockQ80 *dst, __m256 v0, __m256 v1, __m256 v2, __m256 v3) {
+    const __m256 absMask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+    const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    const __m256 maxAbs = _mm256_max_ps(
+        _mm256_max_ps(_mm256_and_ps(v0, absMask), _mm256_and_ps(v1, absMask)),
+        _mm256_max_ps(_mm256_and_ps(v2, absMask), _mm256_and_ps(v3, absMask)));
+    __m128 m128 = _mm_max_ps(_mm256_extractf128_ps(maxAbs, 1), _mm256_castps256_ps128(maxAbs));
+    m128 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
+    m128 = _mm_max_ss(m128, _mm_shuffle_ps(m128, m128, _MM_SHUFFLE(1, 1, 1, 1)));
+    const float amax = _mm_cvtss_f32(m128);
+    const float d = amax / 127.0f;
+    const float id = (d != 0.0f) ? 1.0f / d : 0.0f;
+    dst->d = CONVERT_F32_TO_F16(d);
+    const __m256 idv = _mm256_set1_ps(id);
+    const __m256i i0 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v0, idv), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+    const __m256i i1 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v1, idv), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+    const __m256i i2 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v2, idv), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+    const __m256i i3 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v3, idv), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+    const __m256i p01 = _mm256_packs_epi32(i0, i1);
+    const __m256i p23 = _mm256_packs_epi32(i2, i3);
+    _mm256_storeu_si256((__m256i *)dst->qs, _mm256_permutevar8x32_epi32(_mm256_packs_epi16(p01, p23), perm));
+}
+
+static inline void unpackQ40ToF32_avx2(const NnBlockQ40 *src, __m256 &v0, __m256 &v1, __m256 &v2, __m256 &v3) {
+    const __m256 d = _mm256_set1_ps(CONVERT_F16_TO_F32(src->d));
+    const __m128i bytes = _mm_loadu_si128((const __m128i *)src->qs);
+    const __m128i mask0f = _mm_set1_epi8(0x0F);
+    const __m128i bias8 = _mm_set1_epi8(8);
+    const __m128i lo = _mm_sub_epi8(_mm_and_si128(bytes, mask0f), bias8);
+    const __m128i hi = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(bytes, 4), mask0f), bias8);
+    v0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo)), d);
+    v1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo, 8))), d);
+    v2 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi)), d);
+    v3 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi, 8))), d);
+}
+
+static inline void packF32ToQ40_avx2(NnBlockQ40 *dst, __m256 v0, __m256 v1, __m256 v2, __m256 v3, float *echoErr) {
+    const __m256 absMask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+    const __m256 maxAbs = _mm256_max_ps(
+        _mm256_max_ps(_mm256_and_ps(v0, absMask), _mm256_and_ps(v1, absMask)),
+        _mm256_max_ps(_mm256_and_ps(v2, absMask), _mm256_and_ps(v3, absMask)));
+    __m128 m128 = _mm_max_ps(_mm256_extractf128_ps(maxAbs, 1), _mm256_castps256_ps128(maxAbs));
+    m128 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
+    m128 = _mm_max_ss(m128, _mm_shuffle_ps(m128, m128, _MM_SHUFFLE(1, 1, 1, 1)));
+    const float amax = _mm_cvtss_f32(m128);
+    const float d = amax / 7.0f;
+    const float id = (d != 0.0f) ? 1.0f / d : 0.0f;
+    dst->d = CONVERT_F32_TO_F16(d);
+    const float dEff = CONVERT_F16_TO_F32(dst->d);
+    const __m256 idv = _mm256_set1_ps(id);
+    const __m256 loClamp = _mm256_set1_ps(-7.0f);
+    const __m256 hiClamp = _mm256_set1_ps(7.0f);
+    const __m256 q0f = _mm256_min_ps(hiClamp, _mm256_max_ps(loClamp, _mm256_round_ps(_mm256_mul_ps(v0, idv), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC)));
+    const __m256 q1f = _mm256_min_ps(hiClamp, _mm256_max_ps(loClamp, _mm256_round_ps(_mm256_mul_ps(v1, idv), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC)));
+    const __m256 q2f = _mm256_min_ps(hiClamp, _mm256_max_ps(loClamp, _mm256_round_ps(_mm256_mul_ps(v2, idv), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC)));
+    const __m256 q3f = _mm256_min_ps(hiClamp, _mm256_max_ps(loClamp, _mm256_round_ps(_mm256_mul_ps(v3, idv), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC)));
+    if (echoErr != nullptr) {
+        const __m256 dv = _mm256_set1_ps(dEff);
+        _mm256_storeu_ps(echoErr + 0, _mm256_fnmadd_ps(q0f, dv, v0));
+        _mm256_storeu_ps(echoErr + 8, _mm256_fnmadd_ps(q1f, dv, v1));
+        _mm256_storeu_ps(echoErr + 16, _mm256_fnmadd_ps(q2f, dv, v2));
+        _mm256_storeu_ps(echoErr + 24, _mm256_fnmadd_ps(q3f, dv, v3));
+    }
+    const __m256i bias = _mm256_set1_epi32(8);
+    const __m256i i0 = _mm256_add_epi32(_mm256_cvtps_epi32(q0f), bias);
+    const __m256i i1 = _mm256_add_epi32(_mm256_cvtps_epi32(q1f), bias);
+    const __m256i i2 = _mm256_add_epi32(_mm256_cvtps_epi32(q2f), bias);
+    const __m256i i3 = _mm256_add_epi32(_mm256_cvtps_epi32(q3f), bias);
+    const __m256i lo16 = _mm256_permute4x64_epi64(_mm256_packs_epi32(i0, i1), 0xD8);
+    const __m256i hi16 = _mm256_permute4x64_epi64(_mm256_packs_epi32(i2, i3), 0xD8);
+    const __m256i u8all = _mm256_packus_epi16(lo16, hi16);
+    const __m128i loBytes = _mm_unpacklo_epi64(_mm256_castsi256_si128(u8all), _mm256_extracti128_si256(u8all, 1));
+    const __m128i hiBytes = _mm_unpackhi_epi64(_mm256_castsi256_si128(u8all), _mm256_extracti128_si256(u8all, 1));
+    const __m128i packed = _mm_or_si128(loBytes, _mm_slli_epi16(hiBytes, 4));
+    _mm_storeu_si128((__m128i *)dst->qs, packed);
+}
+#else
+static inline void fwht32_scalar(float v[32]) {
+    for (int len = 1; len < 32; len <<= 1) {
+        for (int i = 0; i < 32; i += (len << 1)) {
+            for (int j = 0; j < len; j++) {
+                float a = v[i + j], b = v[i + j + len];
+                v[i + j] = a + b;
+                v[i + j + len] = a - b;
+            }
+        }
+    }
+}
+static inline void unpackQ40ToF32_scalar(const NnBlockQ40 *src, float v[32]) {
+    const float d = CONVERT_F16_TO_F32(src->d);
+    for (int k = 0; k < 16; k++) {
+        v[k] = (float)((int)(src->qs[k] & 0x0Fu) - 8) * d;
+        v[k + 16] = (float)((int)(src->qs[k] >> 4) - 8) * d;
+    }
+}
+static inline void packF32ToQ40_scalar(NnBlockQ40 *dst, const float v[32], float *echoErr) {
+    float amax = 0.0f;
+    for (int k = 0; k < 32; k++) { float av = v[k] < 0.0f ? -v[k] : v[k]; if (av > amax) amax = av; }
+    const float d = amax / 7.0f;
+    const float id = (d != 0.0f) ? 1.0f / d : 0.0f;
+    dst->d = CONVERT_F32_TO_F16(d);
+    const float dEff = CONVERT_F16_TO_F32(dst->d);
+    int q[32];
+    for (int k = 0; k < 32; k++) {
+        int qi = (int)std::round(v[k] * id);
+        if (qi > 7) qi = 7; else if (qi < -7) qi = -7;
+        q[k] = qi;
+        if (echoErr != nullptr) echoErr[k] = v[k] - (float)qi * dEff;
+    }
+    for (int k = 0; k < 16; k++)
+        dst->qs[k] = (std::uint8_t)(((q[k] + 8) & 0x0F) | (((q[k + 16] + 8) & 0x0F) << 4));
+}
+static inline void packF32ToQ80_scalar(NnBlockQ80 *dst, const float v[32]) {
+    float amax = 0.0f;
+    for (int k = 0; k < 32; k++) { float av = v[k] < 0.0f ? -v[k] : v[k]; if (av > amax) amax = av; }
+    const float d = amax / 127.0f;
+    const float id = (d != 0.0f) ? 1.0f / d : 0.0f;
+    dst->d = CONVERT_F32_TO_F16(d);
+    for (int k = 0; k < 32; k++) {
+        int qi = (int)std::round(v[k] * id);
+        if (qi > 127) qi = 127; else if (qi < -127) qi = -127;
+        dst->qs[k] = (std::int8_t)qi;
+    }
+}
+#endif
+
+static inline void q80AddToQ40Fwht(NnBlockQ40 *dst, const NnBlockQ80 *a, const NnBlockQ80 *b, float *echoErr, NnUint nBlocks) {
+#if defined(__AVX2__) && defined(__F16C__)
+    for (NnUint i = 0u; i < nBlocks; i++) {
+        const __m256 da = _mm256_set1_ps(CONVERT_F16_TO_F32(a[i].d));
+        const __m256 db = _mm256_set1_ps(CONVERT_F16_TO_F32(b[i].d));
+        const __m128i aLo = _mm_loadu_si128((const __m128i *)a[i].qs);
+        const __m128i aHi = _mm_loadu_si128((const __m128i *)(a[i].qs + 16));
+        const __m128i bLo = _mm_loadu_si128((const __m128i *)b[i].qs);
+        const __m128i bHi = _mm_loadu_si128((const __m128i *)(b[i].qs + 16));
+        __m256 v0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(bLo)), db,
+            _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(aLo)), da));
+        __m256 v1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(bLo, 8))), db,
+            _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(aLo, 8))), da));
+        __m256 v2 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(bHi)), db,
+            _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(aHi)), da));
+        __m256 v3 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(bHi, 8))), db,
+            _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(aHi, 8))), da));
+        fwht32_avx2(v0, v1, v2, v3);
+        float *errPtr = (echoErr != nullptr) ? (echoErr + (NnSize)i * 32u) : nullptr;
+        if (errPtr != nullptr) {
+            v0 = _mm256_add_ps(v0, _mm256_loadu_ps(errPtr + 0));
+            v1 = _mm256_add_ps(v1, _mm256_loadu_ps(errPtr + 8));
+            v2 = _mm256_add_ps(v2, _mm256_loadu_ps(errPtr + 16));
+            v3 = _mm256_add_ps(v3, _mm256_loadu_ps(errPtr + 24));
+        }
+        packF32ToQ40_avx2(&dst[i], v0, v1, v2, v3, errPtr);
+    }
+#else
+    for (NnUint i = 0u; i < nBlocks; i++) {
+        const float da = CONVERT_F16_TO_F32(a[i].d);
+        const float db = CONVERT_F16_TO_F32(b[i].d);
+        float v[32];
+        for (int k = 0; k < 32; k++) v[k] = (float)a[i].qs[k] * da + (float)b[i].qs[k] * db;
+        fwht32_scalar(v);
+        float *errPtr = (echoErr != nullptr) ? (echoErr + (NnSize)i * 32u) : nullptr;
+        if (errPtr != nullptr) for (int k = 0; k < 32; k++) v[k] += errPtr[k];
+        packF32ToQ40_scalar(&dst[i], v, errPtr);
+    }
+#endif
+}
+
+static inline void q40AddBlocks(NnBlockQ40 *dst, const NnBlockQ40 *a, const NnBlockQ40 *b, NnUint nBlocks) {
+#if defined(__AVX2__) && defined(__F16C__)
+    for (NnUint i = 0u; i < nBlocks; i++) {
+        __m256 a0, a1, a2, a3, b0, b1, b2, b3;
+        unpackQ40ToF32_avx2(&a[i], a0, a1, a2, a3);
+        unpackQ40ToF32_avx2(&b[i], b0, b1, b2, b3);
+        packF32ToQ40_avx2(&dst[i], _mm256_add_ps(a0, b0), _mm256_add_ps(a1, b1),
+            _mm256_add_ps(a2, b2), _mm256_add_ps(a3, b3), nullptr);
+    }
+#else
+    for (NnUint i = 0u; i < nBlocks; i++) {
+        float va[32], vb[32];
+        unpackQ40ToF32_scalar(&a[i], va);
+        unpackQ40ToF32_scalar(&b[i], vb);
+        for (int k = 0; k < 32; k++) va[k] += vb[k];
+        packF32ToQ40_scalar(&dst[i], va, nullptr);
+    }
+#endif
+}
+
+static inline void q40InvFwhtToQ80(NnBlockQ80 *dst, const NnBlockQ40 *src, NnUint nBlocks) {
+#if defined(__AVX2__) && defined(__F16C__)
+    const __m256 inv32 = _mm256_set1_ps(1.0f / 32.0f);
+    for (NnUint i = 0u; i < nBlocks; i++) {
+        __m256 v0, v1, v2, v3;
+        unpackQ40ToF32_avx2(&src[i], v0, v1, v2, v3);
+        fwht32_avx2(v0, v1, v2, v3);
+        packF32ToQ80_avx2(&dst[i], _mm256_mul_ps(v0, inv32), _mm256_mul_ps(v1, inv32),
+            _mm256_mul_ps(v2, inv32), _mm256_mul_ps(v3, inv32));
+    }
+#else
+    for (NnUint i = 0u; i < nBlocks; i++) {
+        float v[32];
+        unpackQ40ToF32_scalar(&src[i], v);
+        fwht32_scalar(v);
+        for (int k = 0; k < 32; k++) v[k] *= (1.0f / 32.0f);
+        packF32ToQ80_scalar(&dst[i], v);
+    }
+#endif
+}
+
+static inline void q40AddNInvFwhtToQ80(NnBlockQ80 *dst, const NnBlockQ40 *const *srcs, NnUint nHosts, NnUint nBlocks) {
+#if defined(__AVX2__) && defined(__F16C__)
+    const __m256 inv32 = _mm256_set1_ps(1.0f / 32.0f);
+    for (NnUint i = 0u; i < nBlocks; i++) {
+        __m256 v0, v1, v2, v3;
+        unpackQ40ToF32_avx2(&srcs[0][i], v0, v1, v2, v3);
+        for (NnUint h = 1u; h < nHosts; h++) {
+            __m256 h0, h1, h2, h3;
+            unpackQ40ToF32_avx2(&srcs[h][i], h0, h1, h2, h3);
+            v0 = _mm256_add_ps(v0, h0);
+            v1 = _mm256_add_ps(v1, h1);
+            v2 = _mm256_add_ps(v2, h2);
+            v3 = _mm256_add_ps(v3, h3);
+        }
+        fwht32_avx2(v0, v1, v2, v3);
+        packF32ToQ80_avx2(&dst[i], _mm256_mul_ps(v0, inv32), _mm256_mul_ps(v1, inv32),
+            _mm256_mul_ps(v2, inv32), _mm256_mul_ps(v3, inv32));
+    }
+#else
+    for (NnUint i = 0u; i < nBlocks; i++) {
+        float v[32], vh[32];
+        unpackQ40ToF32_scalar(&srcs[0][i], v);
+        for (NnUint h = 1u; h < nHosts; h++) {
+            unpackQ40ToF32_scalar(&srcs[h][i], vh);
+            for (int k = 0; k < 32; k++) v[k] += vh[k];
+        }
+        fwht32_scalar(v);
+        for (int k = 0; k < 32; k++) v[k] *= (1.0f / 32.0f);
+        packF32ToQ80_scalar(&dst[i], v);
+    }
+#endif
+}
+
 static int getAllReduceMode(NnUint batchSize, NnUint nHosts, NnUint totalBlk) {
     if (nHosts < 4u || (nHosts & (nHosts - 1u)) != 0u || nHosts > 16u || totalBlk < nHosts)
         return 0;
@@ -1820,6 +2089,17 @@ void NnNetwork::syncNodeSlicesPairedReduceSub(NnUint nodeIndex, NnUint nNodes, N
     const NnUint nActive = std::min(nThreads, std::max(nRemote, 1u));
     if (threadIndex >= nActive) return;
 
+    static const NnUint envSyncQ4Default = []() -> NnUint {
+        const char *v = std::getenv("DLLAMA_SYNC_Q4");
+        return (v != nullptr && v[0] != 0) ? (NnUint)std::atoi(v) : 0u;
+    }();
+    const NnUint q4Mode = do4to1 ? (gNnSyncQ4Mode > 0u ? gNnSyncQ4Mode : envSyncQ4Default) : 0u;
+    const bool useQ4Wire = (q4Mode >= 1u);
+    const NnUint totalBlk = batchSize * blockCount;
+    const NnSize subQ4Bytes = (NnSize)blockCount * sizeof(NnBlockQ40);
+    const NnSize msgQ4Bytes = (NnSize)batchSize * subQ4Bytes;
+    const NnSize wireMsgBytes = useQ4Wire ? msgQ4Bytes : msgBytes;
+
     const bool prof = syncPhaseProfileEnabled();
     unsigned long long pT0 = 0, pT1 = 0, pT2 = 0;
     if (threadIndex == 0u) {
@@ -1828,12 +2108,27 @@ void NnNetwork::syncNodeSlicesPairedReduceSub(NnUint nodeIndex, NnUint nNodes, N
             pairLowRecvBuf.resize(msgBytes);
         if (pairHostBuf.size() < (NnSize)nHosts * msgBytes)
             pairHostBuf.resize((NnSize)nHosts * msgBytes);
+        if (useQ4Wire) {
+            if (pairLowQ4Buf.size() < msgQ4Bytes)
+                pairLowQ4Buf.resize(msgQ4Bytes);
+            if (pairHostQ4Buf.size() < (NnSize)nHosts * msgQ4Bytes)
+                pairHostQ4Buf.resize((NnSize)nHosts * msgQ4Bytes);
+            if (q4Mode == 2u) {
+                const NnSize needErr = (NnSize)totalBlk * 32u;
+                const unsigned long long curGen = gEchoResetGen.load(std::memory_order_acquire);
+                if (pairEchoErr.size() < needErr || pairEchoLastGen != curGen) {
+                    if (pairEchoErr.size() < needErr) pairEchoErr.resize(needErr);
+                    std::memset(pairEchoErr.data(), 0, needErr * sizeof(float));
+                    pairEchoLastGen = curGen;
+                }
+            }
+        }
         shmRead(localShm, pairLowRecvBuf.data(), msgBytes);
         if (prof) {
             pT1 = syncNowNs();
             gSyncProf.shmInNs += (pT1 - pT0);
             gSyncProf.calls++;
-            gSyncProf.totalMsgBytes += msgBytes;
+            gSyncProf.totalMsgBytes += wireMsgBytes;
         }
         if (nActive > 1u)
             pairShmReady.store(1u, std::memory_order_release);
@@ -1844,7 +2139,7 @@ void NnNetwork::syncNodeSlicesPairedReduceSub(NnUint nodeIndex, NnUint nNodes, N
 
     // Parallel Phase 1: sum local low + high slices across nActive threads
     NnByte *myHostDst = &pairHostBuf[(NnSize)pairMyHostIdx * msgBytes];
-    const NnUint totalBlk = batchSize * blockCount;
+    NnByte *myHostQ4Dst = useQ4Wire ? &pairHostQ4Buf[(NnSize)pairMyHostIdx * msgQ4Bytes] : nullptr;
     const NnUint kSlice = totalBlk / nActive;
     const NnUint kRest = totalBlk % nActive;
     const NnUint kStart = threadIndex * kSlice + (threadIndex < kRest ? threadIndex : kRest);
@@ -1855,8 +2150,14 @@ void NnNetwork::syncNodeSlicesPairedReduceSub(NnUint nodeIndex, NnUint nNodes, N
         const NnUint run = std::min(blockCount - j, kEnd - k);
         const NnBlockQ80 *srcA = (const NnBlockQ80 *)&pipe[(NnSize)b * batchBytes + (NnSize)nodeIndex * sliceBytes + subOff];
         const NnBlockQ80 *srcB = (const NnBlockQ80 *)&pairLowRecvBuf[(NnSize)b * subBytes];
-        NnBlockQ80 *dst = (NnBlockQ80 *)&myHostDst[(NnSize)b * subBytes];
-        q80AddBlocks(dst + j, srcA + j, srcB + j, run);
+        if (useQ4Wire) {
+            NnBlockQ40 *dst4 = (NnBlockQ40 *)&myHostQ4Dst[(NnSize)b * subQ4Bytes];
+            float *errBase = (q4Mode == 2u) ? (pairEchoErr.data() + ((NnSize)b * blockCount + j) * 32u) : nullptr;
+            q80AddToQ40Fwht(dst4 + j, srcA + j, srcB + j, errBase, run);
+        } else {
+            NnBlockQ80 *dst = (NnBlockQ80 *)&myHostDst[(NnSize)b * subBytes];
+            q80AddBlocks(dst + j, srcA + j, srcB + j, run);
+        }
         k += run;
     }
 
@@ -1886,19 +2187,19 @@ void NnNetwork::syncNodeSlicesPairedReduceSub(NnUint nodeIndex, NnUint nNodes, N
         return (v != nullptr && v[0] != 0) ? (NnUint)std::atoi(v) : 8u;
     }();
     const bool xdpBatchOk = (xdpOv == 1) || (xdpMaxBatch == 0u) || (batchSize <= xdpMaxBatch);
-    const bool useXdp = do4to1 && xdpActive && xdpTransport != nullptr && (xdpOv != 0) && xdpBatchOk && xdpTransport->canHandle(msgBytes);
+    const bool useXdp = do4to1 && xdpActive && xdpTransport != nullptr && (xdpOv != 0) && xdpBatchOk && xdpTransport->canHandle(wireMsgBytes);
     if (useXdp) {
         const bool stats = syncStatsEnabled();
         if (threadIndex == 0u) {
             const unsigned long long t0 = (stats || prof) ? syncNowNs() : 0u;
-            xdpTransport->exchangeAll2All(myHostDst, (uint32_t)msgBytes, xdpHostPtrs, 0);
+            xdpTransport->exchangeAll2All(useQ4Wire ? myHostQ4Dst : myHostDst, (uint32_t)wireMsgBytes, xdpHostPtrs, 0);
             const unsigned long long t1x = (stats || prof) ? syncNowNs() : 0u;
             const unsigned long long dt = t1x - t0;
             if (prof) { gSyncProf.xdpWireNs += dt; gSyncProf.xdpCalls++; pT1 = t1x; }
             for (NnUint r = 0u; r < nRemote; r++) {
                 const NnUint sock = pairRemoteSocks[r];
-                sentBytes[sock] += msgBytes;
-                recvBytes[sock] += msgBytes;
+                sentBytes[sock] += wireMsgBytes;
+                recvBytes[sock] += wireMsgBytes;
                 if (stats) {
                     gSyncWaitNs[sock] += dt;
                     gSyncCount[sock] += 1u;
@@ -1908,14 +2209,18 @@ void NnNetwork::syncNodeSlicesPairedReduceSub(NnUint nodeIndex, NnUint nNodes, N
         pairBarrier(nActive);
         if (threadIndex == 0u)
             pairPhase1Ready.store(0u, std::memory_order_relaxed);
-        const NnBlockQ80 *hostPtrs[16];
-        for (NnUint h = 0u; h < nHosts; h++)
-            hostPtrs[h] = (const NnBlockQ80 *)xdpHostPtrs[h];
         if (kEnd > kStart) {
-            const NnBlockQ80 *subPtrs[16];
-            for (NnUint h = 0u; h < nHosts; h++)
-                subPtrs[h] = hostPtrs[h] + kStart;
-            q80AddNBlocks((NnBlockQ80 *)pairLowRecvBuf.data() + kStart, subPtrs, nHosts, kEnd - kStart);
+            if (useQ4Wire) {
+                const NnBlockQ40 *subPtrs4[16];
+                for (NnUint h = 0u; h < nHosts; h++)
+                    subPtrs4[h] = (const NnBlockQ40 *)xdpHostPtrs[h] + kStart;
+                q40AddNInvFwhtToQ80((NnBlockQ80 *)pairLowRecvBuf.data() + kStart, subPtrs4, nHosts, kEnd - kStart);
+            } else {
+                const NnBlockQ80 *subPtrs[16];
+                for (NnUint h = 0u; h < nHosts; h++)
+                    subPtrs[h] = (const NnBlockQ80 *)xdpHostPtrs[h] + kStart;
+                q80AddNBlocks((NnBlockQ80 *)pairLowRecvBuf.data() + kStart, subPtrs, nHosts, kEnd - kStart);
+            }
         }
         pairBarrier(nActive);
         if (threadIndex != 0u) return;
@@ -1940,9 +2245,9 @@ void NnNetwork::syncNodeSlicesPairedReduceSub(NnUint nodeIndex, NnUint nNodes, N
     const int arMode = getAllReduceMode(batchSize, nHosts, totalBlk);
     const bool stats = syncStatsEnabled();
     if (do4to1 && (arMode == 1 || arMode == 2)) {
-        NnByte *workBuf = myHostDst;
-        NnByte *peerBuf = pairLowRecvBuf.data();
-        const NnSize blkBytes = sizeof(NnBlockQ80);
+        NnByte *workBuf = useQ4Wire ? myHostQ4Dst : myHostDst;
+        NnByte *peerBuf = useQ4Wire ? pairLowQ4Buf.data() : pairLowRecvBuf.data();
+        const NnSize blkBytes = useQ4Wire ? sizeof(NnBlockQ40) : sizeof(NnBlockQ80);
         NnUint logP = 0u;
         while ((1u << logP) < nHosts) logP++;
 
@@ -2008,16 +2313,18 @@ void NnNetwork::syncNodeSlicesPairedReduceSub(NnUint nodeIndex, NnUint nNodes, N
             for (NnUint s = 0u; s < logP; s++) {
                 const NnUint peer = pairMyHostIdx ^ (1u << s);
                 const NnUint sock = pairHostSock[peer];
-                exchangeFullDuplex(sock, workBuf, msgBytes, peerBuf, msgBytes);
+                exchangeFullDuplex(sock, workBuf, wireMsgBytes, peerBuf, wireMsgBytes);
                 pairBarrier(nActive);
                 if (s == 0u && threadIndex == 0u)
                     pairPhase1Ready.store(0u, std::memory_order_relaxed);
                 if (kEnd > kStart) {
-                    q80AddBlocks(
-                        (NnBlockQ80 *)workBuf + kStart,
-                        (const NnBlockQ80 *)workBuf + kStart,
-                        (const NnBlockQ80 *)peerBuf + kStart,
-                        kEnd - kStart);
+                    if (useQ4Wire) {
+                        q40AddBlocks((NnBlockQ40 *)workBuf + kStart, (const NnBlockQ40 *)workBuf + kStart,
+                            (const NnBlockQ40 *)peerBuf + kStart, kEnd - kStart);
+                    } else {
+                        q80AddBlocks((NnBlockQ80 *)workBuf + kStart, (const NnBlockQ80 *)workBuf + kStart,
+                            (const NnBlockQ80 *)peerBuf + kStart, kEnd - kStart);
+                    }
                 }
                 pairBarrier(nActive);
             }
@@ -2051,11 +2358,15 @@ void NnNetwork::syncNodeSlicesPairedReduceSub(NnUint nodeIndex, NnUint nNodes, N
                 const NnUint rStart = threadIndex * rSlice + (threadIndex < rRest ? threadIndex : rRest);
                 const NnUint rCnt = rSlice + (threadIndex < rRest ? 1u : 0u);
                 if (rCnt > 0u) {
-                    q80AddBlocks(
-                        (NnBlockQ80 *)workBuf + keepOff + rStart,
-                        (const NnBlockQ80 *)workBuf + keepOff + rStart,
-                        (const NnBlockQ80 *)peerBuf + rStart,
-                        rCnt);
+                    if (useQ4Wire) {
+                        q40AddBlocks((NnBlockQ40 *)workBuf + keepOff + rStart,
+                            (const NnBlockQ40 *)workBuf + keepOff + rStart,
+                            (const NnBlockQ40 *)peerBuf + rStart, rCnt);
+                    } else {
+                        q80AddBlocks((NnBlockQ80 *)workBuf + keepOff + rStart,
+                            (const NnBlockQ80 *)workBuf + keepOff + rStart,
+                            (const NnBlockQ80 *)peerBuf + rStart, rCnt);
+                    }
                 }
                 pairBarrier(nActive);
                 segS = keepS;
@@ -2078,6 +2389,13 @@ void NnNetwork::syncNodeSlicesPairedReduceSub(NnUint nodeIndex, NnUint nNodes, N
             }
         }
 
+        NnByte *finalQ8Buf = workBuf;
+        if (useQ4Wire) {
+            if (kEnd > kStart)
+                q40InvFwhtToQ80((NnBlockQ80 *)pairLowRecvBuf.data() + kStart, (const NnBlockQ40 *)workBuf + kStart, kEnd - kStart);
+            pairBarrier(nActive);
+            finalQ8Buf = pairLowRecvBuf.data();
+        }
         if (threadIndex != 0u) return;
         if (prof) {
             pT2 = syncNowNs();
@@ -2085,9 +2403,9 @@ void NnNetwork::syncNodeSlicesPairedReduceSub(NnUint nodeIndex, NnUint nNodes, N
             gSyncProf.tcpWireNs += bfWireNs;
             gSyncProf.hostRedNs += (bfTot > bfWireNs ? bfTot - bfWireNs : 0u);
         }
-        shmWrite(localShm, workBuf, msgBytes);
+        shmWrite(localShm, finalQ8Buf, msgBytes);
         for (NnUint b = 0u; b < batchSize; b++) {
-            std::memcpy(&pipe[(NnSize)b * batchBytes + subOff], &workBuf[(NnSize)b * subBytes], subBytes);
+            std::memcpy(&pipe[(NnSize)b * batchBytes + subOff], &finalQ8Buf[(NnSize)b * subBytes], subBytes);
             for (NnUint sl = 1u; sl < nNodes; sl++) {
                 NnBlockQ80 *dstZ = (NnBlockQ80 *)&pipe[(NnSize)b * batchBytes + (NnSize)sl * sliceBytes + subOff];
                 for (NnUint j = 0u; j < blockCount; j++) dstZ[j].d = 0;
@@ -2098,14 +2416,18 @@ void NnNetwork::syncNodeSlicesPairedReduceSub(NnUint nodeIndex, NnUint nNodes, N
     }
 
     // Phase 2: parallel TCP exchange across nActive NUMA-0 threads (1 socket per thread on 4 hosts!)
-    const NnByte *myHostSrc = &pairHostBuf[(NnSize)pairMyHostIdx * msgBytes];
+    if (prof && threadIndex == 0u) { gSyncProf.a2aCalls++; pT1 = syncNowNs(); }
+    const NnByte *myHostSrc = useQ4Wire ? myHostQ4Dst : &pairHostBuf[(NnSize)pairMyHostIdx * msgBytes];
     for (NnUint r = threadIndex; r < nRemote; r += nActive) {
         const NnUint sock = pairRemoteSocks[r];
         const unsigned long long t0 = stats ? syncNowNs() : 0u;
-        NnSocketIo sio{sock, myHostSrc, msgBytes};
+        NnSocketIo sio{sock, myHostSrc, wireMsgBytes};
         writeMany(1u, &sio);
         const unsigned long long t1 = stats ? syncNowNs() : 0u;
-        NnSocketIo rio{sock, &pairHostBuf[(NnSize)pairRemoteHostIdx[r] * msgBytes], msgBytes};
+        NnByte *rDst = useQ4Wire
+            ? &pairHostQ4Buf[(NnSize)pairRemoteHostIdx[r] * msgQ4Bytes]
+            : &pairHostBuf[(NnSize)pairRemoteHostIdx[r] * msgBytes];
+        NnSocketIo rio{sock, rDst, wireMsgBytes};
         readMany(1u, &rio);
         if (stats) {
             gSyncWaitNs[sock] += syncNowNs() - t0;
@@ -2128,15 +2450,23 @@ void NnNetwork::syncNodeSlicesPairedReduceSub(NnUint nodeIndex, NnUint nNodes, N
                 pairPhase3Ready.store(1u, std::memory_order_release);
             }
         }
-        const NnBlockQ80 *hostPtrs[16];
+        if (prof && threadIndex == 0u) { pT2 = syncNowNs(); gSyncProf.tcpWireNs += (pT2 - pT1); pT1 = pT2; }
         for (NnUint k = kStart; k < kEnd; ) {
             const NnUint b = k / blockCount;
             const NnUint j = k % blockCount;
             const NnUint run = std::min(blockCount - j, kEnd - k);
-            for (NnUint h = 0u; h < nHosts; h++)
-                hostPtrs[h] = (const NnBlockQ80 *)&pairHostBuf[(NnSize)h * msgBytes + (NnSize)b * subBytes] + j;
             NnBlockQ80 *dst = (NnBlockQ80 *)&pairLowRecvBuf[(NnSize)b * subBytes] + j;
-            q80AddNBlocks(dst, hostPtrs, nHosts, run);
+            if (useQ4Wire) {
+                const NnBlockQ40 *hostPtrs4[16];
+                for (NnUint h = 0u; h < nHosts; h++)
+                    hostPtrs4[h] = (const NnBlockQ40 *)&pairHostQ4Buf[(NnSize)h * msgQ4Bytes + (NnSize)b * subQ4Bytes] + j;
+                q40AddNInvFwhtToQ80(dst, hostPtrs4, nHosts, run);
+            } else {
+                const NnBlockQ80 *hostPtrs[16];
+                for (NnUint h = 0u; h < nHosts; h++)
+                    hostPtrs[h] = (const NnBlockQ80 *)&pairHostBuf[(NnSize)h * msgBytes + (NnSize)b * subBytes] + j;
+                q80AddNBlocks(dst, hostPtrs, nHosts, run);
+            }
             k += run;
         }
         if (nActive > 1u) {
@@ -2149,6 +2479,7 @@ void NnNetwork::syncNodeSlicesPairedReduceSub(NnUint nodeIndex, NnUint nNodes, N
             pairPhase3Ready.store(0u, std::memory_order_relaxed);
             pairAddDone.store(0u, std::memory_order_relaxed);
         }
+        if (prof) { pT2 = syncNowNs(); gSyncProf.hostRedNs += (pT2 - pT1); }
         shmWrite(localShm, pairLowRecvBuf.data(), msgBytes);
         for (NnUint b = 0u; b < batchSize; b++) {
             std::memcpy(&pipe[(NnSize)b * batchBytes + subOff], &pairLowRecvBuf[(NnSize)b * subBytes], subBytes);
@@ -2157,6 +2488,7 @@ void NnNetwork::syncNodeSlicesPairedReduceSub(NnUint nodeIndex, NnUint nNodes, N
                 for (NnUint j = 0u; j < blockCount; j++) dstZ[j].d = 0;
             }
         }
+        if (prof) gSyncProf.shmOutNs += (syncNowNs() - pT2);
         return;
     }
 

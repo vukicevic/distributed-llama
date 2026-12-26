@@ -114,6 +114,10 @@ public:
     const NnByte *xdpHostPtrs[16];
     std::vector<NnByte> pairLowRecvBuf;
     std::vector<NnByte> pairHostBuf;
+    std::vector<NnByte> pairHostQ4Buf;
+    std::vector<NnByte> pairLowQ4Buf;
+    std::vector<float> pairEchoErr;
+    unsigned long long pairEchoLastGen = 0ull;
     // Persistent async comm pool for split-half compute-communication overlap
     struct AsyncPairJob {
         NnUint nodeIndex;

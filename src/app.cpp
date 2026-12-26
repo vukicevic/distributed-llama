@@ -424,6 +424,38 @@ void RootLlmInference::forward() {
     gDsv4MoeMinK = controlPacket.moeMinK;
     gDsv4MoeEdgeProtect = controlPacket.moeEdgeProtect;
     gDsv4YocoSwaMinPos = controlPacket.yocoSwaMinPos;
+    {
+        auto readOptUintFile = [](const char *envName, const char *defPath, NnUint defVal) -> NnUint {
+            const char *p = std::getenv(envName);
+            if (p == nullptr || p[0] == 0) p = defPath;
+            FILE *f = std::fopen(p, "r");
+            if (f != nullptr) {
+                unsigned int v = defVal;
+                if (std::fscanf(f, "%u", &v) == 1) { std::fclose(f); return (NnUint)v; }
+                std::fclose(f);
+            }
+            return defVal;
+        };
+        static const NnUint envBudget = []() -> NnUint {
+            const char *v = std::getenv("DLLAMA_MOE_SPEC_BUDGET");
+            return (v != nullptr && v[0] != 0) ? (NnUint)std::atoi(v) : 0u;
+        }();
+        static const NnUint envDsaRef = []() -> NnUint {
+            const char *v = std::getenv("DLLAMA_DSA_REFRESH");
+            return (v != nullptr && v[0] != 0) ? std::max<NnUint>(1u, (NnUint)std::atoi(v)) : 1u;
+        }();
+        static const NnUint envSyncQ4 = []() -> NnUint {
+            const char *v = std::getenv("DLLAMA_SYNC_Q4");
+            return (v != nullptr && v[0] != 0) ? (NnUint)std::atoi(v) : 0u;
+        }();
+        controlPacket.moeSpecBudget = readOptUintFile("DLLAMA_MOE_SPEC_BUDGET_FILE", "/tmp/moe_spec_budget.txt", envBudget);
+        controlPacket.dsaRefreshInterval = std::max<NnUint>(1u, readOptUintFile("DLLAMA_DSA_REFRESH_FILE", "/tmp/dsa_refresh.txt", envDsaRef));
+        controlPacket.syncQ4Mode = readOptUintFile("DLLAMA_SYNC_Q4_FILE", "/tmp/sync_q4.txt", envSyncQ4);
+        gDsv4MoeSpecBudget = controlPacket.moeSpecBudget;
+        gDsv4DsaRefreshInterval = controlPacket.dsaRefreshInterval;
+        gNnSyncQ4Mode = controlPacket.syncQ4Mode;
+        if (gNnSyncQ4Mode == 2u) nnResetEchoError();
+    }
     unsigned long long prevSum = 0u, prevCnt = 0u;
     const bool isMainOrYoco = (controlPacket.program == 0u || controlPacket.program == LLM_PROGRAM_YOCO_PREFILL);
     const bool runPi = (moeActive && gMoePi.piEnabled && isMainOrYoco);
@@ -478,6 +510,10 @@ bool WorkerLlmInference::tryReadControlPacket() {
     gDsv4MoeMinK = controlPacket.moeMinK;
     gDsv4MoeEdgeProtect = controlPacket.moeEdgeProtect;
     gDsv4YocoSwaMinPos = controlPacket.yocoSwaMinPos;
+    gDsv4MoeSpecBudget = controlPacket.moeSpecBudget;
+    gDsv4DsaRefreshInterval = controlPacket.dsaRefreshInterval > 0u ? controlPacket.dsaRefreshInterval : 1u;
+    gNnSyncQ4Mode = controlPacket.syncQ4Mode;
+    if (gNnSyncQ4Mode == 2u) nnResetEchoError();
     for (NnUint i = 0; i < controlPacket.batchSize; i++) {
         positionPipe[i] = (controlPacket.treeMode != 0u && i >= 1u)
             ? (float)(controlPacket.position + 1u)

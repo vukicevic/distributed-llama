@@ -2,9 +2,9 @@
 set -euo pipefail
 D=/home/nenad/llm/src/distributed-llama
 BIN_DIR="$D"
-if [ -n "${DLLAMA_XDP_IFACE:-}" ] && [ "${DLLAMA_XDP_IFACE}" != "0" ] && [ -x /usr/local/bin/dllama ]; then
+export DLLAMA_XDP_IFACE="${DLLAMA_XDP_IFACE:-auto}"
+if [ "${DLLAMA_XDP_IFACE}" != "0" ] && [ -x /usr/local/bin/dllama ]; then
   BIN_DIR=/usr/local/bin
-  export DLLAMA_XDP_IFACE
   export DLLAMA_XDP_QUEUE="${DLLAMA_XDP_QUEUE:-15}"
 fi
 M=/home/nenad/llm/models
@@ -21,9 +21,13 @@ echo "8" > /tmp/suffix_max.txt
 echo "force2" > /tmp/tree_mode.txt
 echo "1.0 6" > /tmp/moe_topp.txt
 echo "140" > /tmp/yoco_keep.txt
+echo "14" > /tmp/moe_spec_budget.txt
+echo "4" > /tmp/dsa_refresh.txt
+echo "1" > /tmp/sync_q4.txt
 export DLLAMA_ENGRAM_RAM=1,4,5,1,4,5
 export DLLAMA_ROUTER_Q80=1
 export DLLAMA_DENSE_Q4=q40_wqa
+export DLLAMA_DSPARK_Q4=1
 export DLLAMA_TOPK_LOGITS=64
 export DLLAMA_HUGEPAGE_1GB=1
 export DLLAMA_KV_CACHE_SLOTS=8
@@ -32,6 +36,9 @@ export DLLAMA_DSPARK_MODEL=$M/dllama_dspark_dsv41_mxfp4_q80.m
 export DLLAMA_DSPARK_CONF_FILE=/tmp/dspark_conf.txt
 export DLLAMA_MOE_TOPP_FILE=/tmp/moe_topp.txt
 export DLLAMA_YOCO_KEEP_FILE=/tmp/yoco_keep.txt
+export DLLAMA_MOE_SPEC_BUDGET_FILE=/tmp/moe_spec_budget.txt
+export DLLAMA_DSA_REFRESH_FILE=/tmp/dsa_refresh.txt
+export DLLAMA_SYNC_Q4_FILE=/tmp/sync_q4.txt
 
 ip(){ case $1 in a) echo 10.10.0.1;; b) echo 10.10.0.2;; c) echo 10.10.0.3;; d) echo 10.10.0.4;; esac; }
 WORKERS="a:1:20 b:0:20 b:1:20 c:0:20 c:1:20 d:0:20 d:1:20"

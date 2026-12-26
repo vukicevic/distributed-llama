@@ -67,6 +67,9 @@ typedef struct {
     NnUint moeMinK;          // minimum active experts when moeTopP < 1.0
     NnUint moeEdgeProtect;   // keep first/last N layers at full K
     NnUint yocoSwaMinPos;    // min SWA position for YOCO consumer layers (0 = normal)
+    NnUint moeSpecBudget;    // MoE-Spec per-layer unique expert cap during decode verify (0 = off)
+    NnUint dsaRefreshInterval; // HKV DSA indexer working-set refresh interval (1 = exact every step)
+    NnUint syncQ4Mode;       // 0 = Q8_0 AllReduce, 1 = FWHT-32 Q4_0, 2 = Echo + FWHT-32 Q4_0
 } LlmControlPacket;
 
 class RootLlmInference {

@@ -249,6 +249,19 @@ struct Dsv41LlmGraph : public LlmGraph {
     NnRowMatmulSlice dsparkShW3Slice;
     NnColMatmulSlice dsparkShW2Slice;
     NnRowMatmulSlice dsparkMarkovW2Slice;
+    // On-the-fly Q4_0 overrides for DSpark draft model (Weights That Stay: L3-resident draft head, 100% lossless!)
+    NnFloatType dsparkDenseWt;
+    NnFloatType dsparkLogitsWt;
+    NnSize3D dsparkWqaSize;
+    NnRowMatmulSlice dsparkWqbSlice;
+    NnColMatmulSlice dsparkWobSlice;
+    NnSize dsparkWoAGroupBytes;
+    NnRowMatmulSlice dsparkFcQSlice;
+    NnRowMatmulSlice dsparkShW1QSlice;
+    NnRowMatmulSlice dsparkShW3QSlice;
+    NnColMatmulSlice dsparkShW2QSlice;
+    NnRowMatmulSlice dsparkMarkovW2QSlice;
+    NnRowMatmulSlice dsparkWclsSlice;
     // DSA graph sizes
     bool useDsa;
     NnSize3D dsaCompKvSize;

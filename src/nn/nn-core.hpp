@@ -783,6 +783,10 @@ void dsv4PrintMoeLayerStats(const char *tag);
 extern NnUint gDsv4TreeCommitPos;
 extern NnUint gDsv4TreeCommitToken;
 extern NnUint gDsv4YocoSwaMinPos;
+extern NnUint gDsv4MoeSpecBudget;    // 0 = off, >=6 = MoE-Spec per-layer active expert cap during decode verify (batch 2..8)
+extern NnUint gDsv4DsaRefreshInterval; // 1 = exact every step, >1 = HKV working-set reuse interval in decode
+extern NnUint gNnSyncQ4Mode;         // 0 = Q8_0 wire, 1 = FWHT-32 + Q4_0 wire, 2 = Echo + FWHT-32 + Q4_0 wire
+void nnResetEchoError();
 
 #define LLM_PROGRAM_YOCO_PREFILL 3u
 #define LLM_PROGRAM_KV_SLOT 0xFFFFFFFEu

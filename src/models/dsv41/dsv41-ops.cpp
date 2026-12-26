@@ -426,6 +426,7 @@ enum Dsv4KvBufKind {
     DSV4_KV_BUF_FULL_F32 = 1,   // DSA partial-group state [cap, width] F32
     DSV4_KV_BUF_LINEAR_F16 = 2, // DSA compKv / idxK [maxSlots, width] F16 (save only up to ceil(len/ratio))
     DSV4_KV_BUF_LINEAR_I32 = 3, // Engram history [seqLen] int32 (save only up to len)
+    DSV4_KV_BUF_LINEAR_Q80 = 4, // DSA Q80 idxK [maxSlots, width] Q80 (save only up to ceil(len/ratio))
 };
 
 static inline void dsv4StoreF16(NnFp16 *dst, const float *src, NnUint n) {
@@ -496,14 +497,19 @@ static void dsv4KvRegisterBuffer(Dsv4KvBufKind kind, void *ptr, NnUint maxSlots,
     gDsv4KvRegistry.push_back(Dsv4KvBufDesc{ kind, ptr, maxSlots, width, ratio });
 }
 
+static void dsv4ResetDsaRefreshCache();
+
 void dsv4ClearKvRegistry() {
     std::lock_guard<std::mutex> lk(gDsv4KvRegMu);
     gDsv4KvRegistry.clear();
     gDsv4KvSlots.clear();
+    dsv4ResetDsaRefreshCache();
 }
 
 void dsv4ExecuteKvSlotOp(NnUint saveSlot, NnUint saveLen, NnUint loadSlot, NnUint flags, NnUint snapSlot) {
     std::lock_guard<std::mutex> lk(gDsv4KvRegMu);
+    if (loadSlot != UINT_MAX || (flags & DSV4_KV_SLOT_FLAG_LOAD_SNAP) != 0u)
+        dsv4ResetDsaRefreshCache();
     const size_t nBufs = gDsv4KvRegistry.size();
     if (nBufs == 0u) return;
 
@@ -525,6 +531,10 @@ void dsv4ExecuteKvSlotOp(NnUint saveSlot, NnUint saveLen, NnUint loadSlot, NnUin
             } else if (d.kind == DSV4_KV_BUF_LINEAR_I32) {
                 const NnUint used = std::min(d.maxSlots, saveLen);
                 bytes = (NnSize)used * sizeof(std::int32_t);
+            } else if (d.kind == DSV4_KV_BUF_LINEAR_Q80) {
+                const NnUint r = d.ratio > 0u ? d.ratio : 1u;
+                const NnUint used = std::min(d.maxSlots, (saveLen + r - 1u) / r);
+                bytes = (NnSize)used * (d.width / Q80_BLOCK_SIZE) * sizeof(NnBlockQ80);
             }
             st.data[i].resize(bytes);
             if (bytes > 0u)
@@ -1089,6 +1099,112 @@ static void dsv4MoeGateForward_F32_F32_F32(NnUint nThreads, NnUint threadIndex, 
     const NnUint nExperts = context->inputSize.x;
     const float *bias = (const float *)context->weight;
     float *indexes = (float *)context->buffers[cfg->indexesBufferIndex];
+
+    // MoE-Spec (arXiv:2602.16052): Verification-time per-layer unique expert budgeting.
+    // Keeps row 0 (guaranteed next token) 100% exact (all K=6 experts), and caps the union of
+    // additional experts loaded across speculative rows 1..batchSize-1 to gDsv4MoeSpecBudget.
+    const bool isMainMoeOuter = (cfg->nLayers > 0u && cfg->k >= 6u);
+    const NnUint specBudget = gDsv4MoeSpecBudget;
+    if (isMainMoeOuter && specBudget >= cfg->k && batchSize >= 2u && batchSize <= 8u && nExperts <= 512u && cfg->k <= 16u) {
+        if (threadIndex != 0u) return;
+        NnUint bPos[8][16];
+        float bProb[8][16];
+        uint8_t active[512];
+        float aggScore[512];
+        std::memset(active, 0, nExperts);
+        std::memset(aggScore, 0, nExperts * sizeof(float));
+
+        const float rowDecays[8] = { 1.0f, 1.0f, 0.85f, 0.72f, 0.61f, 0.52f, 0.44f, 0.37f };
+        for (NnUint b = 0u; b < batchSize; b++) {
+            const float *logits = (const float *)context->input[b];
+            float probs[512];
+            float selVal[16];
+            NnUint count = 0u;
+            for (NnUint i = 0u; i < nExperts; i++) {
+                const float x = logits[i];
+                const float sp = (x > 20.0f) ? x : std::log1p(std::exp(x));
+                const float p = std::sqrt(sp);
+                probs[i] = p;
+                const float sc = p + bias[i];
+                if (count == cfg->k && !(sc > selVal[count - 1u]))
+                    continue;
+                NnUint j = (count < cfg->k) ? count++ : (cfg->k - 1u);
+                while (j > 0u && selVal[j - 1u] < sc) {
+                    selVal[j] = selVal[j - 1u];
+                    bPos[b][j] = bPos[b][j - 1u];
+                    j--;
+                }
+                selVal[j] = sc;
+                bPos[b][j] = i;
+            }
+            for (NnUint j = 0u; j < cfg->k; j++)
+                bProb[b][j] = probs[bPos[b][j]];
+            if (b == 0u) {
+                for (NnUint j = 0u; j < cfg->k; j++)
+                    active[bPos[0][j]] = 1u;
+            } else {
+                const float rw = rowDecays[b];
+                for (NnUint j = 0u; j < cfg->k; j++) {
+                    const NnUint e = bPos[b][j];
+                    if (!active[e]) aggScore[e] += rw * bProb[b][j];
+                }
+            }
+        }
+        // Select up to (specBudget - cfg->k) highest-scoring non-pinned experts
+        NnUint rem = (specBudget > cfg->k) ? (specBudget - cfg->k) : 0u;
+        while (rem > 0u) {
+            NnUint bestE = UINT_MAX;
+            float bestS = 0.0f;
+            for (NnUint e = 0u; e < nExperts; e++) {
+                if (!active[e] && aggScore[e] > bestS) {
+                    bestS = aggScore[e];
+                    bestE = e;
+                }
+            }
+            if (bestE == UINT_MAX) break;
+            active[bestE] = 1u;
+            rem--;
+        }
+        // Emit row 0 (100% exact) and budgeted speculative rows 1..batchSize-1
+        for (NnUint b = 0u; b < batchSize; b++) {
+            NnUint keptPos[16];
+            float keptProb[16];
+            NnUint kept = 0u;
+            float keptSum = 0.0f;
+            for (NnUint j = 0u; j < cfg->k; j++) {
+                const NnUint e = bPos[b][j];
+                if (b == 0u || active[e]) {
+                    keptPos[kept] = e;
+                    keptProb[kept] = bProb[b][j];
+                    keptSum += bProb[b][j];
+                    kept++;
+                }
+            }
+            if (kept == 0u) {
+                // Safety fallback: never zero out a speculative row; keep its #1 highest-affinity expert
+                NnUint bestJ = 0u;
+                for (NnUint j = 1u; j < cfg->k; j++)
+                    if (bProb[b][j] > bProb[b][bestJ]) bestJ = j;
+                keptPos[0] = bPos[b][bestJ];
+                keptProb[0] = bProb[b][bestJ];
+                keptSum = keptProb[0];
+                kept = 1u;
+            }
+            dsv4RecordMoeKept(cfg->layerIdx, kept);
+            const float scale = (cfg->normWeights && cfg->k > 1u)
+                ? (cfg->routedScale / (keptSum + cfg->normEps))
+                : cfg->routedScale;
+            for (NnUint j = 0u; j < kept; j++) {
+                indexes[b * cfg->k + j] = (float)keptPos[j];
+                *(float *)context->output[j * context->outputSize.y + b] = keptProb[j] * scale;
+            }
+            for (NnUint j = kept; j < cfg->k; j++) {
+                indexes[b * cfg->k + j] = -1.0f;
+                *(float *)context->output[j * context->outputSize.y + b] = 0.0f;
+            }
+        }
+        return;
+    }
 
     float probsStack[512];
     NnUint posStack[32];
@@ -3030,23 +3146,77 @@ static void dsv4DsaCompressForward_F32_F32_Q80(NnUint nThreads, NnUint threadInd
     }
 }
 
+static inline void dsv4QuantizeRowQ80(const float *x, NnBlockQ80 *dst, NnUint n) {
+    const NnUint nBlk = n / Q80_BLOCK_SIZE;
+#if defined(__AVX2__) && defined(__F16C__)
+    const __m256 absMask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+    const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    for (NnUint b = 0u; b < nBlk; b++) {
+        const float *xb = x + (NnSize)b * Q80_BLOCK_SIZE;
+        const __m256 v0 = _mm256_loadu_ps(xb + 0);
+        const __m256 v1 = _mm256_loadu_ps(xb + 8);
+        const __m256 v2 = _mm256_loadu_ps(xb + 16);
+        const __m256 v3 = _mm256_loadu_ps(xb + 24);
+        const __m256 m01 = _mm256_max_ps(_mm256_and_ps(v0, absMask), _mm256_and_ps(v1, absMask));
+        const __m256 m23 = _mm256_max_ps(_mm256_and_ps(v2, absMask), _mm256_and_ps(v3, absMask));
+        const __m256 maxAbs = _mm256_max_ps(m01, m23);
+        __m128 m128 = _mm_max_ps(_mm256_extractf128_ps(maxAbs, 1), _mm256_castps256_ps128(maxAbs));
+        m128 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
+        m128 = _mm_max_ss(m128, _mm_shuffle_ps(m128, m128, _MM_SHUFFLE(1, 1, 1, 1)));
+        const float amax = _mm_cvtss_f32(m128);
+        const float d = amax / 127.0f;
+        const float id = (d != 0.0f) ? 1.0f / d : 0.0f;
+        dst[b].d = CONVERT_F32_TO_F16(d);
+        const __m256 idVec = _mm256_set1_ps(id);
+        const __m256i i0 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v0, idVec), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        const __m256i i1 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v1, idVec), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        const __m256i i2 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v2, idVec), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        const __m256i i3 = _mm256_cvtps_epi32(_mm256_round_ps(_mm256_mul_ps(v3, idVec), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        const __m256i p01 = _mm256_packs_epi32(i0, i1);
+        const __m256i p23 = _mm256_packs_epi32(i2, i3);
+        _mm256_storeu_si256((__m256i *)dst[b].qs, _mm256_permutevar8x32_epi32(_mm256_packs_epi16(p01, p23), perm));
+    }
+#else
+    for (NnUint b = 0u; b < nBlk; b++) {
+        const float *xb = x + (NnSize)b * Q80_BLOCK_SIZE;
+        float amax = 0.0f;
+        for (NnUint k = 0u; k < Q80_BLOCK_SIZE; k++) {
+            float av = xb[k] < 0.0f ? -xb[k] : xb[k];
+            if (av > amax) amax = av;
+        }
+        const float d = amax / 127.0f;
+        const float id = (d != 0.0f) ? 1.0f / d : 0.0f;
+        dst[b].d = CONVERT_F32_TO_F16(d);
+        for (NnUint k = 0u; k < Q80_BLOCK_SIZE; k++) {
+            int q = (int)std::round(xb[k] * id);
+            if (q > 127) q = 127; else if (q < -127) q = -127;
+            dst[b].qs[k] = (int8_t)q;
+        }
+    }
+#endif
+}
+
 static void initDsv4DsaIndexKWriteForward(NnCpuOpContext *context) {
     const NnDsv4DsaIndexKWriteOpConfig *cfg = (const NnDsv4DsaIndexKWriteOpConfig *)context->opConfig;
     ASSERT_EQ(context->inputSize.x, cfg->indexHeadDim);
     ASSERT_EQ(context->weightSize.x, cfg->indexHeadDim);
     const NnUint ratio = cfg->compressRatio > 0u ? cfg->compressRatio : 1u;
     const NnUint maxSlots = std::max(1u, (cfg->seqLen + ratio - 1u) / ratio);
-    dsv4KvRegisterBuffer(DSV4_KV_BUF_LINEAR_F16, context->buffers[cfg->indexKCacheBufferIndex], maxSlots, cfg->indexHeadDim, ratio);
+    const bool isQ80 = (context->bufferConfigs[cfg->indexKCacheBufferIndex].size.floatType == F_Q80);
+    dsv4KvRegisterBuffer(isQ80 ? DSV4_KV_BUF_LINEAR_Q80 : DSV4_KV_BUF_LINEAR_F16,
+        context->buffers[cfg->indexKCacheBufferIndex], maxSlots, cfg->indexHeadDim, ratio);
 }
 
 struct Dsv4TreeDsaIdxSave {
     NnUint pos;
     NnUint nBranches;
     NnUint idxGroupIdx;
+    bool isQ80;
     std::vector<NnFp16> idxK[3];
-    Dsv4TreeDsaIdxSave() : pos(UINT_MAX), nBranches(0u), idxGroupIdx(UINT_MAX) {}
+    std::vector<NnBlockQ80> idxKQ80[3];
+    Dsv4TreeDsaIdxSave() : pos(UINT_MAX), nBranches(0u), idxGroupIdx(UINT_MAX), isQ80(false) {}
 };
-static std::unordered_map<const NnFp16 *, Dsv4TreeDsaIdxSave> gTreeDsaIdxSave;
+static std::unordered_map<const void *, Dsv4TreeDsaIdxSave> gTreeDsaIdxSave;
 
 static void dsv4DsaIndexKWriteForward_F32_F32_F32(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
     (void)nThreads;
@@ -3055,8 +3225,10 @@ static void dsv4DsaIndexKWriteForward_F32_F32_F32(NnUint nThreads, NnUint thread
     const float *positions = (const float *)context->pipes[cfg->positionPipeIndex];
     const float *wNorm = (const float *)context->weight;
     const float *ropeCache = (const float *)context->buffers[cfg->ropeCacheBufferIndex];
-    NnFp16 *idxKCache = (NnFp16 *)context->buffers[cfg->indexKCacheBufferIndex];
+    void *idxKCacheRaw = context->buffers[cfg->indexKCacheBufferIndex];
+    const bool isQ80 = (context->bufferConfigs[cfg->indexKCacheBufferIndex].size.floatType == F_Q80);
     const NnUint d = cfg->indexHeadDim;
+    const NnUint nBlk = d / Q80_BLOCK_SIZE;
     const NnUint ratio = cfg->compressRatio;
 
     float tmpStack[256];
@@ -3064,7 +3236,7 @@ static void dsv4DsaIndexKWriteForward_F32_F32_F32(NnUint nThreads, NnUint thread
     float *tmp = tmpStack;
     if (d > 256u) { tmpHeap.resize(d); tmp = tmpHeap.data(); }
 
-    auto computeOne = [&](NnUint pos, const float *in, NnFp16 *dst) {
+    auto computeFloat = [&](NnUint pos, const float *in) {
         const NnUint groupIdx = pos / ratio;
         const NnUint ropePos = groupIdx * ratio;
         float sumSq = 0.0f;
@@ -3073,15 +3245,20 @@ static void dsv4DsaIndexKWriteForward_F32_F32_F32(NnUint nThreads, NnUint thread
         for (NnUint i = 0u; i < d; i++) tmp[i] = in[i] * invRms * wNorm[i];
         assert(ropePos < cfg->seqLen);
         dsv4ApplyRope1(tmp, ropeCache, ropePos, cfg->rotaryDim, cfg->rotaryOffset);
-        dsv4StoreF16(dst, tmp, d);
     };
 
     if (gDsv4TreeCommitBranch > 0u) {
-        auto it = gTreeDsaIdxSave.find(idxKCache);
+        auto it = gTreeDsaIdxSave.find(idxKCacheRaw);
         if (it != gTreeDsaIdxSave.end() && it->second.pos == gDsv4TreeCommitPos && gDsv4TreeCommitBranch <= it->second.nBranches) {
             if (it->second.idxGroupIdx != UINT_MAX) {
                 const NnUint bi = gDsv4TreeCommitBranch - 1u;
-                std::memcpy(idxKCache + (NnSize)it->second.idxGroupIdx * d, it->second.idxK[bi].data(), (NnSize)d * sizeof(NnFp16));
+                if (isQ80) {
+                    NnBlockQ80 *dst = (NnBlockQ80 *)idxKCacheRaw + (NnSize)it->second.idxGroupIdx * nBlk;
+                    std::memcpy(dst, it->second.idxKQ80[bi].data(), (NnSize)nBlk * sizeof(NnBlockQ80));
+                } else {
+                    NnFp16 *dst = (NnFp16 *)idxKCacheRaw + (NnSize)it->second.idxGroupIdx * d;
+                    std::memcpy(dst, it->second.idxK[bi].data(), (NnSize)d * sizeof(NnFp16));
+                }
             }
             it->second.pos = UINT_MAX;
         }
@@ -3092,22 +3269,36 @@ static void dsv4DsaIndexKWriteForward_F32_F32_F32(NnUint nThreads, NnUint thread
         const NnUint pos = (NnUint)positions[b];
         const float *in = (const float *)context->input[b];
         if (isTree && b >= 1u) {
-            Dsv4TreeDsaIdxSave &sv = gTreeDsaIdxSave[idxKCache];
+            Dsv4TreeDsaIdxSave &sv = gTreeDsaIdxSave[idxKCacheRaw];
             if (b == 1u) {
                 sv.pos = pos;
                 sv.nBranches = 0u;
+                sv.isQ80 = isQ80;
                 sv.idxGroupIdx = ((pos + 1u) % ratio == 0u) ? (pos / ratio) : UINT_MAX;
             }
             if (b <= 3u) {
                 sv.nBranches = b;
                 if (sv.idxGroupIdx != UINT_MAX) {
-                    sv.idxK[b - 1u].resize(d);
-                    computeOne(pos, in, sv.idxK[b - 1u].data());
+                    computeFloat(pos, in);
+                    if (isQ80) {
+                        sv.idxKQ80[b - 1u].resize(nBlk);
+                        dsv4QuantizeRowQ80(tmp, sv.idxKQ80[b - 1u].data(), d);
+                    } else {
+                        sv.idxK[b - 1u].resize(d);
+                        dsv4StoreF16(sv.idxK[b - 1u].data(), tmp, d);
+                    }
                 }
             }
         } else if ((pos + 1u) % ratio == 0u) {
             const NnUint groupIdx = pos / ratio;
-            computeOne(pos, in, idxKCache + (NnSize)groupIdx * d);
+            computeFloat(pos, in);
+            if (isQ80) {
+                NnBlockQ80 *dst = (NnBlockQ80 *)idxKCacheRaw + (NnSize)groupIdx * nBlk;
+                dsv4QuantizeRowQ80(tmp, dst, d);
+            } else {
+                NnFp16 *dst = (NnFp16 *)idxKCacheRaw + (NnSize)groupIdx * d;
+                dsv4StoreF16(dst, tmp, d);
+            }
         }
     }
 }
@@ -3120,18 +3311,38 @@ static void initDsv4DsaIndexForward(NnCpuOpContext *context) {
 
 static NnSpinBarrier gDsaIdxBar;
 static std::vector<float> gDsaScores;
+static std::vector<NnBlockQ80> gDsaQ80;
+static std::vector<float> gDsaQ80Scales;
+
+// HKV-style decode working-set cache per DSA indexer op (active when gDsv4DsaRefreshInterval > 1)
+struct Dsv4DsaRefreshEntry {
+    NnUint lastPos0;
+    NnUint cachedCl;
+    NnUint stepsSinceFull;
+    std::vector<int32_t> topk;
+    std::vector<uint8_t> candMask;
+    Dsv4DsaRefreshEntry() : lastPos0(UINT_MAX), cachedCl(0u), stepsSinceFull(0u) {}
+};
+static std::unordered_map<const void *, Dsv4DsaRefreshEntry> gDsaRefreshMap;
+static std::atomic<bool> gDsaRefreshHitFlag{false};
+
+static void dsv4ResetDsaRefreshCache() {
+    gDsaRefreshMap.clear();
+}
 
 static void dsv4DsaIndexForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnUint batchSize, NnCpuOpContext *context) {
     const NnDsv4DsaIndexOpConfig *cfg = (const NnDsv4DsaIndexOpConfig *)context->opConfig;
     const float *positions = (const float *)context->pipes[cfg->positionPipeIndex];
     const float *idxWeightsAll = (const float *)context->buffers[cfg->weightsBufferIndex];
-    const NnFp16 *idxKCache = (const NnFp16 *)context->buffers[cfg->indexKCacheBufferIndex];
+    const void *idxKCacheRaw = context->buffers[cfg->indexKCacheBufferIndex];
+    const bool isQ80 = (context->bufferConfigs[cfg->indexKCacheBufferIndex].size.floatType == F_Q80);
     const float *ropeCache = (const float *)context->buffers[cfg->ropeCacheBufferIndex];
     uint8_t *candMaskAll = (cfg->candMaskBufferIndex != ~0u) ? (uint8_t *)context->buffers[cfg->candMaskBufferIndex] : nullptr;
 
     const NnUint ratio = cfg->compressRatio;
     const NnUint nH = cfg->indexNHeads;
     const NnUint hd = cfg->indexHeadDim;
+    const NnUint nBlk = hd / Q80_BLOCK_SIZE;
     const NnUint topK = cfg->topK;
     const NnUint maxCompPos = cfg->seqLen / ratio;
     const NnUint candCap = cfg->candTopKBlocks * cfg->candBlockSize;
@@ -3144,8 +3355,7 @@ static void dsv4DsaIndexForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnU
         if (cl > maxLen) maxLen = cl;
     }
 
-    // Exact fast path: when every query in the batch has compressLen <= topK (e.g. pos < 512 for r=1, pos < 1024 for r=2)
-    // AND does not exceed candidate block cap, all reachable compressed positions [0 .. cl-1] are guaranteed to be kept!
+    // Exact fast path: when every query in the batch has compressLen <= topK
     if (maxLen <= topK && (!cfg->isCandidateSource || maxLen <= candCap)) {
         if (threadIndex == 0u) {
             for (NnUint b = 0u; b < batchSize; b++) {
@@ -3160,9 +3370,55 @@ static void dsv4DsaIndexForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnU
         return;
     }
 
-    if (threadIndex == 0u && gDsaScores.size() < (NnSize)batchSize * maxLen)
-        gDsaScores.resize((NnSize)batchSize * maxLen);
-    // Apply forward RoPE to Q heads in parallel across (b * nH)
+    const bool isTree = (batchSize >= 3u && positions[1] == positions[2]);
+    const NnUint refInt = gDsv4DsaRefreshInterval;
+    if (refInt > 1u && batchSize <= 8u && !isTree) {
+        if (threadIndex == 0u) {
+            bool hit = false;
+            Dsv4DsaRefreshEntry &ce = gDsaRefreshMap[cfg];
+            const NnUint pos0 = (NnUint)positions[0];
+            if (ce.lastPos0 != UINT_MAX && pos0 > ce.lastPos0 && (pos0 - ce.lastPos0) <= 16u &&
+                ce.stepsSinceFull + 1u < refInt && ce.topk.size() == topK && ce.cachedCl <= maxLen) {
+                ce.stepsSinceFull++;
+                ce.lastPos0 = pos0;
+                for (NnUint b = 0u; b < batchSize; b++) {
+                    const NnUint cl = ((NnUint)positions[b] + 1u) / ratio;
+                    int32_t *out = (int32_t *)context->output[b];
+                    const NnUint nNew = (cl > ce.cachedCl) ? std::min<NnUint>(cl - ce.cachedCl, topK) : 0u;
+                    const NnUint keepOld = topK - nNew;
+                    for (NnUint k = 0u; k < keepOld; k++) out[k] = ce.topk[k];
+                    for (NnUint k = 0u; k < nNew; k++) out[keepOld + k] = (int32_t)(ce.cachedCl + k);
+                    std::sort(out, out + topK);
+                    if (cfg->isCandidateSource && candMaskAll != nullptr) {
+                        uint8_t *mask = candMaskAll + (NnSize)b * maxCompPos;
+                        if (ce.candMask.size() >= ce.cachedCl)
+                            std::memcpy(mask, ce.candMask.data(), ce.cachedCl);
+                        if (cl > ce.cachedCl)
+                            std::memset(mask + ce.cachedCl, 1, cl - ce.cachedCl);
+                    }
+                }
+                hit = true;
+            }
+            gDsaRefreshHitFlag.store(hit, std::memory_order_release);
+        }
+        if (nThreads > 1u) gDsaIdxBar.wait(nThreads);
+        if (gDsaRefreshHitFlag.load(std::memory_order_acquire)) return;
+    }
+
+    if (threadIndex == 0u) {
+        if (gDsaScores.size() < (NnSize)batchSize * maxLen)
+            gDsaScores.resize((NnSize)batchSize * maxLen);
+        if (isQ80) {
+            const NnSize needBlk = (NnSize)batchSize * nH * nBlk;
+            if (gDsaQ80.size() < needBlk) {
+                gDsaQ80.resize(needBlk);
+                gDsaQ80Scales.resize(needBlk);
+            }
+        }
+    }
+    if (nThreads > 1u) gDsaIdxBar.wait(nThreads);
+
+    // Apply forward RoPE to Q heads (+ quantize Q heads to Q80 if isQ80) in parallel across (b * nH)
     {
         const NnUint totalQHeads = batchSize * nH;
         SPLIT_THREADS(qhStart, qhEnd, totalQHeads, nThreads, threadIndex);
@@ -3172,22 +3428,29 @@ static void dsv4DsaIndexForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnU
             const NnUint pos = (NnUint)positions[b];
             float *qVec = (float *)context->input[b] + (NnSize)h * hd;
             dsv4ApplyRope1(qVec, ropeCache, pos, cfg->rotaryDim, cfg->rotaryOffset);
+            if (isQ80) {
+                NnBlockQ80 *dstQ = gDsaQ80.data() + (NnSize)qh * nBlk;
+                dsv4QuantizeRowQ80(qVec, dstQ, hd);
+                float *dstS = gDsaQ80Scales.data() + (NnSize)qh * nBlk;
+                for (NnUint k = 0u; k < nBlk; k++) dstS[k] = CONVERT_F16_TO_F32(dstQ[k].d);
+            }
         }
     }
     if (nThreads > 1u) gDsaIdxBar.wait(nThreads);
 
     // Score compressed positions t in parallel (split by t so each idxKCache[t] is loaded ONCE for ALL batchSize rows!)
-    // + 8-head AVX2 tiling (loads kVec ONCE per 8 Q-heads instead of 32x)!
     {
-        const bool isTree = (batchSize >= 3u && positions[1] == positions[2]);
         NnUint treeIdxGroup = UINT_MAX;
         const NnFp16 *treeIdxVec[3] = { nullptr, nullptr, nullptr };
+        const NnBlockQ80 *treeIdxVecQ80[3] = { nullptr, nullptr, nullptr };
         if (isTree) {
-            auto it = gTreeDsaIdxSave.find(idxKCache);
+            auto it = gTreeDsaIdxSave.find(idxKCacheRaw);
             if (it != gTreeDsaIdxSave.end() && it->second.pos == (NnUint)positions[1] && it->second.idxGroupIdx != UINT_MAX) {
                 treeIdxGroup = it->second.idxGroupIdx;
-                for (NnUint k = 0u; k < 3u && k < it->second.nBranches; k++)
-                    treeIdxVec[k] = it->second.idxK[k].data();
+                for (NnUint k = 0u; k < 3u && k < it->second.nBranches; k++) {
+                    if (isQ80) treeIdxVecQ80[k] = it->second.idxKQ80[k].data();
+                    else treeIdxVec[k] = it->second.idxK[k].data();
+                }
             }
         }
         NnUint bLens[64];
@@ -3195,63 +3458,131 @@ static void dsv4DsaIndexForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnU
             bLens[b] = ((NnUint)positions[b] + 1u) / ratio;
 
         SPLIT_THREADS(tStart, tEnd, maxLen, nThreads, threadIndex);
-        for (NnUint t = tStart; t < tEnd; t++) {
-            const NnFp16 *kBase = idxKCache + (NnSize)t * hd;
-            for (NnUint b = 0u; b < batchSize; b++) {
-                const NnUint cl = (b < 64u) ? bLens[b] : (((NnUint)positions[b] + 1u) / ratio);
-                if (t >= cl || (cfg->usesCandidates && candMaskAll != nullptr && candMaskAll[(NnSize)b * maxCompPos + t] == 0u)) {
-                    gDsaScores[(NnSize)b * maxLen + t] = -1e30f;
-                    continue;
-                }
-                const float *qBase = (const float *)context->input[b];
-                const float *wRow = idxWeightsAll + (NnSize)b * nH;
-                const NnFp16 *kVec = (isTree && b >= 1u && b <= 3u && t == treeIdxGroup && treeIdxVec[b - 1u] != nullptr)
-                    ? treeIdxVec[b - 1u]
-                    : kBase;
-                float acc = 0.0f;
-                NnUint h = 0u;
+        if (isQ80) {
+            const NnBlockQ80 *idxKQ80 = (const NnBlockQ80 *)idxKCacheRaw;
 #if defined(__AVX2__) && defined(__F16C__)
-                if (hd % 8u == 0u) {
-                    for (; h + 7u < nH; h += 8u) {
-                        __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
-                        __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
-                        __m256 a4 = _mm256_setzero_ps(), a5 = _mm256_setzero_ps();
-                        __m256 a6 = _mm256_setzero_ps(), a7 = _mm256_setzero_ps();
-                        const float *q0 = qBase + (NnSize)(h + 0u) * hd;
-                        const float *q1 = qBase + (NnSize)(h + 1u) * hd;
-                        const float *q2 = qBase + (NnSize)(h + 2u) * hd;
-                        const float *q3 = qBase + (NnSize)(h + 3u) * hd;
-                        const float *q4 = qBase + (NnSize)(h + 4u) * hd;
-                        const float *q5 = qBase + (NnSize)(h + 5u) * hd;
-                        const float *q6 = qBase + (NnSize)(h + 6u) * hd;
-                        const float *q7 = qBase + (NnSize)(h + 7u) * hd;
-                        for (NnUint d = 0u; d < hd; d += 8u) {
-                            const __m256 kv = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(kVec + d)));
-                            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(q0 + d), kv, a0);
-                            a1 = _mm256_fmadd_ps(_mm256_loadu_ps(q1 + d), kv, a1);
-                            a2 = _mm256_fmadd_ps(_mm256_loadu_ps(q2 + d), kv, a2);
-                            a3 = _mm256_fmadd_ps(_mm256_loadu_ps(q3 + d), kv, a3);
-                            a4 = _mm256_fmadd_ps(_mm256_loadu_ps(q4 + d), kv, a4);
-                            a5 = _mm256_fmadd_ps(_mm256_loadu_ps(q5 + d), kv, a5);
-                            a6 = _mm256_fmadd_ps(_mm256_loadu_ps(q6 + d), kv, a6);
-                            a7 = _mm256_fmadd_ps(_mm256_loadu_ps(q7 + d), kv, a7);
-                        }
-                        const float d0 = horizontalSum_avx2(a0); if (d0 > 0.0f) acc += d0 * wRow[h + 0u];
-                        const float d1 = horizontalSum_avx2(a1); if (d1 > 0.0f) acc += d1 * wRow[h + 1u];
-                        const float d2 = horizontalSum_avx2(a2); if (d2 > 0.0f) acc += d2 * wRow[h + 2u];
-                        const float d3 = horizontalSum_avx2(a3); if (d3 > 0.0f) acc += d3 * wRow[h + 3u];
-                        const float d4 = horizontalSum_avx2(a4); if (d4 > 0.0f) acc += d4 * wRow[h + 4u];
-                        const float d5 = horizontalSum_avx2(a5); if (d5 > 0.0f) acc += d5 * wRow[h + 5u];
-                        const float d6 = horizontalSum_avx2(a6); if (d6 > 0.0f) acc += d6 * wRow[h + 6u];
-                        const float d7 = horizontalSum_avx2(a7); if (d7 > 0.0f) acc += d7 * wRow[h + 7u];
+            const __m256i ones16 = _mm256_set1_epi16(1);
+#endif
+            for (NnUint t = tStart; t < tEnd; t++) {
+                const NnBlockQ80 *kBase = idxKQ80 + (NnSize)t * nBlk;
+#if defined(__AVX2__) && defined(__F16C__)
+                __m256i kqBase[8], kabsBase[8];
+                float kdBase[8];
+                const bool fastUnroll = (nBlk <= 8u);
+                if (fastUnroll) {
+                    for (NnUint blk = 0u; blk < nBlk; blk++) {
+                        kqBase[blk] = _mm256_loadu_si256((const __m256i *)kBase[blk].qs);
+                        kabsBase[blk] = _mm256_abs_epi8(kqBase[blk]);
+                        kdBase[blk] = CONVERT_F16_TO_F32(kBase[blk].d);
                     }
                 }
 #endif
-                for (; h < nH; h++) {
-                    const float dot = dsv4DotF32F16(qBase + (NnSize)h * hd, kVec, hd);
-                    if (dot > 0.0f) acc += dot * wRow[h];
+                for (NnUint b = 0u; b < batchSize; b++) {
+                    const NnUint cl = (b < 64u) ? bLens[b] : (((NnUint)positions[b] + 1u) / ratio);
+                    if (t >= cl || (cfg->usesCandidates && candMaskAll != nullptr && candMaskAll[(NnSize)b * maxCompPos + t] == 0u)) {
+                        gDsaScores[(NnSize)b * maxLen + t] = -1e30f;
+                        continue;
+                    }
+                    const float *wRow = idxWeightsAll + (NnSize)b * nH;
+                    const bool useTreeK = (isTree && b >= 1u && b <= 3u && t == treeIdxGroup && treeIdxVecQ80[b - 1u] != nullptr);
+                    const NnBlockQ80 *kVec = useTreeK ? treeIdxVecQ80[b - 1u] : kBase;
+                    const NnBlockQ80 *qRowBlk = gDsaQ80.data() + (NnSize)b * nH * nBlk;
+                    const float *qRowSc = gDsaQ80Scales.data() + (NnSize)b * nH * nBlk;
+                    float acc = 0.0f;
+#if defined(__AVX2__) && defined(__F16C__)
+                    if (fastUnroll && !useTreeK) {
+                        for (NnUint h = 0u; h < nH; h++) {
+                            const NnBlockQ80 *qH = qRowBlk + (NnSize)h * nBlk;
+                            const float *qS = qRowSc + (NnSize)h * nBlk;
+                            __m256 accV = _mm256_setzero_ps();
+                            for (NnUint blk = 0u; blk < nBlk; blk++) {
+                                const __m256i qv = _mm256_loadu_si256((const __m256i *)qH[blk].qs);
+                                const __m256i p16 = _mm256_maddubs_epi16(kabsBase[blk], _mm256_sign_epi8(qv, kqBase[blk]));
+                                const __m256i p32 = _mm256_madd_epi16(p16, ones16);
+                                accV = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32), _mm256_set1_ps(kdBase[blk] * qS[blk]), accV);
+                            }
+                            const float dot = horizontalSum_avx2(accV);
+                            if (dot > 0.0f) acc += dot * wRow[h];
+                        }
+                    } else
+#endif
+                    {
+                        for (NnUint h = 0u; h < nH; h++) {
+                            const NnBlockQ80 *qH = qRowBlk + (NnSize)h * nBlk;
+                            const float *qS = qRowSc + (NnSize)h * nBlk;
+                            float dot = 0.0f;
+                            for (NnUint blk = 0u; blk < nBlk; blk++) {
+                                int sumI = 0;
+                                for (NnUint j = 0u; j < Q80_BLOCK_SIZE; j++)
+                                    sumI += (int)qH[blk].qs[j] * (int)kVec[blk].qs[j];
+                                dot += (float)sumI * (CONVERT_F16_TO_F32(kVec[blk].d) * qS[blk]);
+                            }
+                            if (dot > 0.0f) acc += dot * wRow[h];
+                        }
+                    }
+                    gDsaScores[(NnSize)b * maxLen + t] = acc * wScale;
                 }
-                gDsaScores[(NnSize)b * maxLen + t] = acc * wScale;
+            }
+        } else {
+            const NnFp16 *idxKCache = (const NnFp16 *)idxKCacheRaw;
+            for (NnUint t = tStart; t < tEnd; t++) {
+                const NnFp16 *kBase = idxKCache + (NnSize)t * hd;
+                for (NnUint b = 0u; b < batchSize; b++) {
+                    const NnUint cl = (b < 64u) ? bLens[b] : (((NnUint)positions[b] + 1u) / ratio);
+                    if (t >= cl || (cfg->usesCandidates && candMaskAll != nullptr && candMaskAll[(NnSize)b * maxCompPos + t] == 0u)) {
+                        gDsaScores[(NnSize)b * maxLen + t] = -1e30f;
+                        continue;
+                    }
+                    const float *qBase = (const float *)context->input[b];
+                    const float *wRow = idxWeightsAll + (NnSize)b * nH;
+                    const NnFp16 *kVec = (isTree && b >= 1u && b <= 3u && t == treeIdxGroup && treeIdxVec[b - 1u] != nullptr)
+                        ? treeIdxVec[b - 1u]
+                        : kBase;
+                    float acc = 0.0f;
+                    NnUint h = 0u;
+#if defined(__AVX2__) && defined(__F16C__)
+                    if (hd % 8u == 0u) {
+                        for (; h + 7u < nH; h += 8u) {
+                            __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+                            __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+                            __m256 a4 = _mm256_setzero_ps(), a5 = _mm256_setzero_ps();
+                            __m256 a6 = _mm256_setzero_ps(), a7 = _mm256_setzero_ps();
+                            const float *q0 = qBase + (NnSize)(h + 0u) * hd;
+                            const float *q1 = qBase + (NnSize)(h + 1u) * hd;
+                            const float *q2 = qBase + (NnSize)(h + 2u) * hd;
+                            const float *q3 = qBase + (NnSize)(h + 3u) * hd;
+                            const float *q4 = qBase + (NnSize)(h + 4u) * hd;
+                            const float *q5 = qBase + (NnSize)(h + 5u) * hd;
+                            const float *q6 = qBase + (NnSize)(h + 6u) * hd;
+                            const float *q7 = qBase + (NnSize)(h + 7u) * hd;
+                            for (NnUint d = 0u; d < hd; d += 8u) {
+                                const __m256 kv = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(kVec + d)));
+                                a0 = _mm256_fmadd_ps(_mm256_loadu_ps(q0 + d), kv, a0);
+                                a1 = _mm256_fmadd_ps(_mm256_loadu_ps(q1 + d), kv, a1);
+                                a2 = _mm256_fmadd_ps(_mm256_loadu_ps(q2 + d), kv, a2);
+                                a3 = _mm256_fmadd_ps(_mm256_loadu_ps(q3 + d), kv, a3);
+                                a4 = _mm256_fmadd_ps(_mm256_loadu_ps(q4 + d), kv, a4);
+                                a5 = _mm256_fmadd_ps(_mm256_loadu_ps(q5 + d), kv, a5);
+                                a6 = _mm256_fmadd_ps(_mm256_loadu_ps(q6 + d), kv, a6);
+                                a7 = _mm256_fmadd_ps(_mm256_loadu_ps(q7 + d), kv, a7);
+                            }
+                            const float d0 = horizontalSum_avx2(a0); if (d0 > 0.0f) acc += d0 * wRow[h + 0u];
+                            const float d1 = horizontalSum_avx2(a1); if (d1 > 0.0f) acc += d1 * wRow[h + 1u];
+                            const float d2 = horizontalSum_avx2(a2); if (d2 > 0.0f) acc += d2 * wRow[h + 2u];
+                            const float d3 = horizontalSum_avx2(a3); if (d3 > 0.0f) acc += d3 * wRow[h + 3u];
+                            const float d4 = horizontalSum_avx2(a4); if (d4 > 0.0f) acc += d4 * wRow[h + 4u];
+                            const float d5 = horizontalSum_avx2(a5); if (d5 > 0.0f) acc += d5 * wRow[h + 5u];
+                            const float d6 = horizontalSum_avx2(a6); if (d6 > 0.0f) acc += d6 * wRow[h + 6u];
+                            const float d7 = horizontalSum_avx2(a7); if (d7 > 0.0f) acc += d7 * wRow[h + 7u];
+                        }
+                    }
+#endif
+                    for (; h < nH; h++) {
+                        const float dot = dsv4DotF32F16(qBase + (NnSize)h * hd, kVec, hd);
+                        if (dot > 0.0f) acc += dot * wRow[h];
+                    }
+                    gDsaScores[(NnSize)b * maxLen + t] = acc * wScale;
+                }
             }
         }
     }
@@ -3305,6 +3636,24 @@ static void dsv4DsaIndexForward_F32_F32(NnUint nThreads, NnUint threadIndex, NnU
             });
         for (NnUint k = 0u; k < topK; k++) out[k] = cand[k].second;
         std::sort(out, out + topK);
+    }
+
+    // Update HKV refresh cache on full scan during decode
+    if (refInt > 1u && batchSize <= 8u && !isTree) {
+        if (nThreads > 1u) gDsaIdxBar.wait(nThreads);
+        if (threadIndex == 0u) {
+            const NnUint cl0 = ((NnUint)positions[0] + 1u) / ratio;
+            if (cl0 > topK) {
+                Dsv4DsaRefreshEntry &ce = gDsaRefreshMap[cfg];
+                ce.lastPos0 = (NnUint)positions[0];
+                ce.cachedCl = cl0;
+                ce.stepsSinceFull = 0u;
+                ce.topk.assign((const int32_t *)context->output[0], (const int32_t *)context->output[0] + topK);
+                if (cfg->isCandidateSource && candMaskAll != nullptr) {
+                    ce.candMask.assign(candMaskAll, candMaskAll + cl0);
+                }
+            }
+        }
     }
 }
 
