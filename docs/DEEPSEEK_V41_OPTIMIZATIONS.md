@@ -10,8 +10,8 @@ This document summarizes the architecture, optimizations, tuning knobs, and meas
 |---|---|
 | Nodes / Sockets | 4 nodes (`hpc-a/b/c/d`), 8 × Intel Xeon E5-2696 v4 (20 threads/socket = 160 active inference threads) |
 | Memory | 4-ch DDR4-2133 per socket (~68.3 GB/s peak, ~50 GB/s realizable) |
-| Interconnect | 10GbE TCP (`10.10.0.1–4`) + intra-host POSIX SHM between NUMA sockets 0 & 1 |
-| Model Footprint | ~298 GB main (`MXFP4` experts, `Q8_0` → on-the-fly `Q4_0` dense), 66 MB DSA sideband, 7.9 GB DSpark draft, 6-socket split in-RAM Engram |
+| Interconnect | 10GbE `AF_XDP XDP_ZEROCOPY` (`rows <= 8`, queue 15) + `raben4` TCP (`rows >= 16`) with `FWHT-32 Q4_0` wire compression + intra-host POSIX SHM |
+| Model Footprint | ~298 GB main (`MXFP4` experts, on-the-fly `Q4_0` dense), 66 MB DSA sideband, 7.9 GB DSpark draft (on-the-fly `Q4_0` + 44 MB L3 logits), 209 GB 6-socket split in-RAM Engram |
 | Single-Row (`rows=1`) Floor | ~1.57 GB/socket DRAM read (~31.4 ms) + 80 AllReduce barriers (~10.5 ms) ≈ **41.9 ms measured (~98% roofline)** |
 
 ---
@@ -19,7 +19,8 @@ This document summarizes the architecture, optimizations, tuning knobs, and meas
 ## 2. Optimizations Implemented (`dsv41-flash`)
 
 ### A. Parallel Weight Loading & Memory Layout
-* **Parallelized Streaming & Repacking (`aa019a5`, `fadfd91`, `c08a222`):** 4-thread `pread` + `MADV_SEQUENTIAL`, double-buffered 16-thread AVX2 repacking (`Q40x8`, `Q80x8`, `MXFP4x8`), parallel multi-socket weight sends, and once-per-host SHM broadcast relay (cuts cold 40L load to ~5.5–6 min).
+* **Parallelized Streaming, Lazy Pinning & Parallel 1 GB Page-Faulting (`aa019a5`, `fadfd91`, `c08a222`, `f5fa017`):** 4-thread `pread` + `MADV_SEQUENTIAL`, double-buffered 16-thread AVX2 repacking (`Q40x8`, `Q80x8`, `MXFP4x8`), parallel multi-socket weight sends, and once-per-host SHM broadcast relay. Deferring `pinCurrentThread(0u)` from `NnExecutor` construction to first `forward()` restored 20-core startup concurrency (297 GB streaming `574 s → 180 s` at 10GbE line rate) and parallel 16-thread 1 GB page-faulting saved `43 s` (`~5.8 min` 100% cold).
+* **Zero-Extra-RAM Persistent `1 GB hugetlbfs` + `/dev/shm` Cache (`DLLAMA_WEIGHT_CACHE=1`, `f5fa017`):** Backs read-only op weights in `/dev/hugepages1g/dllama_w_n{0..7}.slab` (`MAP_SHARED`, 38 GB root / 36 GB workers, 100% NUMA-local) and read-only split Engram shards (`209 GB`) in `/dev/shm/dllama_engram_r*.bin`, validated by an 8-socket `rootModelKey + localGraphHash` handshake. Cuts warm restarts from **`700 s → 3.51 s`** post-launch (**`11.94 s`** total incl. `pkill`/sleeps) with zero extra RAM.
 * **Split In-RAM Engram (`db46001`, `048a7fc`, `6b046e1`):** Distributes Engram embedding tables across 6 sockets in RAM (`DLLAMA_ENGRAM_RAM=1,4,5,1,4,5`) backed by 2 MB THP (`MADV_HUGEPAGE`), synced via `SYNC_FROM_NODE` with batch token indices in `LlmControlPacket`.
 * **1 GB HugeTLB + 2 MB THP Arena (`nn-cpu.cpp`, `d172bc4`):** Local-NUMA-guarded `1 GB` HugeTLB slab allocation (`DLLAMA_HUGEPAGE_1GB=1`) backed by `324 × 1 GB` boot-time `hugetlb_cma` pages across all 8 sockets (`41+41` on `hpc-a/c`, `40+40` on `hpc-b/d`), eagerly touched per slab and spilling any remainder cleanly to 2 MB-aligned THP (`MADV_HUGEPAGE`).
 * **FP16 KV & DSA Indexer Caches (`694b500`):** Stores `swa_kv_cache`, `dspark_kv_cache`, `dsa_comp_kv_cache`, and `dsa_idx_k_cache` in native IEEE-754 FP16 (`F_16`) using Broadwell-EP hardware F16C (`_mm256_cvtph_ps` / `_mm256_cvtps_ph`). Cuts per-socket `RequiredMemory` at 256K context by **811 MB/socket** (`39,969 → 39,158 MB`, **-6.5 GB** cluster-wide), halves DRAM traffic for long-context KV and DSA indexing, halves 8-slot LRU KV RAM & switch time, and fits more hot weights into 1 GB hugepages.
@@ -115,6 +116,27 @@ This document summarizes the architecture, optimizations, tuning knobs, and meas
 
 ---
 
+### Latest Optimization Wave (`11e6266` → `f5fa017`, Active Defaults)
+* **YOCO Prefill Truncation (`11e6266`, `/tmp/yoco_keep.txt = 140`):** Splits 40L prefill at the final DSA KV source (`L20`) into encoder-only Program 3 and bounded-SWA consumer replay, doubling 4K–8K prefill (`~73 → 141.6–146.3 tok/s`). Includes YOCO prefix-cache rollback floor (`KvSlotMeta::yocoSwaMinPos`, `d28768f`).
+* **DeepInfer-Inspired Decode Fusions & Concave DSpark Scheduler (`a1a7c91`):** Fused `[block_wq_a, block_wkv]`, shifted mHC post-mix+pre-norm fusion, and concave draft scheduling.
+* **Structured Outputs (`d28768f`, `src/structured-output.{hpp,cpp}`):** OpenAI `response_format` (`json_object`, `json_schema`, `regex`, `ebnf`/`gbnf`) + DeepInfer `so_args`, automatic `</think>` trigger, `VocabTrie` (`119 ms` build, `<0.3 ms/tok`), and lossless constrained DSpark (`40.1–43.8 tok/s` at 8.2K ctx; 200/200 unit tests).
+* **DSpark On-the-Fly `Q4_0` (`c6b4519`, `DLLAMA_DSPARK_Q4=1`):** Quantizes DSpark 3L dense weights + dedicated `44 MB` L3 `dspark_final_logits` to `Q4_0` while keeping target `final_logits` at `Q8_0` (100% lossless; draft time `~8.0 → 6.6 ms/fwd`).
+* **MoE-Spec Verification Budgeting (`c6b4519`, `/tmp/moe_spec_budget.txt = 14`):** Keeps row 0's 6 experts 100% exact and caps extra speculative-row unique experts to `B=14` (`-19%` verify compute; code `46.7 → 60.95 tok/s`, math `30.6 → 40.12 tok/s`).
+* **Quantized `Q8_0` DSA Indexer + HKV Working-Set Reuse (`c6b4519`, `DLLAMA_DSA_IDX_I8=1`, `/tmp/dsa_refresh.txt = 4`):** Halves `dsa_idx_k_cache` (`136 B/slot`, AVX2 INT8 scoring) and reuses decode top-512 working sets across 4 steps (cutting 4.1K `dsa_idx_select` **3.2×**: `10.95 → 3.24 ms/tok`, `+16.5%` 4.1K decode).
+* **`FWHT-32 + Q4_0` AllReduce (`c6b4519`, `/tmp/sync_q4.txt = 1`; opt-in `Echo = 2`):** 32-point AVX2 Walsh-Hadamard transform + `Q4_0` wire packing (`-47.1%` wire bytes across `AF_XDP`, `bfly2`, `raben4`, `a2a`; `7.7×` lower MSE than raw Q4_0; decode `xdpWire -35–45%`, prefill `tcpWire 23.0 → 15.0 ms/fwd`).
+
+### Current Production Benchmarks (`f5fa017`, `B=14, refresh=4, sync_q4=1, AF_XDP=auto`)
+| Workload / Context | Prefill (`tok/s`) | Decode (`tok/s`) | Notes |
+|---|---:|---:|---|
+| **Structured Code** (`LRUCache`) | — | **60.95** (`5.65 tok/fwd`) | `PASS`, `xdpWire 4.1 ms` (`1450 KB/fwd`) |
+| **Math Reasoning** (`effort=low`) | — | **40.12** | Exact `27.74` `PASS` |
+| **Dense Technical Prose** | — | **28.74** | Worst-case low-acceptance (`B=12` hits `30.9 t/s`) |
+| **4.1K–5.4K Long Context** (DSA top-512) | **141.6–146.3** (`tcp 15.0 ms`) | **31.89** (`dsa 3.24 ms/tok`) | 3/3 exact needle recall |
+| **8.2K Context + JSON Schema** | **143.9** | **40.1–43.8** (`3.9–4.4 tok/fwd`) | Lossless constrained DSpark |
+| **Startup (`40L` + `209 GB` Engram)** | **3.51 s** warm (**11.94 s** total) | `~5.8 min` 100% cold | Was `700.1 s` (`11.7 min`); zero extra RAM |
+
+---
+
 ## 4. Environment Variables & Runtime Knobs
 
 | Variable / File | Recommended Production Value | Purpose |
@@ -132,7 +154,15 @@ This document summarizes the architecture, optimizations, tuning knobs, and meas
 | `DLLAMA_KV_CACHE_SLOTS` | `8` | Multi-slot LRU KV prefix cache slots (default 8, 1..32) |
 | `DLLAMA_HUGEPAGE_1GB` | `1` | Use local-NUMA 1 GB HugeTLB slabs when available, spilling to 2 MB THP |
 | `DLLAMA_ALLREDUCE_MODE` | `auto` | `auto` (`raben4` for `rows >= 16`), `0` (`all2all`), `1` (`bfly2`), `2` (`raben4`) |
-| `DLLAMA_XDP_IFACE` | *(opt-in)* `auto` | Enable `AF_XDP XDP_ZEROCOPY` fast path for `Z_SYNC` (`rows <= 15`, requires `scripts/setup-xdp-cluster.sh on`) |
+| `DLLAMA_DSPARK_Q4` | `1` | On-the-fly `Q4_0` DSpark 3L dense + 44 MB L3 `dspark_final_logits` (target `final_logits` stays `Q8_0`) |
+| `DLLAMA_DSA_IDX_I8` | `1` *(default)* | `Q8_0` AVX2 INT8 DSA indexer cache (`0` reverts to `F_16`) |
+| `DLLAMA_WEIGHT_CACHE` | `1` | Persistent `/dev/hugepages1g` weights + `/dev/shm` Engram shards (`3.5 s` warm restart) |
+| `DLLAMA_XDP_IFACE` | `auto` *(default in launcher)* | Enable `AF_XDP XDP_ZEROCOPY` fast path for `Z_SYNC` (`rows <= 8`, auto-detects `ens3f0`/`cluster0`) |
+| `/tmp/yoco_keep.txt` (`DLLAMA_YOCO_KEEP_FILE`) | `140` | Live YOCO SWA replay keep count (`0` disables) |
+| `/tmp/moe_spec_budget.txt` (`DLLAMA_MOE_SPEC_BUDGET_FILE`) | `14` | Live MoE-Spec speculative unique expert budget (`0` disables) |
+| `/tmp/dsa_refresh.txt` (`DLLAMA_DSA_REFRESH_FILE`) | `4` | Live HKV DSA decode working-set refresh interval (`1` disables) |
+| `/tmp/sync_q4.txt` (`DLLAMA_SYNC_Q4_FILE`) | `1` | Live AllReduce wire quant (`0`=Q8_0, `1`=FWHT-32 Q4_0, `2`=Echo+FWHT-32) |
+| `/tmp/moe_topp.txt` (`DLLAMA_MOE_TOPP_FILE`) | `1.0 6` | Live Dynamic Top-P / DTop-p MoE routing (stock full `K=6`) |
 | `DLLAMA_XDP_QUEUE` | `15` | Dedicated RX/TX queue for `AF_XDP` (queues `0..14` stay Linux TCP/NFS) |
 
 ---
@@ -141,11 +171,12 @@ This document summarizes the architecture, optimizations, tuning knobs, and meas
 
 ```bash
 # Clean LTO build (always run make clean after editing headers)
-make clean && make -j16 dllama dllama-api dsv41-ops-test
+make clean && make -j16 dllama dllama-api dsv41-ops-test structured-output-test allreduce-bench
 
-# Bit-exact unit tests (SWA, DSA ratio=1/2, Engram, DSpark, 3-branch mini-tree, multi-turn ring snapshot)
+# Bit-exact unit tests (SWA, DSA ratio=1/2, Engram, DSpark Q4, YOCO, 3-branch mini-tree, structured outputs)
 ./dsv41-ops-test
-DLLAMA_DENSE_Q4=q40_wqa ./dsv41-ops-test
+DLLAMA_DSPARK_Q4=1 ./dsv41-ops-test
+./structured-output-test
 
 # Launch 40L 256K cluster on an active Slurm allocation (named llm-dl)
 bash scripts/launch-dsv41-cluster.sh
