@@ -752,6 +752,19 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
         nodeBuilder.addSegment(startSeg);
 
         // Layers 0 .. nLayers-1
+        int yocoLayer = -1;
+        if (useDsa && !h->dsaKvSources.empty()) {
+            const NnUint cand = (NnUint)h->dsaKvSources.back();
+            if (cand > 0u && cand < h->nLayers && h->compressRatios[cand] > 0) {
+                bool ok = true;
+                for (NnUint e = 0u; e < h->engramNLayers; e++)
+                    if (h->engramLayers[e] >= (int)cand) ok = false;
+                if (useDspark)
+                    for (NnUint t = 0u; t < h->dsparkNTargetLayers; t++)
+                        if (h->dsparkTargetLayers[t] < cand) ok = false;
+                if (ok) yocoLayer = (int)cand;
+            }
+        }
         for (NnUint il = 0u; il < h->nLayers; il++) {
             const int eIdx = findEngramIndex(h, il);
             if (eIdx >= 0) {
@@ -774,7 +787,14 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
                 nodeBuilder.addSegment(es.build());
             }
 
-            // Attention segment
+            // Attention segment (split at YOCO boundary layer so program 3 computes final shared DSA KV/Indexer K and stops)
+            const bool isYocoBoundary = (yocoLayer >= 0 && (int)il == yocoLayer);
+            const bool useYarn = (h->compressRatios[il] != 0);
+            const NnUint ropeCache = useYarn ? yarnRopeCacheBuf : plainRopeCacheBuf;
+            const float ropeTheta = useYarn ? h->compressRopeTheta : h->ropeTheta;
+            const NnUint ropeOrig = useYarn ? h->ropeOrigCtx : 0u;
+            const NnUint rotaryOff = h->headDim - h->rotaryDim;
+
             NnSegmentConfigBuilder att;
             if (eIdx >= 0) {
                 att.addOp(OP_DSV4_ENGRAM_GATE, "block_engram_gate", il,
@@ -805,6 +825,35 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
             att.addOp(OP_DSV4_HC_PRE_NORM_CAST, "block_attn_norm", il, BUF(hcResBuf), BUF(curQBuf),
                 g.rmsNormSize, NnDsv4HcPreNormCastOpConfig{ ffnMixBuf, ~0u, hc, (il == 0u) ? 1u : 0u, h->normEpsilon });
 
+            const auto addDsaKvProducer = [&](NnSegmentConfigBuilder &seg, NnUint ratio, int kvSrcIdx) {
+                seg.addOp(OP_MATMUL, "dsa_comp_kv", il, BUF(curQBuf), BUF(dsaCompKvTmpBuf), g.dsaCompKvSize, plainMatmul);
+                if (ratio > 1u)
+                    seg.addOp(OP_MATMUL, "dsa_comp_gate", il, BUF(curQBuf), BUF(dsaCompGateTmpBuf), g.dsaCompGateSize, plainMatmul);
+                seg.addOp(OP_DSV4_DSA_COMPRESS, "dsa_comp_norm", il, BUF(dsaCompKvTmpBuf), BUF(dsaCompLatQBuf),
+                    g.dsaCompNormSize,
+                    NnDsv4DsaCompressOpConfig{ g.positionPipeIndex,
+                        (ratio > 1u) ? dsaCompGateTmpBuf : UINT_MAX,
+                        (ratio > 1u) ? dsaKvStateBufs[kvSrcIdx] : UINT_MAX,
+                        (ratio > 1u) ? dsaScoreStateBufs[kvSrcIdx] : UINT_MAX,
+                        dsaCompKvCacheBufs[kvSrcIdx], yarnRopeCacheBuf, ratio, h->headDim,
+                        h->rotaryDim, rotaryOff, h->seqLen, 16u, h->normEpsilon });
+                seg.addOp(OP_MATMUL, "dsa_idx_k", il, BUF(dsaCompLatQBuf), BUF(dsaIdxKTmpBuf), g.dsaIdxKSize, plainMatmul);
+                seg.addOp(OP_DSV4_DSA_INDEX_K_WRITE, "dsa_idx_k_norm", il, BUF(dsaIdxKTmpBuf), BUF(dsaIdxKTmpBuf),
+                    g.dsaIdxKNormSize,
+                    NnDsv4DsaIndexKWriteOpConfig{ g.positionPipeIndex, dsaIdxKCacheBufs[kvSrcIdx], yarnRopeCacheBuf,
+                        ratio, h->dsaIndexHeadDim, h->rotaryDim, h->dsaIndexHeadDim - h->rotaryDim,
+                        h->seqLen, h->normEpsilon });
+            };
+
+            if (isYocoBoundary) {
+                const int kvSrcIdx = findDsaKvSource(h, il);
+                assert(kvSrcIdx >= 0);
+                addDsaKvProducer(att, (NnUint)h->compressRatios[il], kvSrcIdx);
+                nodeBuilder.addSegment(att.build());
+                nodeBuilder.markYocoPrefillEnd();
+                att = NnSegmentConfigBuilder();
+            }
+
             // Q LoRA: wq_a -> norm -> wq_b -> RoPE
             att.addOp(OP_MATMUL, "block_wq_a", il, BUF(curQBuf), BUF(qrBuf), g.mainWqaSize, plainMatmul);
             att.addOp(OP_INV_RMS, "block_qa_inv_rms", il, BUF(qrBuf), BUF(invRmsBuf),
@@ -814,12 +863,6 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
             att.addOp(OP_CAST, "block_qa_cast", il, BUF(qrBuf), BUF(qrQBuf), size0(), NnCastOpCodeConfig{});
             att.addOp(OP_MATMUL, "block_wq_b", il, BUF(qrQBuf), BUF(qBuf),
                 size2D(g.mainDenseWt, g.mainWqbSlice.n, g.mainWqbSlice.d0), plainMatmul);
-
-            const bool useYarn = (h->compressRatios[il] != 0);
-            const NnUint ropeCache = useYarn ? yarnRopeCacheBuf : plainRopeCacheBuf;
-            const float ropeTheta = useYarn ? h->compressRopeTheta : h->ropeTheta;
-            const NnUint ropeOrig = useYarn ? h->ropeOrigCtx : 0u;
-            const NnUint rotaryOff = h->headDim - h->rotaryDim;
 
             att.addOp(OP_DSV4_ROPE, "block_q_rope", il, BUF(qBuf), BUF(qBuf), size0(),
                 NnDsv4RopeOpConfig{ g.positionPipeIndex, ropeCache, localHeads, h->headDim, h->rotaryDim, rotaryOff,
@@ -847,24 +890,8 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
                 const int kvSrcIdx = findDsaKvSource(h, il);
                 const int kvOwnerIdx = findDsaKvOwner(h, il);
                 assert(kvOwnerIdx >= 0);
-                if (kvSrcIdx >= 0) {
-                    att.addOp(OP_MATMUL, "dsa_comp_kv", il, BUF(curQBuf), BUF(dsaCompKvTmpBuf), g.dsaCompKvSize, plainMatmul);
-                    if (ratio > 1u)
-                        att.addOp(OP_MATMUL, "dsa_comp_gate", il, BUF(curQBuf), BUF(dsaCompGateTmpBuf), g.dsaCompGateSize, plainMatmul);
-                    att.addOp(OP_DSV4_DSA_COMPRESS, "dsa_comp_norm", il, BUF(dsaCompKvTmpBuf), BUF(dsaCompLatQBuf),
-                        g.dsaCompNormSize,
-                        NnDsv4DsaCompressOpConfig{ g.positionPipeIndex,
-                            (ratio > 1u) ? dsaCompGateTmpBuf : UINT_MAX,
-                            (ratio > 1u) ? dsaKvStateBufs[kvSrcIdx] : UINT_MAX,
-                            (ratio > 1u) ? dsaScoreStateBufs[kvSrcIdx] : UINT_MAX,
-                            dsaCompKvCacheBufs[kvSrcIdx], yarnRopeCacheBuf, ratio, h->headDim,
-                            h->rotaryDim, rotaryOff, h->seqLen, 16u, h->normEpsilon });
-                    att.addOp(OP_MATMUL, "dsa_idx_k", il, BUF(dsaCompLatQBuf), BUF(dsaIdxKTmpBuf), g.dsaIdxKSize, plainMatmul);
-                    att.addOp(OP_DSV4_DSA_INDEX_K_WRITE, "dsa_idx_k_norm", il, BUF(dsaIdxKTmpBuf), BUF(dsaIdxKTmpBuf),
-                        g.dsaIdxKNormSize,
-                        NnDsv4DsaIndexKWriteOpConfig{ g.positionPipeIndex, dsaIdxKCacheBufs[kvSrcIdx], yarnRopeCacheBuf,
-                            ratio, h->dsaIndexHeadDim, h->rotaryDim, h->dsaIndexHeadDim - h->rotaryDim,
-                            h->seqLen, h->normEpsilon });
+                if (kvSrcIdx >= 0 && !isYocoBoundary) {
+                    addDsaKvProducer(att, ratio, kvSrcIdx);
                 }
                 if (isDsaIdxSource(h, il)) {
                     att.addOp(OP_MATMUL, "dsa_idx_qb", il, BUF(qrQBuf), BUF(dsaIdxQBuf), g.dsaIdxQbSize, plainMatmul);
@@ -887,7 +914,7 @@ std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
                 size1D(F_32, localHeads),
                 NnDsv4SwaAttOpConfig{ g.positionPipeIndex, kvCacheBuf, localHeads, h->headDim, h->slidingWindow, kqScale,
                     ropeCache, h->rotaryDim, rotaryOff, h->seqLen, mainRingCap,
-                    compKvBufForAtt, compTopkBufForAtt, compTopKForAtt });
+                    compKvBufForAtt, compTopkBufForAtt, compTopKForAtt, (yocoLayer >= 0 && (int)il >= yocoLayer) ? 1u : 0u });
             att.addOp(OP_DSV4_GROUP_MATMUL, "block_wo_a", il, BUF(attOutQBuf), BUF(oaBuf),
                 size3D(g.mainDenseWt, g.localGroups, g.groupIn, h->oLoraRank),
                 NnDsv4GroupMatmulOpConfig{ g.localGroups, g.groupIn, h->oLoraRank });

@@ -66,6 +66,7 @@ typedef struct {
     float moeTopP;           // 1.0 = disabled (full K), <1.0 = dynamic Top-P pruning
     NnUint moeMinK;          // minimum active experts when moeTopP < 1.0
     NnUint moeEdgeProtect;   // keep first/last N layers at full K
+    NnUint yocoSwaMinPos;    // min SWA position for YOCO consumer layers (0 = normal)
 } LlmControlPacket;
 
 class RootLlmInference {
@@ -84,6 +85,8 @@ private:
 public:
     RootLlmInference(LlmGraph *graph, NnNetExecution *execution, NnExecutor *executor, NnNetwork *network);
     void setMoePrefill(bool inPrefill) { moeInPrefill = inPrefill; }
+    void setYocoSwaMinPos(NnUint minPos) { controlPacket.yocoSwaMinPos = minPos; }
+    bool hasYocoPrefill() const { return executor != nullptr && executor->hasYocoPrefill(); }
     void setBatchSize(NnUint batchSize);
     void setPosition(NnUint position);
     void setToken(NnUint batchIndex, NnUint token);

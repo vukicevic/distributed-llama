@@ -60,11 +60,13 @@ public:
 
     NnUint nMainSegments;
     NnUint nProgram2StartSegment;
+    NnUint nYocoPrefillEndSegment;
 
     NnNodeConfigBuilder(NnUint nodeIndex) {
         this->nodeIndex = nodeIndex;
         this->nMainSegments = 0u;
         this->nProgram2StartSegment = 0u;
+        this->nYocoPrefillEndSegment = 0u;
     }
 
     NnUint addBuffer(const char *name, NnSize3D size, bool initZero = false) {
@@ -86,6 +88,10 @@ public:
         nProgram2StartSegment = segments.size();
     }
 
+    void markYocoPrefillEnd() {
+        nYocoPrefillEndSegment = segments.size();
+    }
+
     NnNodeConfig build() {
         NnNodeConfig config;
         config.nodeIndex = nodeIndex;
@@ -103,6 +109,7 @@ public:
         std::copy(segments.begin(), segments.end(), config.segments);
         config.nMainSegments = nMainSegments;
         config.nProgram2StartSegment = nProgram2StartSegment;
+        config.nYocoPrefillEndSegment = nYocoPrefillEndSegment;
         return config;
     }
 };

@@ -518,3 +518,4 @@ void dsv4PrintMoeLayerStats(const char *tag) {
 }
 NnUint gDsv4TreeCommitPos = 0u;
 NnUint gDsv4TreeCommitToken = 0u;
+NnUint gDsv4YocoSwaMinPos = 0u;

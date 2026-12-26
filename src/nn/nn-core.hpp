@@ -271,6 +271,7 @@ typedef struct {
     //   program 2 = [nProgram2StartSegment, nSegments).
     NnUint nMainSegments;
     NnUint nProgram2StartSegment;
+    NnUint nYocoPrefillEndSegment;
 } NnNodeConfig;
 
 // op configs
@@ -567,6 +568,7 @@ typedef struct {
     NnUint compressKvBufferIndex;   // UINT_MAX => SWA-only; otherwise [seqLen/ratio, headDim] F32
     NnUint compressTopkBufferIndex; // UINT_MAX => SWA-only; otherwise [nBatches, compressTopK] int32-as-F32
     NnUint compressTopK;            // 512 (0 => disabled)
+    NnUint isYocoConsumer;          // 1 for layers >= yoco boundary (clamp SWA window start to gDsv4YocoSwaMinPos)
 } NnDsv4SwaAttOpConfig;
 
 typedef struct {
@@ -780,7 +782,9 @@ double dsv4GetMoeAvgK(unsigned long long *outTokens = nullptr);
 void dsv4PrintMoeLayerStats(const char *tag);
 extern NnUint gDsv4TreeCommitPos;
 extern NnUint gDsv4TreeCommitToken;
+extern NnUint gDsv4YocoSwaMinPos;
 
+#define LLM_PROGRAM_YOCO_PREFILL 3u
 #define LLM_PROGRAM_KV_SLOT 0xFFFFFFFEu
 #define DSV4_KV_SLOT_FLAG_LOAD_SNAP 1u
 #define DSV4_KV_SLOT_FLAG_SAVE_SNAP 2u

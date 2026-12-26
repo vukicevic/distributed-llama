@@ -423,16 +423,20 @@ void RootLlmInference::forward() {
     gDsv4MoeTopP = controlPacket.moeTopP;
     gDsv4MoeMinK = controlPacket.moeMinK;
     gDsv4MoeEdgeProtect = controlPacket.moeEdgeProtect;
+    gDsv4YocoSwaMinPos = controlPacket.yocoSwaMinPos;
     unsigned long long prevSum = 0u, prevCnt = 0u;
-    const bool runPi = (moeActive && gMoePi.piEnabled && controlPacket.program == 0u);
+    const bool isMainOrYoco = (controlPacket.program == 0u || controlPacket.program == LLM_PROGRAM_YOCO_PREFILL);
+    const bool runPi = (moeActive && gMoePi.piEnabled && isMainOrYoco);
     if (runPi) dsv4GetMoeRawStats(&prevSum, &prevCnt);
     if (network != nullptr)
         network->writeAll(&controlPacket, sizeof(LlmControlPacket));
     executor->forward(controlPacket.program);
-    if (controlPacket.program == 0u) {
+    if (isMainOrYoco) {
         if (runPi) updateMoePiAfterForward(prevSum, prevCnt);
-        controlPacket.treeCommitBranch = 0u;
-        gDsv4TreeCommitBranch = 0u;
+        if (controlPacket.program == 0u) {
+            controlPacket.treeCommitBranch = 0u;
+            gDsv4TreeCommitBranch = 0u;
+        }
     }
 }
 
@@ -473,6 +477,7 @@ bool WorkerLlmInference::tryReadControlPacket() {
     gDsv4MoeTopP = controlPacket.moeTopP;
     gDsv4MoeMinK = controlPacket.moeMinK;
     gDsv4MoeEdgeProtect = controlPacket.moeEdgeProtect;
+    gDsv4YocoSwaMinPos = controlPacket.yocoSwaMinPos;
     for (NnUint i = 0; i < controlPacket.batchSize; i++) {
         positionPipe[i] = (controlPacket.treeMode != 0u && i >= 1u)
             ? (float)(controlPacket.position + 1u)

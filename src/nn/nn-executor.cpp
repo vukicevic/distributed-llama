@@ -111,6 +111,7 @@ NnExecutor::NnExecutor(NnNetConfig *netConfig, NnNodeConfig *nodeConfig, std::ve
     startEndStep = 0u;
     mainEndStep = 0u;
     program2StartStep = 0u;
+    yocoEndStep = 0u;
     for (NnUint segmentIndex = 0; segmentIndex < nodeConfig->nSegments; segmentIndex++) {
         NnDevice *device = nullptr;
         for (NnExecutorDevice &d : *devices) {
@@ -141,6 +142,8 @@ NnExecutor::NnExecutor(NnNetConfig *netConfig, NnNodeConfig *nodeConfig, std::ve
             mainEndStep = (NnUint)steps.size();
         if (nodeConfig->nProgram2StartSegment > 0u && segmentIndex + 1u == nodeConfig->nProgram2StartSegment)
             program2StartStep = (NnUint)steps.size();
+        if (nodeConfig->nYocoPrefillEndSegment > 0u && segmentIndex + 1u == nodeConfig->nYocoPrefillEndSegment)
+            yocoEndStep = (NnUint)steps.size();
     }
 
     steps.shrink_to_fit();
@@ -175,8 +178,9 @@ NnExecutor::NnExecutor(NnNetConfig *netConfig, NnNodeConfig *nodeConfig, std::ve
             s.parallelLen = 1u;
             s.tiny = isTiny(s);
             const bool hasP2 = program2StartStep > 0u;
-            s.entry = i == 0u || i == startEndStep || i == mainEndStep || (hasP2 && i == program2StartStep);
-            const bool nextIsEntry = i + 1u == n || i + 1u == startEndStep || i + 1u == mainEndStep || (hasP2 && i + 1u == program2StartStep);
+            const bool hasYoco = yocoEndStep > 0u;
+            s.entry = i == 0u || i == startEndStep || i == mainEndStep || (hasP2 && i == program2StartStep) || (hasYoco && i == yocoEndStep);
+            const bool nextIsEntry = i + 1u == n || i + 1u == startEndStep || i + 1u == mainEndStep || (hasP2 && i + 1u == program2StartStep) || (hasYoco && i + 1u == yocoEndStep);
             if (!fuse || nextIsEntry || s.type != STEP_EXECUTE_OP) continue;
             if (isTiny(s) && isTiny(steps[i + 1u]))
                 s.serialLen = 1u + steps[i + 1u].serialLen;
@@ -633,6 +637,13 @@ void NnExecutor::forward(NnUint program) {
             throw NnExecutorException("This graph has no program 2");
         startStep = program2StartStep;
         context.stepEnd = context.nSteps;
+        context.jumpFrom = UINT_MAX;
+        context.jumpTo = 0u;
+    } else if (program == 3u) {
+        if (yocoEndStep == 0u || yocoEndStep > mainEndStep)
+            throw NnExecutorException("This graph has no YOCO prefill program");
+        startStep = 0u;
+        context.stepEnd = yocoEndStep;
         context.jumpFrom = UINT_MAX;
         context.jumpTo = 0u;
     } else {

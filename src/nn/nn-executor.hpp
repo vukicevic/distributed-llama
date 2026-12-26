@@ -181,11 +181,13 @@ private:
     NnUint startEndStep;
     NnUint mainEndStep;
     NnUint program2StartStep;
+    NnUint yocoEndStep;
 public:
     NnExecutor(NnNetConfig *netConfig, NnNodeConfig *nodeConfig, std::vector<NnExecutorDevice> *device, NnNetExecution *netExecution, NnNodeSynchronizer *synchronizer, bool benchmark);
     ~NnExecutor();
     void loadWeight(const char *name, NnUint opIndex, NnSize offset, NnSize nBytes, NnByte *weight);
     // program 1 (a draft block, see NnNodeConfig::nMainSegments) exists only in some graphs
+    bool hasYocoPrefill() const { return yocoEndStep > 0u; }
     void forward(NnUint program = 0u);
     NnUint getTotalTime(NnExecutorStepType type);
     // Prints wall time per op name accumulated since the last call (us per forward), then resets.

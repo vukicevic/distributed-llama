@@ -192,7 +192,7 @@ static void testRopeAndSwa() {
     std::vector<float> attOut(nHeads * headDim, 0.0f);
     bufs[1] = (NnByte *)kvCache.data();
     NnByte *attOutP = (NnByte *)attOut.data();
-    NnDsv4SwaAttOpConfig swaCfg{ 0u, 1u, nHeads, headDim, win, 1.0f / std::sqrt((float)headDim), ~0u, 0u, 0u, 0u, 0u, ~0u, ~0u, 0u };
+    NnDsv4SwaAttOpConfig swaCfg{ 0u, 1u, nHeads, headDim, win, 1.0f / std::sqrt((float)headDim), ~0u, 0u, 0u, 0u, 0u, ~0u, ~0u, 0u, 0u };
     std::memset(&ctx, 0, sizeof(ctx));
     ctx.opConfig = &swaCfg; ctx.nBatches = 1u; ctx.pipes = pipes; ctx.buffers = bufs;
     ctx.input = &qPtr; ctx.inputSize = size2D(F_32, 1u, nHeads * headDim);
@@ -1227,6 +1227,49 @@ static void testDsaEndToEnd() {
     assert(diffRoll < 1e-4f);
     printf("[PASS] DSA (ratio=2 + ratio=1 + topK=4 + candMask) batch & odd-pos rollback invariance (diffBatch=%.2e, diffRoll=%.2e)\n",
         diffBatch, diffRoll);
+
+    // 2b. Bit-exact YOCO prefill truncation test (program 3 on 0..7 + program 0 on 8..15 vs full program 0 on 0..15 with SWA clamp=8)!
+    {
+        auto runYoco = [&](bool useProg3) -> std::vector<float> {
+            auto h = loadLlmHeader(model, LLM_MAGIC_DSV41, mainPath, seqLen, F_Q80);
+            auto g = model.buildGraph(h.get(), 1u, nBatches);
+            NnNetExecution exec(4u, &g->netConfig);
+            std::vector<NnExecutorDevice> devs;
+            devs.push_back(NnExecutorDevice(new NnCpuDevice(&g->netConfig, &g->nodeConfigs[0], &exec), -1, -1));
+            NnFakeNodeSynchronizer sync;
+            NnExecutor executor(&g->netConfig, &g->nodeConfigs[0], &devs, &exec, &sync, false);
+            assert(executor.hasYocoPrefill());
+            NnRootWeightLoader loader(&executor, nullptr, 1u);
+            model.loadGraph(mainPath, g.get(), &loader);
+            float *posPipe = (float *)exec.pipes[g->positionPipeIndex];
+            float *tokPipe = (float *)exec.pipes[g->tokenPipeIndex];
+            float *outPipe = (float *)exec.pipes[g->outputPipeIndex];
+            const NnUint splitPos = 8u;
+            gDsv4YocoSwaMinPos = useProg3 ? 0u : splitPos;
+            for (NnUint p = 0u; p < splitPos; p += 4u) {
+                exec.setBatchSize(4u);
+                for (NnUint j = 0u; j < 4u; j++) { posPipe[j] = (float)(p + j); tokPipe[j] = (float)seq[p + j]; }
+                executor.forward(useProg3 ? 3u : 0u);
+            }
+            gDsv4YocoSwaMinPos = splitPos;
+            for (NnUint p = splitPos; p < 16u; p += 4u) {
+                exec.setBatchSize(4u);
+                for (NnUint j = 0u; j < 4u; j++) { posPipe[j] = (float)(p + j); tokPipe[j] = (float)seq[p + j]; }
+                executor.forward(0u);
+            }
+            gDsv4YocoSwaMinPos = 0u;
+            return std::vector<float>(outPipe + (NnSize)3u * vocab, outPipe + (NnSize)4u * vocab);
+        };
+        auto rMask = runYoco(false);
+        auto rComp = runYoco(true);
+        float diffYoco = 0.0f;
+        for (NnUint v = 0u; v < vocab; v++) {
+            assert(std::isfinite(rComp[v]));
+            diffYoco = std::max(diffYoco, std::fabs(rMask[v] - rComp[v]));
+        }
+        assert(diffYoco == 0.0f);
+        printf("[PASS] YOCO encoder-only prefill (program 3 on 0..7 + program 0 on 8..15) bit-exact vs masked full (diff=%.2e)\n", diffYoco);
+    }
 
     // 3. Bit-exact 3-branch mini-tree + commit invariance across SWA + DSA (ratio=2, ratio=1, topK=4, candMask) + Engram!
     // Tests BOTH odd pos0+1=11 (completes ratio=2 & ratio=1 groups!) and even pos0+1=12 (half ratio=2, full ratio=1)!

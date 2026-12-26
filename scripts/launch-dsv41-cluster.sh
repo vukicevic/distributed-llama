@@ -19,7 +19,8 @@ sleep 2
 echo "auto" > /tmp/dspark_conf.txt
 echo "8" > /tmp/suffix_max.txt
 echo "force2" > /tmp/tree_mode.txt
-echo "pf pi 4.5 3" > /tmp/moe_topp.txt
+echo "1.0 6" > /tmp/moe_topp.txt
+echo "140" > /tmp/yoco_keep.txt
 export DLLAMA_ENGRAM_RAM=1,4,5,1,4,5
 export DLLAMA_ROUTER_Q80=1
 export DLLAMA_DENSE_Q4=q40_wqa
@@ -30,6 +31,7 @@ export DLLAMA_DSA_MODEL=$M/dllama_dsa_dsv41_q80.m
 export DLLAMA_DSPARK_MODEL=$M/dllama_dspark_dsv41_mxfp4_q80.m
 export DLLAMA_DSPARK_CONF_FILE=/tmp/dspark_conf.txt
 export DLLAMA_MOE_TOPP_FILE=/tmp/moe_topp.txt
+export DLLAMA_YOCO_KEEP_FILE=/tmp/yoco_keep.txt
 
 ip(){ case $1 in a) echo 10.10.0.1;; b) echo 10.10.0.2;; c) echo 10.10.0.3;; d) echo 10.10.0.4;; esac; }
 WORKERS="a:1:20 b:0:20 b:1:20 c:0:20 c:1:20 d:0:20 d:1:20"

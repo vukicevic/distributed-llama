@@ -2632,6 +2632,7 @@ void NnRootConfigWriter::writeNode(NnUint socketIndex, NnNodeConfig *config) {
     network->write(socketIndex, &config->nSegments, sizeof(config->nSegments));
     network->write(socketIndex, &config->nMainSegments, sizeof(config->nMainSegments));
     network->write(socketIndex, &config->nProgram2StartSegment, sizeof(config->nProgram2StartSegment));
+    network->write(socketIndex, &config->nYocoPrefillEndSegment, sizeof(config->nYocoPrefillEndSegment));
 
     for (NnUint bufferIndex = 0; bufferIndex < config->nBuffers; bufferIndex++) {
         NnBufferConfig *bufferConfig = &config->buffers[bufferIndex];
@@ -2725,6 +2726,7 @@ NnNodeConfig NnWorkerConfigReader::readNode() {
     network->read(ROOT_SOCKET_INDEX, &nSegments, sizeof(nSegments));
     network->read(ROOT_SOCKET_INDEX, &config.nMainSegments, sizeof(config.nMainSegments));
     network->read(ROOT_SOCKET_INDEX, &config.nProgram2StartSegment, sizeof(config.nProgram2StartSegment));
+    network->read(ROOT_SOCKET_INDEX, &config.nYocoPrefillEndSegment, sizeof(config.nYocoPrefillEndSegment));
 
     if (nBuffers > 0) {
         config.buffers = new NnBufferConfig[nBuffers]();

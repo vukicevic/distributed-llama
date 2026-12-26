@@ -897,7 +897,9 @@ static void dsv4SwaAttForward_F32_F32_F32(NnUint nThreads, NnUint threadIndex, N
         const NnUint b = idx / cfg->localHeads;
         const NnUint h = idx % cfg->localHeads;
         const NnUint pos = (NnUint)positions[b];
-        const NnUint startPos = (pos + 1u > win) ? (pos + 1u - win) : 0u;
+        NnUint startPos = (pos + 1u > win) ? (pos + 1u - win) : 0u;
+        if (cfg->isYocoConsumer != 0u && gDsv4YocoSwaMinPos > startPos)
+            startPos = (gDsv4YocoSwaMinPos <= pos) ? gDsv4YocoSwaMinPos : pos;
         const NnUint nAttend = (isTree && b >= 1u) ? (pos0 - startPos + 1u) : (pos - startPos + 1u);
         const NnUint selfSlot = (isTree && b >= 1u) ? ((pos0 + b) % cap) : UINT_MAX;
         const NnFp16 *treeSelfComp = (isTree && b >= 1u && b <= 3u) ? treeCompVec[b - 1u] : nullptr;
@@ -1958,7 +1960,9 @@ static void dsv4SwaAttForward_F32_F32_Q80(NnUint nThreads, NnUint threadIndex, N
             const NnUint b = cIdx / splitK;
             const NnUint c = cIdx % splitK;
             const NnUint pos = (NnUint)positions[b];
-            const NnUint startPos = (pos + 1u > win) ? (pos + 1u - win) : 0u;
+            NnUint startPos = (pos + 1u > win) ? (pos + 1u - win) : 0u;
+            if (cfg->isYocoConsumer != 0u && gDsv4YocoSwaMinPos > startPos)
+                startPos = (gDsv4YocoSwaMinPos <= pos) ? gDsv4YocoSwaMinPos : pos;
             const NnUint nAttend = (isTree && b >= 1u) ? (pos0 - startPos + 1u) : (pos - startPos + 1u);
             const NnUint selfSlot = (isTree && b >= 1u) ? ((pos0 + b) % cap) : UINT_MAX;
             const NnUint nSwa = nAttend + (selfSlot != UINT_MAX ? 1u : 0u);
@@ -2195,7 +2199,9 @@ static void dsv4SwaAttForward_F32_F32_Q80(NnUint nThreads, NnUint threadIndex, N
         const NnUint b = idx / tilesPerRow;
         const NnUint h0 = (idx % tilesPerRow) * hTile;
         const NnUint pos = (NnUint)positions[b];
-        const NnUint startPos = (pos + 1u > win) ? (pos + 1u - win) : 0u;
+        NnUint startPos = (pos + 1u > win) ? (pos + 1u - win) : 0u;
+        if (cfg->isYocoConsumer != 0u && gDsv4YocoSwaMinPos > startPos)
+            startPos = (gDsv4YocoSwaMinPos <= pos) ? gDsv4YocoSwaMinPos : pos;
         const NnUint nAttend = (isTree && b >= 1u) ? (pos0 - startPos + 1u) : (pos - startPos + 1u);
         const NnUint selfSlot = (isTree && b >= 1u) ? ((pos0 + b) % cap) : UINT_MAX;
         const float *qBase = (const float *)context->input[b] + (NnSize)h0 * headDim;

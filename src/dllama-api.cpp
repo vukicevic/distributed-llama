@@ -368,16 +368,40 @@ public:
             return (v != nullptr && v[0] != 0) ? (NnUint)std::strtoul(v, nullptr, 10) : 512u;
         }();
         const NnUint evalPromptTokPreview = (promptEndPos > startPos) ? (promptEndPos - startPos) : 0u;
+        NnUint yocoKeep = 0u;
+        {
+            const char *yp = std::getenv("DLLAMA_YOCO_KEEP_FILE");
+            if (yp == nullptr || yp[0] == 0) yp = "/tmp/yoco_keep.txt";
+            FILE *yf = std::fopen(yp, "r");
+            if (yf != nullptr) {
+                unsigned int k = 0u;
+                if (std::fscanf(yf, "%u", &k) == 1) yocoKeep = k;
+                std::fclose(yf);
+            } else {
+                const char *ye = std::getenv("DLLAMA_YOCO_KEEP_TOKENS");
+                if (ye != nullptr && ye[0] != 0) yocoKeep = (NnUint)std::strtoul(ye, nullptr, 10);
+            }
+        }
+        const bool useYoco = (yocoKeep > 0u && inference->hasYocoPrefill() && evalPromptTokPreview > yocoKeep);
+        const NnUint yocoSplitPos = useYoco ? (promptEndPos - yocoKeep) : startPos;
+        NnUint yocoEncFwds = 0u, yocoFullFwds = 0u;
+
         inference->setMoePrefill(evalPromptTokPreview >= moePfMinTok);
+        inference->setYocoSwaMinPos(0u);
         for (NnUint i = startPos; ;) {
             long remainingTokens = (long)promptEndPos - (long)pos;
             if (remainingTokens <= 0)
                 break;
 
-            NnUint batchSize = (NnUint)remainingTokens < args->nBatches
-                ? (NnUint)remainingTokens
+            const bool inYocoEnc = (useYoco && pos < yocoSplitPos);
+            const NnUint phaseEnd = inYocoEnc ? yocoSplitPos : promptEndPos;
+            const long phaseRem = (long)phaseEnd - (long)pos;
+            NnUint batchSize = (NnUint)phaseRem < args->nBatches
+                ? (NnUint)phaseRem
                 : args->nBatches;
 
+            inference->setProgram(inYocoEnc ? LLM_PROGRAM_YOCO_PREFILL : 0u);
+            inference->setYocoSwaMinPos((useYoco && !inYocoEnc) ? yocoSplitPos : 0u);
             inference->setBatchSize(batchSize);
             inference->setPosition(pos);
             for (NnUint j = 0; j < batchSize; j++) {
@@ -387,11 +411,14 @@ public:
 
             inference->forward();
             prefillForwards++;
+            if (inYocoEnc) yocoEncFwds++; else yocoFullFwds++;
 
             i += batchSize;
             pos += batchSize;
             token = promptTokens[i];
         }
+        inference->setProgram(0u);
+        inference->setYocoSwaMinPos(useYoco ? yocoSplitPos : 0u);
         inference->setMoePrefill(false);
         if (hasSnap && promptEndPos > 0) {
             inference->syncKvSlot(UINT_MAX, 0u, UINT_MAX, DSV4_KV_SLOT_FLAG_SAVE_SNAP, (NnUint)activeKvSlot);
@@ -402,8 +429,8 @@ public:
         const NnUint evalPromptTok = promptEndPos - startPos;
         const double reqPrefillTps = (evalPromptTok > 0u && prefillMs > 0.01) ? ((double)evalPromptTok / (prefillMs / 1000.0)) : 0.0;
         if (profPhases && prefillForwards > 0u) {
-            printf("\n📊 [PROFILE PREFILL] evalTok=%u cachedTok=%u fwds=%u wallMs=%.2f (%.2f tok/s, %.2f ms/fwd) | moeAvgK=%.2f [%s]\n",
-                evalPromptTok, startPos, prefillForwards, prefillMs, reqPrefillTps, prefillMs / prefillForwards, dsv4GetMoeAvgK(), gDsv4MoeModeDesc);
+            printf("\n📊 [PROFILE PREFILL] evalTok=%u cachedTok=%u fwds=%u (yoco=%u/%u keep=%u) wallMs=%.2f (%.2f tok/s, %.2f ms/fwd) | moeAvgK=%.2f [%s]\n",
+                evalPromptTok, startPos, prefillForwards, yocoEncFwds, yocoFullFwds, useYoco ? yocoKeep : 0u, prefillMs, reqPrefillTps, prefillMs / prefillForwards, dsv4GetMoeAvgK(), gDsv4MoeModeDesc);
             if (gDsv4MoeTopP < 0.9999f) dsv4PrintMoeLayerStats("PREFILL");
             if (executor != nullptr) executor->printStepTimes(prefillForwards);
             nnDumpSyncProfile("PREFILL", prefillForwards);
