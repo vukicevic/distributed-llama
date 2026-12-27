@@ -24,11 +24,17 @@ enum Qwen35LlmHeaderKey {
     QWEN35_LINEAR_VALUE_HEAD_DIM = 17,
     QWEN35_LINEAR_N_KEY_HEADS = 18,
     QWEN35_LINEAR_N_VALUE_HEADS = 19,
+    QWEN35_EXPERT_FLOAT_TYPE = 20,
+    QWEN35_N_EXPERTS = 21,
+    QWEN35_N_ACTIVE_EXPERTS = 22,
+    QWEN35_MOE_HIDDEN_DIM = 23,
+    QWEN35_SHARED_HIDDEN_DIM = 24,
 };
 
 enum Qwen35LlmArchType {
     QWEN35 = 0xABCE01,
     QWEN35_STARTLUX_INSTANT = 0xABCE02,
+    QWEN35_MOE = 0xABCE03,
 };
 
 struct Qwen35LlmHeader : public LlmHeader {
@@ -49,6 +55,12 @@ struct Qwen35LlmHeader : public LlmHeader {
     NnUint linearValueHeadDim;
     NnUint linearNKeyHeads;
     NnUint linearNValueHeads;
+    // MoE fields (QWEN35_MOE only)
+    NnFloatType expertType;
+    NnUint nExperts;
+    NnUint nActiveExperts;
+    NnUint moeHiddenDim;
+    NnUint sharedHiddenDim;
 };
 
 struct Qwen35Graph : public LlmGraph {
@@ -67,11 +79,16 @@ struct Qwen35Graph : public LlmGraph {
     NnRowMatmulSlice w1Slice;
     NnColMatmulSlice w2Slice;
     NnRowMatmulSlice w3Slice;
+    NnRowMatmulSlice shared1Slice;
+    NnColMatmulSlice shared2Slice;
+    NnRowMatmulSlice shared3Slice;
     NnRowMatmulSlice wclsSlice;
     NnUint xPipeIndex;
     NnSize3D tokenEmbeddingSize;
     NnSize3D rmsNormSize;
     NnSize3D qkRmsNormSize;
+    NnSize3D moeGateSize;
+    NnSize3D sharedGateSize;
 };
 
 #endif

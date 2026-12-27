@@ -98,6 +98,8 @@ tokenizer-test: src/tokenizer-test.cpp nn-quants.o nn-core.o llamafile-sgemm.o n
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(LIBS)
 dsv41-kernel-test: src/nn/dsv41-kernel-test.cpp nn-quants.o nn-core.o nn-executor.o llamafile-sgemm.o nn-cpu-ops.o nn-cpu.o
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(LIBS)
+qwen35-moe-test: src/nn/qwen35-moe-test.cpp nn-quants.o nn-core.o nn-executor.o nn-network.o llamafile-sgemm.o nn-cpu-ops.o nn-cpu.o graph.o $(MODEL_OBJS)
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(LIBS)
 dsv41-ops-test: src/nn/dsv41-ops-test.cpp nn-quants.o nn-core.o nn-executor.o nn-network.o llamafile-sgemm.o nn-cpu-ops.o nn-cpu.o graph.o $(MODEL_OBJS)
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(LIBS)
 dllama: src/dllama.cpp nn-quants.o nn-core.o nn-executor.o nn-network.o llamafile-sgemm.o nn-cpu-ops.o nn-cpu.o tokenizer.o graph.o $(MODEL_OBJS) app.o ${DEPS}
