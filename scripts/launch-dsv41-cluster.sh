@@ -34,6 +34,7 @@ export DLLAMA_WEIGHT_CACHE="${DLLAMA_WEIGHT_CACHE:-1}"
 export DLLAMA_KV_CACHE_SLOTS=8
 export DLLAMA_DSA_MODEL=$M/dllama_dsa_dsv41_q80.m
 export DLLAMA_DSPARK_MODEL=$M/dllama_dspark_dsv41_mxfp4_q80.m
+export DLLAMA_ABLITERATE_EDIT="${DLLAMA_ABLITERATE_EDIT:-$M/dsv41_openuncensored_edit/edit.safetensors}"
 export DLLAMA_DSPARK_CONF_FILE=/tmp/dspark_conf.txt
 export DLLAMA_MOE_TOPP_FILE=/tmp/moe_topp.txt
 export DLLAMA_YOCO_KEEP_FILE=/tmp/yoco_keep.txt

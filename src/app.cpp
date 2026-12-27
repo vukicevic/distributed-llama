@@ -621,6 +621,11 @@ void runInferenceApp(AppCliArgs *args, void (*handler)(AppInferenceContext *cont
         mixEnv("DLLAMA_DSA_IDX_I8");
         mixEnv("DLLAMA_ENGRAM_RAM");
         mixEnv("DLLAMA_NO_REPACK");
+        const char *ablitEdit = std::getenv("DLLAMA_ABLITERATE_EDIT");
+        if (ablitEdit != nullptr && ablitEdit[0] != 0 && !(ablitEdit[0] == '0' && ablitEdit[1] == 0)) {
+            mixFile(ablitEdit);
+            mixEnv("DLLAMA_ABLITERATE_SCALE");
+        }
         return (h == 0ULL) ? 1ULL : h;
     };
 

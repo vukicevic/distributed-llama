@@ -3,7 +3,9 @@
 #include "../../mmap.hpp"
 #include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -437,6 +439,382 @@ static void convertQ80ToQ40(const NnByte *srcQ80, std::vector<NnByte> &dstQ40, N
         ts.emplace_back(work, b0, b1);
     }
     for (auto &th : ts) th.join();
+}
+
+// ---------------------------------------------------------------------------
+// On-the-fly abliteration projection from safetensors edit file
+// (e.g. OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored edit.safetensors):
+//   W' = W - (scale * s) * B * (B^T * W)
+// applied in F32 during weight load right before Q4_0 / Q8_0 quantization.
+// ---------------------------------------------------------------------------
+struct Dsv4AbliterateEdit {
+    bool active = false;
+    std::string path;
+    float scale = 1.0f;
+    NnUint dim = 0u;
+    NnUint rank = 0u;
+    std::vector<std::vector<float>> basis; // [layer][dim * rank], row-major
+    std::vector<float> woBStrength;        // [layer]
+    std::vector<float> shW2Strength;       // [layer]
+    NnUint nWoB = 0u;
+    NnUint nShW2 = 0u;
+
+    static bool skipWs(const std::string &s, size_t &p) {
+        while (p < s.size() && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n' || s[p] == '\r')) p++;
+        return p < s.size();
+    }
+
+    static bool parseJsonString(const std::string &s, size_t &p, std::string &out) {
+        if (!skipWs(s, p) || s[p] != '"') return false;
+        p++;
+        out.clear();
+        while (p < s.size()) {
+            char c = s[p++];
+            if (c == '"') return true;
+            if (c == '\\' && p < s.size()) {
+                out.push_back(s[p++]);
+            } else {
+                out.push_back(c);
+            }
+        }
+        return false;
+    }
+
+    static bool skipJsonValue(const std::string &s, size_t &p, size_t &valStart, size_t &valEnd) {
+        if (!skipWs(s, p)) return false;
+        valStart = p;
+        char c = s[p];
+        if (c == '"') {
+            std::string dummy;
+            if (!parseJsonString(s, p, dummy)) return false;
+            valEnd = p;
+            return true;
+        }
+        if (c == '{' || c == '[') {
+            char openC = c;
+            char closeC = (c == '{') ? '}' : ']';
+            int depth = 0;
+            bool inStr = false;
+            while (p < s.size()) {
+                char ch = s[p++];
+                if (inStr) {
+                    if (ch == '\\' && p < s.size()) { p++; continue; }
+                    if (ch == '"') inStr = false;
+                } else {
+                    if (ch == '"') inStr = true;
+                    else if (ch == openC) depth++;
+                    else if (ch == closeC) {
+                        depth--;
+                        if (depth == 0) { valEnd = p; return true; }
+                    }
+                }
+            }
+            return false;
+        }
+        while (p < s.size() && s[p] != ',' && s[p] != '}' && s[p] != ']') p++;
+        valEnd = p;
+        return valEnd > valStart;
+    }
+
+    static bool parseUintArray(const std::string &obj, const char *keyName, std::vector<uint64_t> &out) {
+        out.clear();
+        std::string pat = std::string("\"") + keyName + "\"";
+        size_t pos = obj.find(pat);
+        if (pos == std::string::npos) return false;
+        pos = obj.find('[', pos + pat.size());
+        if (pos == std::string::npos) return false;
+        pos++;
+        while (pos < obj.size()) {
+            while (pos < obj.size() && (obj[pos] == ' ' || obj[pos] == ',' || obj[pos] == '\t' || obj[pos] == '\n' || obj[pos] == '\r')) pos++;
+            if (pos >= obj.size() || obj[pos] == ']') return pos < obj.size();
+            char *endp = nullptr;
+            unsigned long long v = std::strtoull(obj.c_str() + pos, &endp, 10);
+            if (endp == obj.c_str() + pos) return false;
+            out.push_back((uint64_t)v);
+            pos = (size_t)(endp - obj.c_str());
+        }
+        return false;
+    }
+
+    static bool parseStrField(const std::string &obj, const char *keyName, std::string &out) {
+        std::string pat = std::string("\"") + keyName + "\"";
+        size_t pos = obj.find(pat);
+        if (pos == std::string::npos) return false;
+        pos = obj.find(':', pos + pat.size());
+        if (pos == std::string::npos) return false;
+        pos++;
+        return parseJsonString(obj, pos, out);
+    }
+
+    void loadFromEnv(NnUint nLayers, NnUint modelDim) {
+        const char *envPath = std::getenv("DLLAMA_ABLITERATE_EDIT");
+        if (envPath == nullptr || envPath[0] == 0 || (envPath[0] == '0' && envPath[1] == 0))
+            return;
+
+        scale = 1.0f;
+        const char *envScale = std::getenv("DLLAMA_ABLITERATE_SCALE");
+        if (envScale != nullptr && envScale[0] != 0) {
+            char *endp = nullptr;
+            float s = std::strtof(envScale, &endp);
+            if (endp == envScale || !std::isfinite(s))
+                throw std::runtime_error(std::string("Invalid DLLAMA_ABLITERATE_SCALE: ") + envScale);
+            scale = s;
+        }
+        if (std::fabs(scale) < 1e-9f)
+            return;
+
+        path = envPath;
+        dim = modelDim;
+        std::ifstream f(path, std::ios::binary | std::ios::ate);
+        if (!f)
+            throw std::runtime_error("Cannot open DLLAMA_ABLITERATE_EDIT file: " + path);
+        const std::streamsize fileSize = f.tellg();
+        if (fileSize < 16)
+            throw std::runtime_error("Invalid safetensors file (too small): " + path);
+        f.seekg(0, std::ios::beg);
+
+        uint64_t headerLen = 0;
+        f.read(reinterpret_cast<char *>(&headerLen), sizeof(headerLen));
+        if (!f || headerLen == 0 || headerLen > 64u * 1024u * 1024u || 8ULL + headerLen > (uint64_t)fileSize)
+            throw std::runtime_error("Invalid safetensors header length in: " + path);
+
+        std::string header(headerLen, '\0');
+        f.read(&header[0], (std::streamsize)headerLen);
+        if (!f)
+            throw std::runtime_error("Failed reading safetensors header: " + path);
+
+        const uint64_t dataBase = 8ULL + headerLen;
+        const uint64_t dataBytes = (uint64_t)fileSize - dataBase;
+        std::vector<NnByte> rawData((size_t)dataBytes);
+        if (dataBytes > 0) {
+            f.read(reinterpret_cast<char *>(rawData.data()), (std::streamsize)dataBytes);
+            if (!f)
+                throw std::runtime_error("Failed reading safetensors data: " + path);
+        }
+
+        basis.assign(nLayers, {});
+        woBStrength.assign(nLayers, 0.0f);
+        shW2Strength.assign(nLayers, 0.0f);
+
+        size_t p = 0;
+        if (!skipWs(header, p) || header[p] != '{')
+            throw std::runtime_error("Malformed safetensors JSON header: " + path);
+        p++;
+        while (skipWs(header, p)) {
+            if (header[p] == '}') break;
+            if (header[p] == ',') { p++; continue; }
+            std::string key;
+            if (!parseJsonString(header, p, key))
+                throw std::runtime_error("Malformed key in safetensors JSON: " + path);
+            if (!skipWs(header, p) || header[p] != ':')
+                throw std::runtime_error("Expected ':' in safetensors JSON: " + path);
+            p++;
+            size_t vs = 0, ve = 0;
+            if (!skipJsonValue(header, p, vs, ve))
+                throw std::runtime_error("Malformed value in safetensors JSON: " + path);
+            if (key == "__metadata__") continue;
+
+            const std::string obj = header.substr(vs, ve - vs);
+            std::string dtype;
+            std::vector<uint64_t> shape, offsets;
+            if (!parseStrField(obj, "dtype", dtype) || !parseUintArray(obj, "shape", shape) || !parseUintArray(obj, "data_offsets", offsets) || offsets.size() != 2u)
+                throw std::runtime_error("Malformed tensor entry '" + key + "' in " + path);
+            if (dtype != "F32")
+                throw std::runtime_error("Unsupported dtype '" + dtype + "' for '" + key + "' (expected F32)");
+            if (offsets[0] > offsets[1] || offsets[1] > dataBytes)
+                throw std::runtime_error("Out-of-bounds data_offsets for '" + key + "' in " + path);
+            const size_t nBytes = (size_t)(offsets[1] - offsets[0]);
+            const float *srcF32 = reinterpret_cast<const float *>(rawData.data() + offsets[0]);
+
+            if (key.rfind("basis.layer", 0) == 0) {
+                char *endp = nullptr;
+                unsigned long layer = std::strtoul(key.c_str() + 11, &endp, 10);
+                if (endp == key.c_str() + 11 || *endp != '\0') continue;
+                if (layer >= nLayers) continue;
+                if (shape.size() != 2u || shape[0] != (uint64_t)modelDim || shape[1] < 1u || shape[1] > 16u)
+                    throw std::runtime_error("Unexpected basis shape for '" + key + "'");
+                if (rank == 0u) rank = (NnUint)shape[1];
+                else if (rank != (NnUint)shape[1])
+                    throw std::runtime_error("Inconsistent basis rank across layers in " + path);
+                const size_t expectBytes = (size_t)(shape[0] * shape[1] * sizeof(float));
+                if (nBytes != expectBytes)
+                    throw std::runtime_error("Byte size mismatch for '" + key + "'");
+                basis[layer].assign(srcF32, srcF32 + (size_t)(shape[0] * shape[1]));
+            } else if (key.rfind("strength.layer", 0) == 0) {
+                char *endp = nullptr;
+                unsigned long layer = std::strtoul(key.c_str() + 14, &endp, 10);
+                if (endp == key.c_str() + 14 || layer >= nLayers) continue;
+                if (nBytes != sizeof(float))
+                    throw std::runtime_error("Expected scalar F32 strength for '" + key + "'");
+                const std::string suffix(endp);
+                if (suffix == ".attn.wo_b") {
+                    woBStrength[layer] = srcF32[0];
+                    if (std::fabs(srcF32[0]) > 0.0f) nWoB++;
+                } else if (suffix == ".ffn.shared_experts.w2") {
+                    shW2Strength[layer] = srcF32[0];
+                    if (std::fabs(srcF32[0]) > 0.0f) nShW2++;
+                }
+            }
+        }
+
+        if (rank == 0u || (nWoB == 0u && nShW2 == 0u))
+            throw std::runtime_error("No usable abliteration basis/strength tensors found in " + path);
+
+        // Validate every targeted layer has its basis loaded
+        for (NnUint il = 0u; il < nLayers; il++) {
+            if ((std::fabs(woBStrength[il]) > 0.0f || std::fabs(shW2Strength[il]) > 0.0f) && basis[il].empty())
+                throw std::runtime_error("Missing basis.layer" + std::to_string(il) + " in " + path);
+        }
+
+        active = true;
+        printf("🔓 On-the-fly abliteration loaded (%s): rank=%u, scale=%.2f, %u wo_b + %u sh_w2 tensors\n",
+            path.c_str(), rank, scale, nWoB, nShW2);
+        fflush(stdout);
+    }
+
+    bool lookup(const char *opName, NnUint layer, float &outSEff, const float *&outBasis) const {
+        if (!active || layer >= basis.size() || basis[layer].empty()) return false;
+        float s = 0.0f;
+        if (std::strcmp(opName, "block_wo_b") == 0) {
+            s = woBStrength[layer];
+        } else if (std::strcmp(opName, "block_sh_w2") == 0) {
+            s = shW2Strength[layer];
+        } else {
+            return false;
+        }
+        outSEff = s * scale;
+        if (std::fabs(outSEff) < 1e-9f) return false;
+        outBasis = basis[layer].data();
+        return true;
+    }
+};
+
+// Project W' = W - sEff * B * (B^T * W) in F32 on a row-major [outDim x inDim] Q8_0 matrix
+// and quantize directly into dstType (F_Q40 or F_Q80) with 16 threads, column-block tiled.
+static void projectAndQuantizeColWeight(
+    const NnByte *srcQ80,
+    std::vector<NnByte> &dstOut,
+    NnUint outDim,
+    NnUint inDim,
+    NnFloatType dstType,
+    const float *basis,
+    NnUint rank,
+    float sEff,
+    double *outProjRatio
+) {
+    assert(inDim % Q80_BLOCK_SIZE == 0u);
+    assert(Q80_BLOCK_SIZE == Q40_BLOCK_SIZE);
+    assert(rank >= 1u && rank <= 16u);
+    const NnSize nBlocksPerRow = inDim / Q80_BLOCK_SIZE;
+    const NnSize totalBlocks = (NnSize)outDim * nBlocksPerRow;
+    const bool toQ40 = (dstType == F_Q40);
+    if (!toQ40 && dstType != F_Q80)
+        throw std::runtime_error("projectAndQuantizeColWeight only supports F_Q40 or F_Q80 destination");
+
+    dstOut.resize(totalBlocks * (toQ40 ? sizeof(NnBlockQ40) : sizeof(NnBlockQ80)));
+    const NnBlockQ80 *src = reinterpret_cast<const NnBlockQ80 *>(srcQ80);
+    NnBlockQ40 *dst40 = toQ40 ? reinterpret_cast<NnBlockQ40 *>(dstOut.data()) : nullptr;
+    NnBlockQ80 *dst80 = toQ40 ? nullptr : reinterpret_cast<NnBlockQ80 *>(dstOut.data());
+
+    const NnUint hwT = std::max<NnUint>(1u, std::min<NnUint>(16u, (NnUint)std::thread::hardware_concurrency()));
+    const NnUint nT = (nBlocksPerRow >= 16u) ? std::min<NnUint>(hwT, (NnUint)nBlocksPerRow) : 1u;
+    std::vector<double> tBeforeSq(nT, 0.0);
+    std::vector<double> tAfterSq(nT, 0.0);
+
+    auto work = [&](NnUint tid, NnSize b0, NnSize b1) {
+        std::vector<float> tile((size_t)outDim * Q80_BLOCK_SIZE);
+        double cBefore[16][Q80_BLOCK_SIZE];
+        double cAfter[16][Q80_BLOCK_SIZE];
+        float qrow[Q80_BLOCK_SIZE];
+        double localBeforeSq = 0.0;
+        double localAfterSq = 0.0;
+
+        for (NnSize b = b0; b < b1; b++) {
+            for (NnUint k = 0u; k < rank; k++)
+                std::memset(cBefore[k], 0, sizeof(cBefore[k]));
+
+            // Pass 1: dequantize column-block b across all outDim rows & compute C = B^T * W_b
+            for (NnUint r = 0u; r < outDim; r++) {
+                float *row = &tile[(size_t)r * Q80_BLOCK_SIZE];
+                dequantizeQ80toF32(&src[(NnSize)r * nBlocksPerRow + b], row, Q80_BLOCK_SIZE, 1u, 0u);
+                const float *br = &basis[(size_t)r * rank];
+                for (NnUint k = 0u; k < rank; k++) {
+                    const double bv = (double)br[k];
+                    double *ck = cBefore[k];
+                    for (NnUint c = 0u; c < Q80_BLOCK_SIZE; c++)
+                        ck[c] += bv * (double)row[c];
+                }
+            }
+
+            if (outProjRatio != nullptr) {
+                for (NnUint k = 0u; k < rank; k++) {
+                    std::memset(cAfter[k], 0, sizeof(cAfter[k]));
+                    for (NnUint c = 0u; c < Q80_BLOCK_SIZE; c++)
+                        localBeforeSq += cBefore[k][c] * cBefore[k][c];
+                }
+            }
+
+            // Pass 2: W'_b = W_b - sEff * B * C, then quantize directly to destination format
+            for (NnUint r = 0u; r < outDim; r++) {
+                float *row = &tile[(size_t)r * Q80_BLOCK_SIZE];
+                const float *br = &basis[(size_t)r * rank];
+                for (NnUint k = 0u; k < rank; k++) {
+                    const double sb = (double)sEff * (double)br[k];
+                    const double *ck = cBefore[k];
+                    for (NnUint c = 0u; c < Q80_BLOCK_SIZE; c++)
+                        row[c] -= (float)(sb * ck[c]);
+                }
+                const NnSize dstIdx = (NnSize)r * nBlocksPerRow + b;
+                if (toQ40) {
+                    quantizeF32toQ40(row, &dst40[dstIdx], Q40_BLOCK_SIZE, 1u, 0u);
+                    if (outProjRatio != nullptr)
+                        dequantizeQ40toF32(&dst40[dstIdx], qrow, Q40_BLOCK_SIZE, 1u, 0u);
+                } else {
+                    quantizeF32toQ80(row, &dst80[dstIdx], Q80_BLOCK_SIZE, 1u, 0u);
+                    if (outProjRatio != nullptr)
+                        dequantizeQ80toF32(&dst80[dstIdx], qrow, Q80_BLOCK_SIZE, 1u, 0u);
+                }
+                if (outProjRatio != nullptr) {
+                    for (NnUint k = 0u; k < rank; k++) {
+                        const double bv = (double)br[k];
+                        double *ak = cAfter[k];
+                        for (NnUint c = 0u; c < Q80_BLOCK_SIZE; c++)
+                            ak[c] += bv * (double)qrow[c];
+                    }
+                }
+            }
+
+            if (outProjRatio != nullptr) {
+                for (NnUint k = 0u; k < rank; k++)
+                    for (NnUint c = 0u; c < Q80_BLOCK_SIZE; c++)
+                        localAfterSq += cAfter[k][c] * cAfter[k][c];
+            }
+        }
+        tBeforeSq[tid] = localBeforeSq;
+        tAfterSq[tid] = localAfterSq;
+    };
+
+    if (nT <= 1u) {
+        work(0u, 0u, nBlocksPerRow);
+    } else {
+        std::vector<std::thread> ts;
+        ts.reserve(nT);
+        for (NnUint t = 0u; t < nT; t++) {
+            const NnSize b0 = nBlocksPerRow * t / nT;
+            const NnSize b1 = nBlocksPerRow * (t + 1u) / nT;
+            ts.emplace_back(work, t, b0, b1);
+        }
+        for (auto &th : ts) th.join();
+    }
+
+    if (outProjRatio != nullptr) {
+        double bSq = 0.0, aSq = 0.0;
+        for (NnUint t = 0u; t < nT; t++) {
+            bSq += tBeforeSq[t];
+            aSq += tAfterSq[t];
+        }
+        *outProjRatio = (bSq > 0.0) ? std::sqrt(aSq / bSq) : 0.0;
+    }
 }
 
 std::unique_ptr<LlmGraph> Dsv41LlmModel::buildGraph(
@@ -1324,6 +1702,11 @@ void Dsv41LlmModel::loadGraph(const char *path, LlmGraph *baseGraph, NnRootWeigh
         }
     };
 
+    Dsv4AbliterateEdit ablit;
+    ablit.loadFromEnv(h->nLayers, h->dim);
+    NnUint ablitApplied = 0u;
+    double ablitSec = 0.0;
+
     printf("💿 Loading DeepSeek-V4.1 weights...\n");
     NnSize offset = h->headerSize;
     std::vector<NnByte> engramWeightBuf;
@@ -1418,7 +1801,25 @@ void Dsv41LlmModel::loadGraph(const char *path, LlmGraph *baseGraph, NnRootWeigh
         };
         const auto colConv = [&](const char *name, NnUint layer, NnColMatmulSlice &fileSlice, NnColMatmulSlice &dstSlice) {
             NnByte *raw = take(fileSlice.size.nBytes);
-            if (dstSlice.size.floatType != h->weightType) {
+            float sEff = 0.0f;
+            const float *basisPtr = nullptr;
+            if (ablit.lookup(name, layer, sEff, basisPtr)) {
+                if (h->weightType != F_Q80)
+                    throw std::runtime_error("On-the-fly abliteration requires F_Q80 source weights");
+                const bool logParity = (layer == 0u && std::strcmp(name, "block_wo_b") == 0)
+                    || (layer == 10u && std::strcmp(name, "block_sh_w2") == 0);
+                double projRatio = 0.0;
+                const auto t0 = std::chrono::steady_clock::now();
+                projectAndQuantizeColWeight(raw, q4Tmp, fileSlice.d, fileSlice.n, dstSlice.size.floatType,
+                    basisPtr, ablit.rank, sEff, logParity ? &projRatio : nullptr);
+                ablitSec += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                ablitApplied++;
+                if (logParity) {
+                    printf("🔓 Abliterate L%u %s (s=%.4f): proj_ratio=%.4f\n", layer, name, sEff, projRatio);
+                    fflush(stdout);
+                }
+                loader->loadColMatmulSlices(name, layer, 0u, &dstSlice, q4Tmp.data());
+            } else if (dstSlice.size.floatType != h->weightType) {
                 convertQ80ToQ40(raw, q4Tmp, fileSlice.size.nBytes);
                 loader->loadColMatmulSlices(name, layer, 0u, &dstSlice, q4Tmp.data());
             } else {
@@ -1535,7 +1936,25 @@ void Dsv41LlmModel::loadGraph(const char *path, LlmGraph *baseGraph, NnRootWeigh
     };
     const auto colConvM = [&](const char *name, NnUint layer, NnColMatmulSlice &fileSlice, NnColMatmulSlice &dstSlice) {
         NnByte *raw = take(fileSlice.size.nBytes);
-        if (dstSlice.size.floatType != h->weightType) {
+        float sEff = 0.0f;
+        const float *basisPtr = nullptr;
+        if (ablit.lookup(name, layer, sEff, basisPtr)) {
+            if (h->weightType != F_Q80)
+                throw std::runtime_error("On-the-fly abliteration requires F_Q80 source weights");
+            const bool logParity = (layer == 0u && std::strcmp(name, "block_wo_b") == 0)
+                || (layer == 10u && std::strcmp(name, "block_sh_w2") == 0);
+            double projRatio = 0.0;
+            const auto t0 = std::chrono::steady_clock::now();
+            projectAndQuantizeColWeight(raw, q4Tmp, fileSlice.d, fileSlice.n, dstSlice.size.floatType,
+                basisPtr, ablit.rank, sEff, logParity ? &projRatio : nullptr);
+            ablitSec += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            ablitApplied++;
+            if (logParity) {
+                printf("🔓 Abliterate L%u %s (s=%.4f): proj_ratio=%.4f\n", layer, name, sEff, projRatio);
+                fflush(stdout);
+            }
+            loader->loadColMatmulSlices(name, layer, 0u, &dstSlice, q4Tmp.data());
+        } else if (dstSlice.size.floatType != h->weightType) {
             convertQ80ToQ40(raw, q4Tmp, fileSlice.size.nBytes);
             loader->loadColMatmulSlices(name, layer, 0u, &dstSlice, q4Tmp.data());
         } else {
@@ -1763,6 +2182,10 @@ void Dsv41LlmModel::loadGraph(const char *path, LlmGraph *baseGraph, NnRootWeigh
         drowConv("dspark_markov_w2", 0u, g->dsparkMarkovW2Slice, g->dsparkMarkovW2QSlice);
         dall("dspark_conf_proj", 0u, g->dsparkConfProjSize.nBytes);
         printf("💿 DSpark weights loaded (%zu of %zu bytes used)\n", (size_t)doff, (size_t)h->dsparkFileSize);
+        fflush(stdout);
+    }
+    if (ablit.active) {
+        printf("🔓 Applied on-the-fly abliteration to %u tensors in %.2fs\n", ablitApplied, ablitSec);
         fflush(stdout);
     }
     loader->finish();
