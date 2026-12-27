@@ -509,6 +509,7 @@ public:
         tokenizer->resetDecoder();
         eosDetector->reset();
 
+        bool thinkPenaltyReset = false;
         // returns true at the end of the reply
         const auto emit = [&](int nextToken) -> bool {
             char *piece = tokenizer->decode(nextToken);
@@ -528,6 +529,13 @@ public:
                     buffer += deltaStr;
                 }
                 eosDetector->reset();
+            }
+            if (sampler->hasPenalties()) {
+                sampler->recordGeneratedToken(nextToken);
+                if (!thinkPenaltyReset && buffer.find("</think>") != std::string::npos) {
+                    sampler->resetPenaltyHistory();
+                    thinkPenaltyReset = true;
+                }
             }
             return eosType == EOS;
         };
@@ -676,12 +684,18 @@ private:
                 request.parsedJson,
                 args->temperature,
                 args->topp,
-                args->seed);
+                args->seed,
+                args->minp,
+                args->presencePenalty,
+                args->frequencyPenalty);
         } catch (const nlohmann::json::exception &e) {
             throw HttpRequestException(e.what());
         }
         sampler->setTemp(params.temperature);
         sampler->setTopp(params.top_p);
+        sampler->setMinp(params.min_p);
+        sampler->setPenalties(params.presence_penalty, params.frequency_penalty);
+        sampler->resetPenaltyHistory();
         if (params.has_seed)
             sampler->setSeed(params.seed);
         if (!params.tools.empty()) {
@@ -800,6 +814,9 @@ void usage() {
     fprintf(stderr, "        [--workers <ip:port> ...]\n");
     fprintf(stderr, "        [--temperature <temp>]\n");
     fprintf(stderr, "        [--topp <t>]\n");
+    fprintf(stderr, "        [--minp <p>]\n");
+    fprintf(stderr, "        [--presence-penalty <p>]\n");
+    fprintf(stderr, "        [--frequency-penalty <p>]\n");
     fprintf(stderr, "        [--seed <s>]\n");
     fprintf(stderr, "Example:\n");
     fprintf(stderr, "  sudo nice -n -20 ./dllama-api --port 9990 --nthreads 4 \\\n");

@@ -85,7 +85,12 @@ private:
     ProbIndex *probindex;
     float temperature;
     float topp;
+    float minp;
+    float presencePenalty;
+    float frequencyPenalty;
     unsigned long long rngState;
+    std::unordered_map<int, unsigned int> tokenCounts;
+    std::vector<int> tempTokens;
 
 public:
     Sampler(int vocab_size, float temperature, float topp, unsigned long long rngSeed);
@@ -96,8 +101,19 @@ public:
     float sampleFloat();
     void setTemp(float temp);
     void setTopp(float p);
+    void setMinp(float p);
+    void setPenalties(float presence, float frequency);
     float getTemp() const { return temperature; }
     float getTopp() const { return topp; }
+    float getMinp() const { return minp; }
+    float getPresencePenalty() const { return presencePenalty; }
+    float getFrequencyPenalty() const { return frequencyPenalty; }
+    bool hasPenalties() const { return presencePenalty != 0.0f || frequencyPenalty != 0.0f; }
+    float getTokenPenalty(int token) const;
+    void resetPenaltyHistory();
+    void recordGeneratedToken(int token);
+    void pushTempToken(int token);
+    void clearTempTokens();
     void setSeed(unsigned long long rngSeed);
 };
 

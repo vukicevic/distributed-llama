@@ -2193,6 +2193,12 @@ unsigned int StructuredOutputMatcher::getConstrainedProbs(
                 }
             }
         }
+        if (sampler != nullptr && sampler->hasPenalties()) {
+            for (size_t i = 0; i < cands.size(); i++) {
+                const float pen = sampler->getTokenPenalty(cands[i].idx);
+                if (pen != 0.0f) cands[i].v -= pen;
+            }
+        }
         std::sort(cands.begin(), cands.end(), [](const Cand &a, const Cand &b) {
             return a.v > b.v || (a.v == b.v && a.idx < b.idx);
         });
@@ -2210,7 +2216,7 @@ unsigned int StructuredOutputMatcher::getConstrainedProbs(
             outProbs[0] = 1.0f;
             return 1u;
         }
-        const size_t keep = std::min<size_t>(cap, valid.size());
+        size_t keep = std::min<size_t>(cap, valid.size());
         float probs[256];
         const float maxL = valid[0].v / temp;
         float sum = 0.0f;
@@ -2220,6 +2226,20 @@ unsigned int StructuredOutputMatcher::getConstrainedProbs(
         }
         const float invSum = (sum > 0.0f) ? (1.0f / sum) : 1.0f;
         for (size_t i = 0; i < keep; i++) probs[i] *= invSum;
+
+        const float minp = (sampler != nullptr) ? sampler->getMinp() : 0.0f;
+        if (minp > 0.0f && minp < 1.0f && keep > 1u) {
+            const float minThresh = minp * probs[0];
+            size_t minKeep = 1u;
+            float keptSum = probs[0];
+            while (minKeep < keep && probs[minKeep] >= minThresh) {
+                keptSum += probs[minKeep];
+                minKeep++;
+            }
+            const float invKept = (keptSum > 0.0f) ? (1.0f / keptSum) : 1.0f;
+            for (size_t i = 0; i < minKeep; i++) probs[i] *= invKept;
+            keep = minKeep;
+        }
 
         if (topp <= 0.0f || topp >= 1.0f) {
             for (size_t i = 0; i < keep; i++) {

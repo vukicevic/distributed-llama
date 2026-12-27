@@ -328,6 +328,9 @@ public:
                     if (soMatcher != nullptr) {
                         soMatcher->acceptToken(prevTok);
                     }
+                    if (sampler->hasPenalties()) {
+                        sampler->pushTempToken(prevTok);
+                    }
                     if (autoMode && autoCurve) {
                         const double calibStep = (i < 8u && stepConfCnt[i] >= 12u)
                             ? std::max(0.72, std::min(1.18, emaConfActStep[i] / std::max(0.10, emaConfPredStep[i])))
@@ -377,6 +380,9 @@ public:
                 }
                 if (soMatcher != nullptr) {
                     soMatcher->rollback(draftCkpt);
+                }
+                if (sampler->hasPenalties()) {
+                    sampler->clearTempTokens();
                 }
                 if (autoMode && autoCurve && !suffixOverride && draft.size() > bestK) {
                     draft.resize(bestK);
@@ -472,6 +478,7 @@ public:
             // 100% lossless mini-tree verification: sample exact next0 ~ P_0, accept matching branch b in [1..treeBranches]!
             const int next0 = pickConstrained(0u);
             if (soMatcher != nullptr) soMatcher->acceptToken(next0);
+            if (sampler->hasPenalties()) sampler->pushTempToken(next0);
             out.push_back(next0);
             if (!(soMatcher != nullptr && soMatcher->isFinished())) {
                 for (NnUint b = 1u; b <= treeBranches; b++) {
@@ -510,6 +517,7 @@ public:
                     const float u = sampler->sampleFloat();
                     if (qVal > 0.0f && u * qVal < pVal) {
                         if (soMatcher != nullptr) soMatcher->acceptToken(dTok);
+                        if (sampler->hasPenalties()) sampler->pushTempToken(dTok);
                         out.push_back(dTok);
                         a++;
                         if (soMatcher != nullptr && soMatcher->isFinished()) break;
@@ -549,6 +557,7 @@ public:
                 }
                 const int next = pickConstrained(a);
                 if (soMatcher != nullptr) soMatcher->acceptToken(next);
+                if (sampler->hasPenalties()) sampler->pushTempToken(next);
                 out.push_back(next);
                 if (soMatcher != nullptr && soMatcher->isFinished()) break;
                 if (a < draft.size() && draft[a] == next)
@@ -557,6 +566,7 @@ public:
                     break;
             }
         }
+        if (sampler->hasPenalties()) sampler->clearTempTokens();
 
         nForwards++;
         nDrafted += (treeBranches > 0u) ? 1u : (NnUint)draft.size();

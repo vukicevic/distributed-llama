@@ -164,6 +164,9 @@ struct InferenceParams {
     int max_tokens;
     float temperature;
     float top_p;
+    float min_p;
+    float presence_penalty;
+    float frequency_penalty;
     std::vector<std::string> stop;
     bool stream;
     unsigned long long seed;
@@ -371,10 +374,14 @@ static int parseReasoningEffortValue(const json &val) {
     return -1;
 }
 
-InferenceParams parseInferenceParams(json &json, float defaultTemperature, float defaultTopp, unsigned long long defaultSeed) {
+InferenceParams parseInferenceParams(json &json, float defaultTemperature, float defaultTopp, unsigned long long defaultSeed,
+    float defaultMinp = 0.0f, float defaultPresencePenalty = 0.0f, float defaultFrequencyPenalty = 0.0f) {
     InferenceParams params;
     params.temperature = defaultTemperature;
     params.top_p = defaultTopp;
+    params.min_p = defaultMinp;
+    params.presence_penalty = defaultPresencePenalty;
+    params.frequency_penalty = defaultFrequencyPenalty;
     params.seed = defaultSeed;
     params.has_seed = false;
     params.reasoning_effort = -1;
@@ -390,6 +397,12 @@ InferenceParams parseInferenceParams(json &json, float defaultTemperature, float
         params.temperature = json["temperature"].template get<float>();
     if (json.contains("top_p") && !json["top_p"].is_null())
         params.top_p = json["top_p"].template get<float>();
+    if (json.contains("min_p") && !json["min_p"].is_null())
+        params.min_p = json["min_p"].template get<float>();
+    if (json.contains("presence_penalty") && !json["presence_penalty"].is_null())
+        params.presence_penalty = json["presence_penalty"].template get<float>();
+    if (json.contains("frequency_penalty") && !json["frequency_penalty"].is_null())
+        params.frequency_penalty = json["frequency_penalty"].template get<float>();
     if (json.contains("seed") && !json["seed"].is_null()) {
         params.seed = json["seed"].template get<unsigned long long>();
         params.has_seed = true;

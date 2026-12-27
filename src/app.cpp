@@ -59,6 +59,9 @@ AppCliArgs AppCliArgs::parse(
     args.port = 9990;
     args.temperature = 0.8f;
     args.topp = 0.9f;
+    args.minp = 0.0f;
+    args.presencePenalty = 0.0f;
+    args.frequencyPenalty = 0.0f;
     args.steps = 0;
     args.specDraft = 0;
     args.seed = (unsigned long long)time(nullptr);
@@ -147,6 +150,12 @@ AppCliArgs AppCliArgs::parse(
             args.temperature = atof(value);
         } else if (std::strcmp(name, "--topp") == 0) {
             args.topp = atof(value);
+        } else if (std::strcmp(name, "--minp") == 0 || std::strcmp(name, "--min-p") == 0) {
+            args.minp = atof(value);
+        } else if (std::strcmp(name, "--presence-penalty") == 0) {
+            args.presencePenalty = atof(value);
+        } else if (std::strcmp(name, "--frequency-penalty") == 0) {
+            args.frequencyPenalty = atof(value);
         } else if (std::strcmp(name, "--seed") == 0) {
             args.seed = atoll(value);
         } else if (std::strcmp(name, "--chat-template") == 0) {
@@ -550,6 +559,8 @@ void runInferenceApp(AppCliArgs *args, void (*handler)(AppInferenceContext *cont
         printf("Tokenizer vocab size (%d) does not match the model vocab size (%d)\n", tokenizer.vocabSize, header->vocabSize);
 
     Sampler sampler(tokenizer.vocabSize, args->temperature, args->topp, args->seed);
+    sampler.setMinp(args->minp);
+    sampler.setPenalties(args->presencePenalty, args->frequencyPenalty);
 
     header->specDraft = args->specDraft;
     std::unique_ptr<LlmGraph> graph = model.buildGraph(header.get(), nNodes, args->nBatches);

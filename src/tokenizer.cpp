@@ -536,6 +536,9 @@ Sampler::Sampler(int vocab_size, float temperature, float topp, unsigned long lo
     this->vocab_size = vocab_size;
     this->temperature = temperature;
     this->topp = topp;
+    this->minp = 0.0f;
+    this->presencePenalty = 0.0f;
+    this->frequencyPenalty = 0.0f;
     this->rngState = rngSeed;
     // buffer only used with nucleus sampling; may not need but it's ~small
     probindex = new ProbIndex[vocab_size];
@@ -549,9 +552,27 @@ int Sampler::sample(float* logits) {
 #if DEBUG_SAMPLER_BENCHMARK
     Timer startTime;
 #endif
+    // apply OpenAI-style presence/frequency penalties before temperature & truncation
+    if (hasPenalties()) {
+        for (const auto &kv : tokenCounts) {
+            if (kv.first >= 0 && kv.first < vocab_size && kv.second > 0u)
+                logits[kv.first] -= getTokenPenalty(kv.first);
+        }
+        for (size_t i = 0; i < tempTokens.size(); i++) {
+            const int tok = tempTokens[i];
+            if (tok < 0 || tok >= vocab_size) continue;
+            if (tokenCounts.find(tok) != tokenCounts.end()) continue;
+            bool dup = false;
+            for (size_t j = 0; j < i; j++) {
+                if (tempTokens[j] == tok) { dup = true; break; }
+            }
+            if (!dup)
+                logits[tok] -= getTokenPenalty(tok);
+        }
+    }
     // sample the token given the logits and some hyperparameters
     int next;
-    if (temperature == 0.0f) {
+    if (temperature <= 0.0f) {
         // greedy argmax sampling: take the token with the highest probability
         next = sample_argmax(logits, vocab_size);
     } else {
@@ -559,6 +580,23 @@ int Sampler::sample(float* logits) {
         for (int q=0; q < vocab_size; q++) { logits[q] /= temperature; }
         // apply softmax to the logits to get the probabilities for next token
         softmax_F32(logits, vocab_size);
+        // apply min_p relative threshold (p >= min_p * p_max) before top_p
+        if (minp > 0.0f && minp < 1.0f) {
+            float maxP = 0.0f;
+            for (int q = 0; q < vocab_size; q++) {
+                if (logits[q] > maxP) maxP = logits[q];
+            }
+            const float thresh = minp * maxP;
+            float keptSum = 0.0f;
+            for (int q = 0; q < vocab_size; q++) {
+                if (logits[q] < thresh) logits[q] = 0.0f;
+                else keptSum += logits[q];
+            }
+            if (keptSum > 0.0f) {
+                const float inv = 1.0f / keptSum;
+                for (int q = 0; q < vocab_size; q++) logits[q] *= inv;
+            }
+        }
         // flip a (float) coin (this is our source of entropy for sampling)
         float coin = randomF32(&rngState);
         // we sample from this distribution to get the next token
@@ -625,8 +663,16 @@ unsigned int Sampler::getTopKProbs(const float *logits, unsigned int nNodes, uns
             cands.push_back(Cand{wl[2u * j], (int)wl[2u * j + 1u]});
     }
 
+    // Apply presence/frequency penalties to gathered candidates before ranking
+    if (hasPenalties()) {
+        for (size_t i = 0; i < cands.size(); i++) {
+            const float pen = getTokenPenalty(cands[i].idx);
+            if (pen != 0.0f) cands[i].v -= pen;
+        }
+    }
+
     // Keep global top-K sorted descending (guaranteed exact global top-K independent of nNodes)
-    const size_t keep = std::min<size_t>(K, cands.size());
+    size_t keep = std::min<size_t>(K, cands.size());
     std::partial_sort(cands.begin(), cands.begin() + keep, cands.end(),
         [](const Cand &a, const Cand &b) { return a.v > b.v || (a.v == b.v && a.idx < b.idx); });
     if (temperature <= 0.0f) {
@@ -645,6 +691,21 @@ unsigned int Sampler::getTopKProbs(const float *logits, unsigned int nNodes, uns
     const float invSum = 1.0f / sum;
     for (size_t i = 0; i < keep; i++)
         probs[i] *= invSum;
+
+    // Apply min_p relative threshold (p >= min_p * p_max; always keep top-1)
+    if (minp > 0.0f && minp < 1.0f && keep > 1u) {
+        const float minThresh = minp * probs[0];
+        size_t minKeep = 1u;
+        float keptSum = probs[0];
+        while (minKeep < keep && probs[minKeep] >= minThresh) {
+            keptSum += probs[minKeep];
+            minKeep++;
+        }
+        const float invKept = (keptSum > 0.0f) ? (1.0f / keptSum) : 1.0f;
+        for (size_t i = 0; i < minKeep; i++)
+            probs[i] *= invKept;
+        keep = minKeep;
+    }
 
     if (topp <= 0.0f || topp >= 1.0f) {
         for (size_t i = 0; i < keep; i++) {
@@ -692,6 +753,44 @@ void Sampler::setTemp(float temp) {
 
 void Sampler::setTopp(float p) {
     this->topp = p;
+}
+
+void Sampler::setMinp(float p) {
+    this->minp = (p < 0.0f) ? 0.0f : (p > 1.0f ? 1.0f : p);
+}
+
+void Sampler::setPenalties(float presence, float frequency) {
+    this->presencePenalty = presence;
+    this->frequencyPenalty = frequency;
+}
+
+float Sampler::getTokenPenalty(int token) const {
+    if (!hasPenalties()) return 0.0f;
+    unsigned int cnt = 0u;
+    auto it = tokenCounts.find(token);
+    if (it != tokenCounts.end()) cnt = it->second;
+    for (size_t i = 0; i < tempTokens.size(); i++) {
+        if (tempTokens[i] == token) cnt++;
+    }
+    if (cnt == 0u) return 0.0f;
+    return presencePenalty + frequencyPenalty * (float)cnt;
+}
+
+void Sampler::resetPenaltyHistory() {
+    tokenCounts.clear();
+    tempTokens.clear();
+}
+
+void Sampler::recordGeneratedToken(int token) {
+    if (token >= 0) tokenCounts[token]++;
+}
+
+void Sampler::pushTempToken(int token) {
+    if (token >= 0) tempTokens.push_back(token);
+}
+
+void Sampler::clearTempTokens() {
+    tempTokens.clear();
 }
 
 void Sampler::setSeed(unsigned long long seed) {

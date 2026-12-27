@@ -27,6 +27,9 @@ public:
     NnUint *workerPorts;
     float temperature;
     float topp;
+    float minp;
+    float presencePenalty;
+    float frequencyPenalty;
     NnUint steps;
     NnUint specDraft; // >0: prompt-lookup speculative decoding with up to N draft tokens (greedy only)
     bool benchmark;
